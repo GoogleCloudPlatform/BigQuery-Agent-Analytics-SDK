@@ -30,7 +30,7 @@ cause. See ``docs/failure_diagnosis.md``.
 The issue tables hold only failures. ``record_checked_sessions`` appends one
 row per session that was checked, the clean ones included, to
 ``agent_session_checks`` (#1004). The view ``agent_checked_sessions`` shows
-each session once, with its newest result.
+each session once, with the result of the check that saw the most of it.
 
 ``rank_issues_by_outcome`` joins the issues to a table of the caller's own
 business results, such as lost orders, and only reads (#1009).
@@ -39,6 +39,14 @@ business results, such as lost orders, and only reads (#1009).
 issue, and the change that fixed it, to ``agent_issue_events`` (#1003). The
 summary view shows each issue's current status, and ``list_issues`` leaves out
 the issues marked ``not_an_issue`` unless asked.
+
+``check_issue`` compares the checked sessions before and after a fix was
+deployed, and says whether the issue is still happening, has stopped, or that
+there is not enough data to tell (#1006). It only reads.
+
+``update_issue_from_check`` closes an issue that such a check found to have
+stopped, and reopens the same issue if it fails again (#1010). It writes
+nothing unless asked.
 
 ``issues_after_fix`` compares each issue's share of the checked sessions
 before and after the deployment of a fix, and only reads (#1007).
@@ -142,6 +150,35 @@ DECIDED_BY_PERSON = "person"
 DECIDED_BY_PRODUCTION_CHECK = "production_check"
 _DECIDERS = (DECIDED_BY_PERSON, DECIDED_BY_PRODUCTION_CHECK)
 
+# What ``check_issue`` answers.
+ANSWER_STILL_HAPPENING = "still_happening"
+ANSWER_NOT_ENOUGH_DATA = "not_enough_data"
+ANSWER_STOPPED = "stopped"
+
+# Why there is not enough data.
+NO_BASELINE = "no_baseline"
+TOO_FEW_SESSIONS = "too_few_sessions"
+CHECKS_NOT_FINISHED = "checks_not_finished"
+DIAGNOSES_NOT_RECORDED = "diagnoses_not_recorded"
+CHECKS_CHANGED = "checks_changed"
+
+# What ``update_issue_from_check`` does, or would do.
+ACTION_CLOSE = "close"
+ACTION_REOPEN = "reopen"
+ACTION_NONE = "none"
+
+# Why it does nothing.
+MARKED_NOT_AN_ISSUE = "not_an_issue"
+NOT_STOPPED = "not_stopped"
+CLOSED_BEFORE = "closed_before"
+NO_NEW_FAILURE = "no_new_failure"
+
+# Enough sessions means that, at the earlier rate, so many in a row without
+# the issue have a chance below this one. A frequent issue still needs
+# ``_MIN_SESSIONS``.
+_CHANCE = 0.05
+_MIN_SESSIONS = 20
+
 MARK_NOT_ENOUGH_DATA = "not_enough_data"
 MARK_NEW = "new"
 MARK_WORSE = "worse"
@@ -183,6 +220,7 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_evidence` (
   app_name STRING,
   experiment_id STRING,
   scope_key STRING,
+  session_time TIMESTAMP,
   failure_time TIMESTAMP,
   diagnosed_at TIMESTAMP,
   outcome STRING,
@@ -221,7 +259,8 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issues` (
 """
 
 # A status event has ``decided_at`` and a fix has ``deployed_at``. The columns
-# of the other kind are null.
+# of the other kind are null, but for the ``deployment`` of a status event that
+# ``update_issue_from_check`` wrote: the fix that it checked.
 _EVENTS_DDL = """\
 CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
   event_id STRING,
@@ -240,10 +279,12 @@ CREATE TABLE IF NOT EXISTS `{project}.{dataset}.agent_issue_events` (
 )
 """
 
-# A session's newest diagnosis is picked over all its rows, before the
-# matchable ones are kept: a session diagnosed again as waiting or excluded
-# leaves the issue. Two writers can both insert a new issue, so only one row
-# per issue ID is kept too.
+# A session's diagnosis is the one that saw the most of it and, of those, the
+# newest: if two batches overlap, the one that saw less can finish last. A row
+# from before ``session_time`` was stored saw at least its failure. The one is
+# picked over all its rows, before the matchable ones are kept: a session
+# diagnosed again as waiting or excluded leaves the issue. Two writers can both
+# insert a new issue, so only one row per issue ID is kept too.
 #
 # A dataset with the default collation ``und:ci`` gives it to these tables, and
 # a comparison ignores case when either side does. Issue IDs are made with
@@ -262,10 +303,13 @@ WITH ranked_evidence AS (
     COLLATE(tool, '') AS tool,
     COLLATE(judge_id, '') AS judge_id,
     COLLATE(taxonomy_version, '') AS taxonomy_version,
+    session_time,
     failure_time,
+    diagnosed_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(identity_key, '')
-      ORDER BY diagnosed_at DESC, created_at DESC,
+      ORDER BY COALESCE(session_time, failure_time) DESC, diagnosed_at DESC,
+        created_at DESC,
         COLLATE(evidence_id, '') DESC
     ) AS evidence_rank
   FROM `{project}.{dataset}.agent_issue_evidence`
@@ -303,8 +347,12 @@ _EVIDENCE_OF_ISSUE = """\
 _RANKED_STATUSES_CTE = """\
 ranked_statuses AS (
   SELECT
+    COLLATE(event_id, '') AS event_id,
     COLLATE(issue_id, '') AS issue_id,
     COLLATE(status, '') AS status,
+    COLLATE(decided_by, '') AS decided_by,
+    COLLATE(deployment, '') AS deployment,
+    decided_at,
     ROW_NUMBER() OVER (
       PARTITION BY COLLATE(issue_id, '')
       ORDER BY
@@ -314,10 +362,26 @@ ranked_statuses AS (
           WHEN 'in_progress' THEN 2
           WHEN 'resolved' THEN 3
           ELSE 4
-        END
+        END,
+        COLLATE(event_id, '')
     ) AS status_rank
   FROM `{project}.{dataset}.agent_issue_events`
   WHERE COLLATE(event_type, '') = 'status'
+)"""
+
+# An issue was reopened as often as its status changed from ``resolved`` to
+# ``open`` or ``in_progress``. That is a change between two events in a row, so
+# an event that two writers both stored still counts once.
+_REOPENINGS_CTE = """\
+reopenings AS (
+  SELECT later.issue_id, COUNT(*) AS reopened_count
+  FROM ranked_statuses AS later
+  INNER JOIN ranked_statuses AS earlier
+    ON earlier.issue_id = later.issue_id
+    AND earlier.status_rank = later.status_rank + 1
+  WHERE earlier.status = 'resolved'
+    AND later.status IN ('open', 'in_progress')
+  GROUP BY later.issue_id
 )"""
 
 _SUMMARY_SELECT = f"""\
@@ -334,13 +398,18 @@ SELECT
   MIN(evidence.failure_time) AS first_seen,
   MAX(evidence.failure_time) AS last_seen,
   COUNT(evidence.identity_key) AS session_count,
-  COALESCE(statuses.status, 'open') AS status
+  COALESCE(statuses.status, 'open') AS status,
+  CASE WHEN statuses.status = 'resolved' THEN statuses.decided_by END
+    AS resolved_by,
+  COALESCE(reopenings.reopened_count, 0) AS reopened_count
 FROM ranked_issues AS issues
 LEFT JOIN ranked_evidence AS evidence
 {_EVIDENCE_OF_ISSUE}
 LEFT JOIN ranked_statuses AS statuses
   ON statuses.issue_id = issues.issue_id
   AND statuses.status_rank = 1
+LEFT JOIN reopenings
+  ON reopenings.issue_id = issues.issue_id
 WHERE issues.issue_rank = 1
 GROUP BY
   issues.issue_id,
@@ -352,13 +421,16 @@ GROUP BY
   issues.tool_status,
   issues.tool,
   issues.created_at,
-  statuses.status
+  statuses.status,
+  statuses.decided_by,
+  reopenings.reopened_count
 """
 
 _SUMMARY_VIEW_SQL = f"""\
 CREATE VIEW IF NOT EXISTS `{{project}}.{{dataset}}.agent_issues_summary` AS
 {_RANKED_CTES},
-{_RANKED_STATUSES_CTE}
+{_RANKED_STATUSES_CTE},
+{_REOPENINGS_CTE}
 {_SUMMARY_SELECT}"""
 
 # Two writers can both store a fix under one deployment name, so only the first
@@ -379,14 +451,18 @@ ranked_fixes AS (
   WHERE COLLATE(event_type, '') = 'fix'
 )"""
 
-# These stand in for the two parts above when there is no events table. Their
-# issue ID is null, which matches no issue, so each issue is open and has no
-# fix. The types are those of the table.
+# These stand in for the statuses and the fixes when there is no events table.
+# Their issue ID is null, which matches no issue, so each issue is open and has
+# no fix. The types are those of the table.
 _NO_EVENTS_CTES = """\
 ranked_statuses AS (
   SELECT
+    CAST(NULL AS STRING) AS event_id,
     CAST(NULL AS STRING) AS issue_id,
     CAST(NULL AS STRING) AS status,
+    CAST(NULL AS STRING) AS decided_by,
+    CAST(NULL AS STRING) AS deployment,
+    CAST(NULL AS TIMESTAMP) AS decided_at,
     1 AS status_rank
 ),
 ranked_fixes AS (
@@ -421,11 +497,13 @@ _LIST_ISSUES_SQL = f"""\
 {_RANKED_CTES},
 {_RANKED_STATUSES_CTE},
 {_RANKED_FIXES_CTE},
+{_REOPENINGS_CTE},
 {_LISTED_SELECT}"""
 
 _LIST_WITHOUT_EVENTS_SQL = f"""\
 {_RANKED_CTES},
 {_NO_EVENTS_CTES},
+{_REOPENINGS_CTE},
 {_LISTED_SELECT}"""
 
 # Outcome rows have no experiment or labels, so one row can fit several
@@ -652,7 +730,8 @@ WITH ranked_checks AS (
     *,
     ROW_NUMBER() OVER (
       PARTITION BY identity_key
-      ORDER BY checked_at DESC, created_at DESC, check_id DESC
+      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
+        check_id DESC
     ) AS check_rank
   FROM `{project}.{dataset}.agent_session_checks`
 )
@@ -677,11 +756,201 @@ FROM ranked_checks
 WHERE check_rank = 1
 """
 
+# The same order as the view above. The queries of this module don't read the
+# view: one that an earlier version created keeps its old order.
+_RANKED_CHECKS_CTE = """\
+ranked_checks AS (
+  SELECT
+    COLLATE(identity_key, '') AS identity_key,
+    COLLATE(root_agent_name, '') AS root_agent_name,
+    session_time,
+    COLLATE(result, '') AS result,
+    COLLATE(rules_version, '') AS rules_version,
+    COLLATE(sdk_version, '') AS sdk_version,
+    COLLATE(taxonomy_version, '') AS taxonomy_version,
+    COLLATE(judge_id, '') AS judge_id,
+    checked_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY COLLATE(identity_key, '')
+      ORDER BY session_time DESC, checked_at DESC, created_at DESC,
+        COLLATE(check_id, '') DESC
+    ) AS check_rank
+  FROM `{project}.{dataset}.agent_session_checks`
+)"""
+
+_FIX_SQL = f"""\
+WITH {_RANKED_FIXES_CTE}
+SELECT change_url, deployment, deployed_at, agent_version
+FROM ranked_fixes
+WHERE issue_id = @issue_id
+  AND deployment = @deployment
+  AND fix_rank = 1
+"""
+
+# Each session is counted once, by the check that saw the most of it and, of
+# those, by the newest. It is on one side of the deployment: one with the issue
+# by the time it failed, any other by the time of its last row.
+#
+# A check row does not say which failure it found, so that comes from the
+# session's diagnosis, if that belongs to the check: the same judge and
+# categories, a failure that the check saw, and made from the session up to the
+# check's last row or further. When it was made does not tell: a diagnosis that
+# saw only an earlier failure can be stored after the check. A clear failure
+# without one could be this issue. It is kept apart, never taken for a session
+# without the issue. Only the time of the last row is compared, so two batches
+# that saw different rows up to the same time look the same.
+#
+# A failure after the last row that the check saw is one that has no check. So
+# is any failure if the check has no time, since nothing says that it saw it.
+# And so is one that a check did not find, if its diagnosis saw more of the
+# session, whichever was made last, or as much and was made later: the check of
+# that look was not recorded. A diagnosis that saw less than the check is no
+# such look.
+# A check that did not finish stays pending, though, if that failure is from an
+# earlier period than its session: a later failure may still be undiagnosed.
+#
+# ``check_finished`` keeps the versions of a finished check in the comparison,
+# also if a newer diagnosis replaced its result. It goes by the time of the
+# check's session, not by that of the failure: the two can lie on different
+# sides of the baseline's start.
+_CHECK_ISSUE_SQL = f"""\
+{_RANKED_CTES},
+{_RANKED_CHECKS_CTE},
+diagnoses AS (
+  SELECT
+    evidence.identity_key,
+    evidence.match_status,
+    evidence.taxonomy_version,
+    evidence.judge_id,
+    evidence.session_time,
+    evidence.failure_time,
+    evidence.diagnosed_at,
+    issues.issue_id IS NOT NULL AS has_issue
+  FROM ranked_evidence AS evidence
+  LEFT JOIN ranked_issues AS issues
+{_EVIDENCE_OF_ISSUE}
+    AND issues.issue_rank = 1
+    AND issues.issue_id = @issue_id
+  WHERE evidence.evidence_rank = 1
+),
+checked AS (
+  SELECT
+    checks.*,
+    diagnoses.failure_time,
+    diagnoses.diagnosed_at,
+    diagnoses.session_time AS diagnosis_session_time,
+    COALESCE(diagnoses.has_issue, FALSE) AS has_issue,
+    COALESCE(
+      diagnoses.match_status = 'matchable'
+        AND diagnoses.failure_time <= checks.session_time
+        AND diagnoses.session_time >= checks.session_time
+        AND COALESCE(diagnoses.judge_id, '') = COALESCE(checks.judge_id, '')
+        AND COALESCE(diagnoses.taxonomy_version, '')
+          = COALESCE(checks.taxonomy_version, ''),
+      FALSE
+    ) AS is_diagnosed
+  FROM ranked_issues AS issues
+  INNER JOIN ranked_checks AS checks
+    ON checks.root_agent_name = issues.root_agent_name
+    AND checks.check_rank = 1
+  LEFT JOIN diagnoses
+    ON diagnoses.identity_key = checks.identity_key
+  WHERE issues.issue_rank = 1
+    AND issues.issue_id = @issue_id
+),
+kinds AS (
+  SELECT
+    *,
+    CASE
+      WHEN has_issue AND (session_time IS NULL OR failure_time > session_time)
+      THEN 'not_checked'
+      WHEN has_issue
+        AND result = 'not_finished'
+        AND (
+          failure_time < @baseline_start
+          OR (failure_time < @deployed_at AND session_time >= @deployed_at)
+        )
+      THEN 'not_finished'
+      WHEN has_issue
+        AND result != 'failed_clear'
+        AND (
+          COALESCE(diagnosis_session_time > session_time, FALSE)
+          OR (
+            COALESCE(diagnosis_session_time = session_time, TRUE)
+            AND diagnosed_at > checked_at
+          )
+        )
+      THEN 'not_checked'
+      WHEN result = 'passed' THEN 'other'
+      WHEN result = 'failed_clear' AND is_diagnosed AND has_issue
+      THEN 'affected'
+      WHEN result = 'failed_clear' AND is_diagnosed THEN 'other'
+      WHEN result = 'failed_clear' THEN 'not_diagnosed'
+      WHEN result = 'failed_unclear' THEN 'unclear'
+      WHEN result = 'excluded' THEN 'excluded'
+      ELSE 'not_finished'
+    END AS kind
+  FROM checked
+),
+sessions AS (
+  SELECT
+    CASE
+      WHEN kind IN ('affected', 'not_checked') THEN failure_time
+      ELSE session_time
+    END AS counted_at,
+    kind,
+    COALESCE(
+      session_time >= @baseline_start
+        AND result IN ('passed', 'failed_clear', 'failed_unclear', 'excluded'),
+      FALSE
+    ) AS check_finished,
+    rules_version,
+    sdk_version,
+    taxonomy_version,
+    judge_id
+  FROM kinds
+  UNION ALL
+  SELECT
+    diagnoses.failure_time AS counted_at,
+    'not_checked' AS kind,
+    FALSE AS check_finished,
+    CAST(NULL AS STRING) AS rules_version,
+    CAST(NULL AS STRING) AS sdk_version,
+    CAST(NULL AS STRING) AS taxonomy_version,
+    CAST(NULL AS STRING) AS judge_id
+  FROM diagnoses
+  LEFT JOIN ranked_checks AS checks
+    ON checks.identity_key = diagnoses.identity_key
+    AND checks.check_rank = 1
+  WHERE diagnoses.has_issue
+    AND checks.identity_key IS NULL
+)
+SELECT
+  CASE WHEN counted_at < @deployed_at THEN 'before' ELSE 'after' END AS period,
+  kind,
+  check_finished,
+  rules_version,
+  sdk_version,
+  taxonomy_version,
+  judge_id,
+  COUNT(CASE WHEN counted_at >= @baseline_start THEN 1 END) AS session_count
+FROM sessions
+WHERE counted_at >= @baseline_start OR check_finished
+GROUP BY
+  period,
+  kind,
+  check_finished,
+  rules_version,
+  sdk_version,
+  taxonomy_version,
+  judge_id
+"""
+
 # Another judge can be the reason that a session is excluded, so its versions
 # count too. COUNT skips nulls: a session that passed has no judge and no
 # categories. An unnamed version of the rules or the SDK counts as one.
 #
-# The newest diagnosis of a clear failure decides its issue, or that it has
+# The diagnosis that counts for a clear failure decides its issue, or that it has
 # none, and can be recorded without a new check. So its versions count too.
 #
 # Diagnoses can be older than the table of checks, so without a check ``is_new``
@@ -689,17 +958,12 @@ WHERE check_rank = 1
 # session is not one of the issue, here as in the counts.
 _AFTER_FIX_SQL = f"""\
 {_RANKED_CTES},
+{_RANKED_CHECKS_CTE},
 agent_checks AS (
-  SELECT
-    COLLATE(identity_key, '') AS identity_key,
-    COLLATE(result, '') AS result,
-    COLLATE(taxonomy_version, '') AS taxonomy_version,
-    COLLATE(rules_version, '') AS rules_version,
-    COLLATE(judge_id, '') AS judge_id,
-    COLLATE(sdk_version, '') AS sdk_version,
-    session_time
-  FROM `{{project}}.{{dataset}}.agent_checked_sessions`
-  WHERE COLLATE(root_agent_name, '') = @root_agent_name
+  SELECT *
+  FROM ranked_checks
+  WHERE check_rank = 1
+    AND root_agent_name = @root_agent_name
 ),
 checked AS (
   SELECT *, session_time >= @deployed_at AS is_after
@@ -818,8 +1082,8 @@ WHERE NOT EXISTS (
 )
 """
 
-# A deployment names one fix of an issue. A status event has no deployment,
-# and a comparison with null is never true.
+# A deployment names one fix of an issue. A status event names one only if a
+# check of a recorded fix closed the issue, and is not refused for it.
 _INSERT_EVENT_SQL = """\
 INSERT INTO `{project}.{dataset}.agent_issue_events` (
   event_id, issue_id, event_type, status, reason, decided_by, person_name,
@@ -838,9 +1102,56 @@ AND NOT EXISTS (
   SELECT 1 FROM `{project}.{dataset}.agent_issue_events`
   WHERE COLLATE(event_id, '') = @event_id
     OR (
-      COLLATE(issue_id, '') = @issue_id
+      @event_type = 'fix'
+      AND COLLATE(event_type, '') = 'fix'
+      AND COLLATE(issue_id, '') = @issue_id
       AND COLLATE(deployment, '') = @deployment
     )
+)
+"""
+
+# The status that counts now, and whether a check of this deployment closed the
+# issue before. One row, also for an issue without a status event.
+#
+# What a newer failure is depends on who closed the issue. A check looked at
+# every session since a deployment, and that is the one of its own fix, which
+# need not be the one asked for now.
+_CURRENT_STATUS_SQL = f"""\
+WITH {_RANKED_STATUSES_CTE},
+{_RANKED_FIXES_CTE}
+SELECT
+  COALESCE(statuses.event_id, '') AS event_id,
+  COALESCE(statuses.status, 'open') AS status,
+  statuses.decided_at,
+  fixes.deployment AS closed_deployment,
+  fixes.deployed_at,
+  (
+    SELECT COUNT(*) FROM ranked_statuses
+    WHERE issue_id = @issue_id
+      AND status = 'resolved'
+      AND deployment = @deployment
+  ) AS closed_before
+FROM (SELECT @issue_id AS issue_id) AS asked
+LEFT JOIN ranked_statuses AS statuses
+  ON statuses.issue_id = asked.issue_id
+  AND statuses.status_rank = 1
+LEFT JOIN ranked_fixes AS fixes
+  ON fixes.issue_id = statuses.issue_id
+  AND fixes.deployment = statuses.deployment
+  AND fixes.fix_rank = 1
+"""
+
+# An event of ``update_issue_from_check`` rests on the status that it read. If
+# another one counts by now, a person may have decided, so nothing is written.
+_INSERT_DECISION_SQL = f"""\
+{_INSERT_EVENT_SQL}\
+AND @seen_event_id = COALESCE(
+  (
+    WITH {_RANKED_STATUSES_CTE}
+    SELECT event_id FROM ranked_statuses
+    WHERE issue_id = @issue_id AND status_rank = 1
+  ),
+  ''
 )
 """
 
@@ -919,7 +1230,7 @@ class DiagnosedSession:
       False does not override a diagnosis that says it was.
     diagnosed_at: when the diagnosis was made, with a time zone. Defaults to
       the time ``record_diagnoses`` is called. Set it when recording older
-      diagnoses, because a session's newest one counts.
+      diagnoses: of those that saw as much of a session, the newest counts.
   """
 
   diagnosis: SessionDiagnosis
@@ -963,7 +1274,7 @@ class CheckedSession:
       of the ``checks`` and profile passed to the rules.
     checked_at: when the check ran, with a time zone. Defaults to the time
       ``record_checked_sessions`` is called. Set it when recording an older
-      check, because a session's newest one counts.
+      check: of those that saw as much of a session, the newest counts.
   """
 
   session_events: Sequence[Mapping[str, Any]]
@@ -1094,7 +1405,10 @@ class ListedIssue:
 
   ``tool`` is None when the failure is not on a tool call. ``first_seen`` and
   ``last_seen`` are None when no session matches. ``fixes`` are sorted by
-  ``deployed_at``, then by deployment name.
+  ``deployed_at``, then by deployment name. ``resolved_by`` is ``person`` or
+  ``production_check`` while the issue is ``resolved``, otherwise None.
+  ``reopened_count`` is how often it went from ``resolved`` back to ``open`` or
+  ``in_progress``.
   """
 
   issue_id: str
@@ -1109,6 +1423,154 @@ class ListedIssue:
   last_seen: Optional[datetime]
   session_count: int
   fixes: tuple[IssueFix, ...]
+  resolved_by: Optional[str] = None
+  reopened_count: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class IssuePeriod:
+  """The sessions of an issue's root agent on one side of a deployment.
+
+  Only ``checked_sessions`` and the ``affected_sessions`` among them make the
+  rate. A session in one of the other numbers says nothing certain about the
+  issue, so it does not count as one without it.
+
+  Attributes:
+    checked_sessions: those that passed, or failed with a clear cause.
+    affected_sessions: those of them that have the issue.
+    unclear_sessions: failed, and the cause is not clear.
+    unfinished_sessions: failed, and the check did not finish.
+    undiagnosed_sessions: failed with a clear cause, but no stored diagnosis
+      belongs to the check that counts, so nothing says which issue it is.
+    excluded_sessions: the judge excluded them.
+    unchecked_sessions: have the issue, but no check that saw the failure is
+      stored.
+  """
+
+  checked_sessions: int
+  affected_sessions: int
+  unclear_sessions: int
+  unfinished_sessions: int
+  undiagnosed_sessions: int
+  excluded_sessions: int
+  unchecked_sessions: int
+
+  @property
+  def rate(self) -> Optional[float]:
+    """The share of checked sessions with the issue. None without any."""
+    if not self.checked_sessions:
+      return None
+    return self.affected_sessions / self.checked_sessions
+
+
+@dataclasses.dataclass(frozen=True)
+class IssueCheck:
+  """Whether an issue stopped after a fix was deployed.
+
+  Attributes:
+    issue_id: the issue.
+    fix: the fix that was checked.
+    baseline_start: the first moment of ``before``.
+    answer: ``still_happening``, ``not_enough_data`` or ``stopped``.
+    reasons: why there is not enough data, otherwise empty. One or more of
+      ``no_baseline``, ``too_few_sessions``, ``checks_not_finished``,
+      ``diagnoses_not_recorded`` and ``checks_changed``.
+    changed: for ``checks_changed``, the version columns of
+      ``agent_session_checks`` with more than one value.
+    before: the sessions before the deployment.
+    after: the sessions since.
+    sessions_needed: how many checked sessions without the issue ``stopped``
+      takes. None without an earlier rate.
+  """
+
+  issue_id: str
+  fix: IssueFix
+  baseline_start: datetime
+  answer: str
+  reasons: tuple[str, ...]
+  changed: tuple[str, ...]
+  before: IssuePeriod
+  after: IssuePeriod
+  sessions_needed: Optional[int]
+
+  def summary(self) -> str:
+    """The answer and its numbers as text."""
+    details = {
+        CHECKS_CHANGED: f"{CHECKS_CHANGED}: {', '.join(self.changed)}",
+    }
+    why = "; ".join(details.get(reason, reason) for reason in self.reasons)
+    lines = [
+        f"{self.answer} ({why})" if why else self.answer,
+        f"Fix {self.fix.deployment!r}, deployed {_utc(self.fix.deployed_at)}",
+    ]
+    for name, period in (("Before", self.before), ("After", self.after)):
+      rate = "no rate" if period.rate is None else f"{period.rate:.1%}"
+      left_out = [
+          f"{count} {label}"
+          for count, label in (
+              (period.unclear_sessions, "with an unclear cause"),
+              (period.unfinished_sessions, "not finished"),
+              (period.undiagnosed_sessions, "without a stored diagnosis"),
+              (period.excluded_sessions, "excluded"),
+              (period.unchecked_sessions, "with the issue but no check"),
+          )
+          if count
+      ]
+      lines.append(
+          f"{name}: {period.affected_sessions} of"
+          f" {period.checked_sessions} checked sessions ({rate})"
+          + (f"; left out: {', '.join(left_out)}" if left_out else "")
+      )
+    needed = self.sessions_needed
+    lines.append(
+        "Sessions needed after the fix: "
+        + ("unknown without an earlier rate" if needed is None else str(needed))
+    )
+    lines.append("Stopped after a fix does not mean stopped by it.")
+    return "\n".join(lines)
+
+
+@dataclasses.dataclass(frozen=True)
+class IssueUpdate:
+  """What a check does to the status of an issue, or would do.
+
+  Attributes:
+    check: the check itself.
+    status: the status before this call.
+    action: ``close``, ``reopen`` or ``none``. An issue that is already
+      ``resolved`` is closed again if it failed since and this fix stopped it.
+    reason: for ``none``, why: ``not_an_issue``, ``not_stopped``,
+      ``closed_before`` or ``no_new_failure``. For the others, the text that
+      is stored with the event.
+    applied: whether an event was written. False for a preview.
+  """
+
+  check: IssueCheck
+  status: str
+  action: str
+  reason: str
+  applied: bool
+
+  def summary(self) -> str:
+    """What is done, or would be, and the check as text."""
+    if self.action == ACTION_NONE:
+      first = f"Nothing to do: the issue is {self.status} ({self.reason})"
+    else:
+      new = ISSUE_RESOLVED if self.action == ACTION_CLOSE else ISSUE_OPEN
+      if new == self.status:
+        first = (
+            f"{'Kept' if self.applied else 'Would keep'} the status {new}, now"
+            f" closed by deployment {self.check.fix.deployment!r}"
+        )
+      else:
+        first = (
+            f"{'Changed' if self.applied else 'Would change'} the status from"
+            f" {self.status} to {new}"
+        )
+    if self.action == ACTION_REOPEN:
+      # The check is of the fix that was asked for, and need not say why.
+      first = f"{first}\n{self.reason}"
+    return f"{first}\n{self.check.summary()}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1249,7 +1711,8 @@ def record_diagnoses(
 
   Every input is checked before anything is sent. Recording a diagnosis
   again adds a row but no session: the view counts each identity once, by
-  its newest diagnosis. A failed call can therefore be repeated.
+  the diagnosis that saw the most of it and, of those, by the newest. A failed
+  call can therefore be repeated.
 
   Returns:
     How each diagnosis was stored, in the order given.
@@ -1286,8 +1749,8 @@ def record_checked_sessions(
 
   Every input is checked before anything is sent. Checking a session again
   adds a row but no session: ``agent_checked_sessions`` shows each identity
-  once, with its newest result. That repairs the record after an outage, and
-  a failed call can be repeated.
+  once, by the check that saw the most of it and, of those, by the newest.
+  That repairs the record after an outage, and a failed call can be repeated.
 
   A failed session is stored as ``failed_clear`` when ``record_diagnoses``
   would store its diagnosis as matchable, and as ``failed_unclear`` when the
@@ -1577,11 +2040,261 @@ def list_issues(
                   key=lambda fix: (fix.deployed_at, fix.deployment),
               )
           ),
+          resolved_by=row["resolved_by"],
+          reopened_count=row["reopened_count"],
       )
       for issue_id, row in issues.items()
   ]
   listed.sort(key=lambda issue: (-issue.session_count, issue.issue_id))
   return tuple(listed)
+
+
+def check_issue(
+    client: Client,
+    issue_id: str,
+    deployment: str,
+    *,
+    baseline_days: int = 28,
+) -> IssueCheck:
+  """Say whether an issue stopped once a fix was in production.
+
+  It compares the sessions of ``agent_session_checks`` in the
+  ``baseline_days`` before the fix was deployed with those since, and returns
+  the first answer that applies:
+
+  * ``still_happening``: a session failed with the issue after the
+    deployment, by the check that counts, or its check was not recorded.
+  * ``not_enough_data``: there is no earlier rate, too few sessions were
+    checked since, a failed one has a check that did not finish or a diagnosis
+    that was not recorded, or the checks are not the same in both periods.
+  * ``stopped``: none of these.
+
+  Only sessions of the issue's root agent count. The number needed is the
+  smallest one that would all be without the issue less than 5% of the time if
+  the earlier rate had not changed, and at least 20. That is not a 95% chance
+  that the fix worked.
+
+  This sends two queries and writes nothing. It does not change the issue's
+  status, and creates no table: ``record_checked_sessions`` and ``record_fix``
+  do.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the ID that ``create_issue`` returned.
+    deployment: the name that ``record_fix`` was given.
+    baseline_days: how many days before the deployment to compare with.
+
+  Raises:
+    TypeError: ``baseline_days`` is not a whole number.
+    ValueError: ``baseline_days`` is below 1 or too large, a name is blank, or
+      the issue has no fix with this deployment.
+
+  Errors of BigQuery, such as a table that does not exist, are raised as the
+  client's own exceptions.
+  """
+  _validate_check(issue_id, deployment, baseline_days)
+  issue = bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id)
+  found = list(
+      _run(
+          client,
+          _FIX_SQL,
+          [
+              issue,
+              bigquery.ScalarQueryParameter("deployment", "STRING", deployment),
+          ],
+      ).result()
+  )
+  if not found:
+    raise ValueError(
+        f"issue {issue_id!r} has no fix with the deployment {deployment!r};"
+        " record_fix stores one"
+    )
+  fix = IssueFix(
+      url=found[0]["change_url"],
+      deployment=found[0]["deployment"],
+      deployed_at=found[0]["deployed_at"],
+      agent_version=found[0]["agent_version"],
+  )
+  try:
+    baseline_start = fix.deployed_at - timedelta(days=baseline_days)
+  except OverflowError as error:
+    raise ValueError("baseline_days is too large") from error
+  job = _run(
+      client,
+      _CHECK_ISSUE_SQL,
+      [
+          issue,
+          bigquery.ScalarQueryParameter(
+              "baseline_start", "TIMESTAMP", baseline_start
+          ),
+          bigquery.ScalarQueryParameter(
+              "deployed_at", "TIMESTAMP", fix.deployed_at
+          ),
+      ],
+  )
+  rows = list(job.result())
+  before, after = _issue_period(rows, "before"), _issue_period(rows, "after")
+  needed = None
+  if before.affected_sessions:
+    needed = _sessions_needed(before.rate)
+  changed = _changed_versions(rows)
+  reasons = [
+      reason
+      for reason, applies in (
+          (NO_BASELINE, needed is None),
+          (
+              TOO_FEW_SESSIONS,
+              needed is not None and after.checked_sessions < needed,
+          ),
+          (CHECKS_NOT_FINISHED, after.unfinished_sessions),
+          (DIAGNOSES_NOT_RECORDED, after.undiagnosed_sessions),
+          (CHECKS_CHANGED, changed),
+      )
+      if applies
+  ]
+  if after.affected_sessions or after.unchecked_sessions:
+    answer, reasons, changed = ANSWER_STILL_HAPPENING, [], ()
+  elif reasons:
+    answer = ANSWER_NOT_ENOUGH_DATA
+  else:
+    answer = ANSWER_STOPPED
+  return IssueCheck(
+      issue_id=issue_id,
+      fix=fix,
+      baseline_start=baseline_start,
+      answer=answer,
+      reasons=tuple(reasons),
+      changed=changed,
+      before=before,
+      after=after,
+      sessions_needed=needed,
+  )
+
+
+def update_issue_from_check(
+    client: Client,
+    issue_id: str,
+    deployment: str,
+    *,
+    baseline_days: int = 28,
+    apply: bool = False,
+) -> IssueUpdate:
+  """Close an issue that stopped, or reopen it if it fails again.
+
+  It runs ``check_issue`` and reads the issue's status. Without
+  ``apply=True`` it only says what it would do. With it, it appends at most one
+  event to ``agent_issue_events``:
+
+  * **Close:** the issue is ``open`` or ``in_progress`` and the answer is
+    ``stopped``. The event is ``resolved`` by ``production_check``, and its
+    reason holds the check's numbers.
+  * **Reopen:** the issue is ``resolved`` and has a newer failure. The event is
+    ``open``. If a check closed it, newer means since the deployment of the fix
+    which that check looked at. Otherwise it means after ``decided_at``. The
+    time that the session failed counts, not when that was recorded.
+  * **Close again:** the issue is ``resolved`` and has a newer failure, but this
+    fix was deployed later and the answer is ``stopped``. The event is
+    ``resolved`` as above, so from now on newer means since this deployment.
+
+  A check of one deployment closes an issue once. If the issue was opened again
+  since, by a failure or by a person, it takes a new fix or a person to close
+  it. An issue that is ``not_an_issue`` is never changed.
+
+  Args:
+    client: names the project and dataset of the issue tables.
+    issue_id: the ID that ``create_issue`` returned.
+    deployment: the name that ``record_fix`` was given.
+    baseline_days: how many days before the deployment to compare with.
+    apply: whether to write the event.
+
+  Raises:
+    TypeError: ``apply`` is not True or False, or ``baseline_days`` is not a
+      whole number.
+    ValueError: as in ``check_issue``.
+    RuntimeError: the status changed while the issue was checked, so nothing
+      was written. The call can be repeated.
+
+  Errors of BigQuery, such as a table that does not exist, are raised as the
+  client's own exceptions.
+  """
+  if not isinstance(apply, bool):
+    raise TypeError("apply must be True or False")
+  _validate_check(issue_id, deployment, baseline_days)
+  # The status is read first: if it changes during the check, the insert sees
+  # that it is no longer the one that this rests on.
+  (current,) = _run(
+      client,
+      _CURRENT_STATUS_SQL,
+      [
+          bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+          bigquery.ScalarQueryParameter("deployment", "STRING", deployment),
+      ],
+  ).result()
+  check = check_issue(client, issue_id, deployment, baseline_days=baseline_days)
+  status = current["status"]
+  action = ACTION_NONE
+  if status == ISSUE_NOT_AN_ISSUE:
+    reason = MARKED_NOT_AN_ISSUE
+  elif status == ISSUE_RESOLVED:
+    reason = NO_NEW_FAILURE
+    if current["deployed_at"] is not None:
+      since = current["deployed_at"]
+      closed = f"deployment {current['closed_deployment']!r}"
+    else:
+      # Times are kept to the microsecond, so this is the first one after it.
+      since = current["decided_at"] + timedelta(microseconds=1)
+      closed = "the issue was resolved"
+    failed = _failed_since(client, issue_id, since)
+    if (
+        failed
+        and check.answer == ANSWER_STOPPED
+        and check.fix.deployed_at > since
+        and not current["closed_before"]
+    ):
+      # They all failed before this fix. Without an event they would reopen the
+      # issue as soon as the answer is no longer ``stopped``.
+      action = ACTION_CLOSE
+    elif failed:
+      action = ACTION_REOPEN
+      reason = f"Sessions that failed with the issue since {closed}: {failed}"
+  elif check.answer != ANSWER_STOPPED:
+    reason = NOT_STOPPED
+  elif current["closed_before"]:
+    reason = CLOSED_BEFORE
+  else:
+    action = ACTION_CLOSE
+  if action == ACTION_CLOSE:
+    reason = (
+        f"{check.summary()}\nCompared with the sessions since"
+        f" {_utc(check.baseline_start)}"
+    )
+  applied = apply and action != ACTION_NONE
+  if applied:
+    closing = action == ACTION_CLOSE
+    now = datetime.now(timezone.utc)
+    decided_at = now
+    if current["decided_at"] is not None:
+      # The clock of the computer that stored the last one can be ahead.
+      decided_at = max(now, current["decided_at"] + timedelta(microseconds=1))
+    _append_event(
+        client,
+        now,
+        issue_id=issue_id,
+        event_type=EVENT_STATUS,
+        seen_event_id=current["event_id"],
+        status=ISSUE_RESOLVED if closing else ISSUE_OPEN,
+        reason=reason,
+        decided_by=DECIDED_BY_PRODUCTION_CHECK if closing else None,
+        deployment=deployment if closing else None,
+        decided_at=decided_at,
+    )
+  return IssueUpdate(
+      check=check,
+      status=status,
+      action=action,
+      reason=reason,
+      applied=applied,
+  )
 
 
 def rank_issues_by_outcome(
@@ -1681,6 +2394,82 @@ def rank_issues_by_outcome(
   )
 
 
+def _issue_period(
+    rows: Sequence[Mapping[str, Any]], period: str
+) -> IssuePeriod:
+  counts = {}
+  for row in rows:
+    if row["period"] == period:
+      counts[row["kind"]] = counts.get(row["kind"], 0) + row["session_count"]
+  affected = counts.get("affected", 0)
+  return IssuePeriod(
+      checked_sessions=affected + counts.get("other", 0),
+      affected_sessions=affected,
+      unclear_sessions=counts.get("unclear", 0),
+      unfinished_sessions=counts.get("not_finished", 0),
+      undiagnosed_sessions=counts.get("not_diagnosed", 0),
+      excluded_sessions=counts.get("excluded", 0),
+      unchecked_sessions=counts.get("not_checked", 0),
+  )
+
+
+def _validate_check(issue_id: Any, deployment: Any, baseline_days: Any) -> None:
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  if type(baseline_days) is not int:
+    raise TypeError("baseline_days must be a whole number")
+  if baseline_days < 1:
+    raise ValueError("baseline_days must be at least 1")
+
+
+def _failed_since(client: Client, issue_id: str, since: datetime) -> int:
+  """How many sessions failed with the issue from ``since`` on.
+
+  These are the sessions for which ``check_issue`` says ``still_happening``.
+  """
+  job = _run(
+      client,
+      _CHECK_ISSUE_SQL,
+      [
+          bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id),
+          bigquery.ScalarQueryParameter("baseline_start", "TIMESTAMP", since),
+          bigquery.ScalarQueryParameter("deployed_at", "TIMESTAMP", since),
+      ],
+  )
+  after = _issue_period(list(job.result()), "after")
+  return after.affected_sessions + after.unchecked_sessions
+
+
+def _sessions_needed(rate: float) -> int:
+  """The smallest n for which ``(1 - rate) ** n`` is below ``_CHANCE``."""
+  if rate == 1:
+    return _MIN_SESSIONS
+  return max(_MIN_SESSIONS, math.ceil(math.log(_CHANCE) / math.log1p(-rate)))
+
+
+def _changed_versions(rows: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+  """The version columns that differ between checks that finished.
+
+  Every check has its rules and SDK version, so there a missing one differs
+  from a named one. The other two come from a diagnosis, and a session that
+  passed has none.
+
+  A finished check counts here even if a newer diagnosis keeps its session out
+  of the rates.
+  """
+  finished = [r for r in rows if r["check_finished"]]
+  changed = []
+  for name in _CHECK_VERSIONS:
+    values = {row[name] for row in finished}
+    if name in ("taxonomy_version", "judge_id"):
+      values.discard(None)
+    if len(values) > 1:
+      changed.append(name)
+  return tuple(changed)
+
+
 def issues_after_fix(
     client: Client,
     issue_id: str,
@@ -1697,7 +2486,7 @@ def issues_after_fix(
   ``docs/failure_diagnosis.md``.
 
   A rate is the share of an issue's sessions among those with the result
-  ``passed`` or ``failed_clear`` in ``agent_checked_sessions``. The other issues
+  ``passed`` or ``failed_clear`` in ``agent_session_checks``. The other issues
   get the first mark that applies:
 
   * ``not_enough_data``: a period has fewer than ``min_sessions`` of them
@@ -1721,7 +2510,7 @@ def issues_after_fix(
     ValueError: the issue does not exist or has no fix with this deployment,
       an ID or name is blank, or a number is not finite and above 0.
       ``min_sessions`` must be whole.
-    google.api_core.exceptions.NotFound: ``agent_checked_sessions`` does not
+    google.api_core.exceptions.NotFound: ``agent_session_checks`` does not
       exist, because no checks were recorded. ``record_checked_sessions``
       creates it.
 
@@ -1862,9 +2651,13 @@ def _append_event(
     event_type: str,
     decided_at: Optional[datetime] = None,
     deployed_at: Optional[datetime] = None,
+    seen_event_id: Optional[str] = None,
     **texts: Optional[str],
 ) -> None:
   """Store one event, unless it is stored already.
+
+  With ``seen_event_id`` it is stored only if that is still the status event
+  that counts, or if there is still none for an empty one.
 
   Two calls at the same moment can each store a row. The queries that read
   events count them once.
@@ -1909,10 +2702,16 @@ def _append_event(
           "deployment", "STRING", strings["deployment"]
       ),
   ]
+  insert = _INSERT_EVENT_SQL
+  if seen_event_id is not None:
+    insert = _INSERT_DECISION_SQL
+    parameters.append(
+        bigquery.ScalarQueryParameter("seen_event_id", "STRING", seen_event_id)
+    )
   # create_issue can store the issue between the two statements. Nothing then
   # speaks against the event any more, so it is inserted once more.
   for _ in range(2):
-    job = _run(client, _INSERT_EVENT_SQL, parameters)
+    job = _run(client, insert, parameters)
     # None says nothing about the row, so the tables are asked, as for 0.
     if job.num_dml_affected_rows:
       return
@@ -1929,6 +2728,11 @@ def _append_event(
       raise ValueError(
           f"issue {issue_id} already has another fix with the deployment"
           f" {strings['deployment']!r}; give this one a name of its own"
+      )
+    if seen_event_id is not None:
+      raise RuntimeError(
+          f"the status of issue {issue_id} changed while it was checked, so"
+          " nothing was written; repeat the call"
       )
   raise RuntimeError(
       f"BigQuery did not store the {event_type} event of issue {issue_id};"
@@ -1951,7 +2755,7 @@ def _is_events_table_missing(
 
 
 def _warn_of_old_summary(client: Client) -> None:
-  """Say so when an earlier version created the view without a status.
+  """Say so when an earlier version created the view without a column.
 
   The view is not replaced, because its definition may have been edited. The
   event does not depend on the view, so a failed look at it is only logged.
@@ -1964,12 +2768,18 @@ def _warn_of_old_summary(client: Client) -> None:
         "Could not check the columns of the view %s: %s", view, error
     )
     return
-  if "status" not in columns:
+  missing = [
+      name
+      for name in ("status", "resolved_by", "reopened_count")
+      if name not in columns
+  ]
+  if missing:
     logger.warning(
-        "The view %s was created by an earlier version and has no status"
-        " column. Drop it, and the next call creates the new one; a view holds"
-        " no rows. list_issues shows the status either way.",
+        "The view %s was created by an earlier version and does not have: %s."
+        " Drop it, and the next call creates the new one; a view holds no rows."
+        " list_issues shows the values either way.",
         view,
+        ", ".join(missing),
     )
 
 
@@ -2170,6 +2980,7 @@ def _evidence_row(
   diagnosed_at = _time_or_now("diagnosed_at", session.diagnosed_at, now)
   facts = _session_facts(session)
   match = _match(diagnosis, identity, facts)
+  session_time = _session_time(facts)
   engine = diagnosis.engine
   judge = diagnosis.judge
   label = judge.label if judge is not None else None
@@ -2193,6 +3004,7 @@ def _evidence_row(
   show_judge = label is not None and not context_applied
   row = {
       **_identity_columns(session, facts),
+      "session_time": _utc(session_time) if session_time else None,
       "failure_time": _utc(_failure_time(facts, match.anchor)),
       "diagnosed_at": diagnosed_at,
       "outcome": diagnosis.outcome,

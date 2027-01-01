@@ -169,6 +169,228 @@ class TestBigQuerySessionMemory:
     assert episodes[0].user_message == "Previous question"
     assert episodes[0].agent_response == "Previous answer"
 
+  @staticmethod
+  async def _episodes(session_memory, mock_client, turns):
+    """Runs get_recent_context over (session, event, text, minute) rows."""
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        {
+            "session_id": session_id,
+            "event_type": event_type,
+            "timestamp": start + timedelta(minutes=minute),
+            "content_summary": (
+                text if event_type == "USER_MESSAGE_RECEIVED" else None
+            ),
+            "response": (
+                None if event_type == "USER_MESSAGE_RECEIVED" else text
+            ),
+            "agent": "agent",
+        }
+        for session_id, event_type, text, minute in turns
+    ]
+    # The query returns the newest rows first.
+    rows.sort(key=lambda row: row["timestamp"], reverse=True)
+    return await TestBigQuerySessionMemory._read(
+        session_memory, mock_client, rows
+    )
+
+  @staticmethod
+  async def _read(session_memory, mock_client, rows):
+    """Runs get_recent_context over rows in the given order."""
+    mock_client.query.return_value.result.return_value = rows
+    episodes = await session_memory.get_recent_context(
+        user_id="user-123", current_session_id="sess-current"
+    )
+    return {
+        episode.session_id: (episode.user_message, episode.agent_response)
+        for episode in episodes
+    }
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "response_event", ["LLM_RESPONSE", "AGENT_COMPLETED"]
+  )
+  async def test_unanswered_message_does_not_take_an_earlier_response(
+      self, session_memory, mock_client, response_event
+  ):
+    """An unanswered last message has no response, per session."""
+    episodes = await self._episodes(
+        session_memory,
+        mock_client,
+        [
+            # Read after the skipped response, and older than its message.
+            ("older", "USER_MESSAGE_RECEIVED", "Price of 3000?", 0),
+            ("older", response_event, "45 USD", 1),
+            ("unanswered", "USER_MESSAGE_RECEIVED", "Price of 1042?", 2),
+            ("unanswered", response_event, "78 USD", 3),
+            ("answered", "USER_MESSAGE_RECEIVED", "Price of 2000?", 4),
+            ("answered", response_event, "12 USD", 5),
+            ("unanswered", "USER_MESSAGE_RECEIVED", "Cancel order 1042", 6),
+            ("answered", "USER_MESSAGE_RECEIVED", "Cancel order 2000", 7),
+            ("answered", response_event, "Order 2000 cancelled", 8),
+        ],
+    )
+
+    assert episodes == {
+        "older": ("Price of 3000?", "45 USD"),
+        "unanswered": ("Cancel order 1042", None),
+        "answered": ("Cancel order 2000", "Order 2000 cancelled"),
+    }
+
+  @pytest.mark.asyncio
+  async def test_response_after_a_message_without_text_is_kept(
+      self, session_memory, mock_client
+  ):
+    """ADK 1.x logs a resumed run as a message without text."""
+    episodes = await self._episodes(
+        session_memory,
+        mock_client,
+        [
+            ("resumed", "USER_MESSAGE_RECEIVED", "Refund order 1042", 0),
+            ("resumed", "LLM_RESPONSE", "call: request_confirmation", 1),
+            ("resumed", "USER_MESSAGE_RECEIVED", "", 2),
+            ("resumed", "LLM_RESPONSE", "Refund issued", 3),
+            # Nothing after the message without text.
+            ("trailing", "USER_MESSAGE_RECEIVED", "Price of 1042?", 4),
+            ("trailing", "LLM_RESPONSE", "78 USD", 5),
+            ("trailing", "USER_MESSAGE_RECEIVED", "", 6),
+        ],
+    )
+
+    assert episodes == {
+        "resumed": ("Refund order 1042", "Refund issued"),
+        "trailing": ("Price of 1042?", "78 USD"),
+    }
+
+  @pytest.mark.asyncio
+  async def test_response_with_the_same_timestamp_is_kept(
+      self, session_memory, mock_client
+  ):
+    """Rows with equal timestamps come in any order."""
+    episodes = await self._episodes(
+        session_memory,
+        mock_client,
+        [
+            ("tied", "USER_MESSAGE_RECEIVED", "Price of 1042?", 0),
+            ("tied", "AGENT_COMPLETED", "78 USD", 0),
+        ],
+    )
+
+    assert episodes == {"tied": ("Price of 1042?", "78 USD")}
+
+  @pytest.mark.asyncio
+  async def test_earlier_message_does_not_replace_the_message_time(
+      self, session_memory, mock_client
+  ):
+    """Responses are compared with the chosen message, not an earlier one."""
+    episodes = await self._episodes(
+        session_memory,
+        mock_client,
+        [
+            # Equal timestamps, so the message is read before its response.
+            ("s", "USER_MESSAGE_RECEIVED", "Price of 1042?", 0),
+            ("s", "AGENT_COMPLETED", "78 USD", 0),
+            ("s", "USER_MESSAGE_RECEIVED", "Cancel order 1042", 4),
+        ],
+    )
+
+    assert episodes == {"s": ("Cancel order 1042", None)}
+
+  @staticmethod
+  def _row(session_id, event_type, text, **timestamp):
+    """A row with the text in content_summary, and no timestamp by default."""
+    return {
+        "session_id": session_id,
+        "event_type": event_type,
+        "content_summary": text,
+        **timestamp,
+    }
+
+  @staticmethod
+  def _undated(missing):
+    """The timestamp column of a row without a usable timestamp."""
+    if missing == "omitted":
+      return {}
+    if missing == "NaT":
+      return {"timestamp": pytest.importorskip("pandas").NaT}
+    return {"timestamp": {"None": None, "NaN": float("nan")}[missing]}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("missing", ["None", "omitted", "NaN", "NaT"])
+  async def test_response_without_a_timestamp_is_skipped(
+      self, session_memory, mock_client, missing
+  ):
+    """It cannot be placed after the message, and other sessions are kept."""
+    undated = self._undated(missing)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    later = start + timedelta(minutes=1)
+    user, agent = "USER_MESSAGE_RECEIVED", "LLM_RESPONSE"
+
+    episodes = await self._read(
+        session_memory,
+        mock_client,
+        [
+            self._row("dated", agent, "12 USD", timestamp=later),
+            self._row("dated", user, "Price of 2000?", timestamp=start),
+            self._row("undated", user, "Cancel order 1042", timestamp=start),
+            # ORDER BY timestamp DESC puts NULL last.
+            self._row("undated", agent, "78 USD", **undated),
+        ],
+    )
+
+    assert episodes == {
+        "dated": ("Price of 2000?", "12 USD"),
+        "undated": ("Cancel order 1042", None),
+    }
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("missing", ["None", "omitted", "NaN", "NaT"])
+  async def test_message_without_a_timestamp_keeps_the_response(
+      self, session_memory, mock_client, missing
+  ):
+    """Without the time of the message, no response is known to be older."""
+    undated = self._undated(missing)
+
+    episodes = await self._read(
+        session_memory,
+        mock_client,
+        [
+            self._row("s", "USER_MESSAGE_RECEIVED", "Price?", **undated),
+            self._row("s", "LLM_RESPONSE", "78 USD", **undated),
+        ],
+    )
+
+    assert episodes == {"s": ("Price?", "78 USD")}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "message_tz, response_tz", [(timezone.utc, None), (None, timezone.utc)]
+  )
+  async def test_naive_and_aware_timestamps_are_compared_as_utc(
+      self, session_memory, mock_client, message_tz, response_tz
+  ):
+    """A naive timestamp is UTC, whichever of the two rows has it."""
+    message_time = datetime(2026, 1, 1, 12, 0, tzinfo=message_tz)
+    response_time = datetime(2026, 1, 1, 12, 0, tzinfo=response_tz)
+    minute = timedelta(minutes=1)
+    user, agent = "USER_MESSAGE_RECEIVED", "LLM_RESPONSE"
+
+    episodes = await self._read(
+        session_memory,
+        mock_client,
+        [
+            self._row("same", user, "Price of 2000?", timestamp=message_time),
+            self._row("same", agent, "12 USD", timestamp=response_time),
+            self._row("old", user, "Cancel 1042", timestamp=message_time),
+            self._row("old", agent, "78 USD", timestamp=response_time - minute),
+        ],
+    )
+
+    assert episodes == {
+        "same": ("Price of 2000?", "12 USD"),
+        "old": ("Cancel 1042", None),
+    }
+
 
 @pytest.mark.parametrize(
     "memory_class",

@@ -1304,3 +1304,108 @@ class TestAggregateGraderWeightsAndValidation:
         "scores",
         "passed",
     }
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_counts_an_unscored_criterion_as_zero():
+  """The judge leaves an unscored criterion out of its scores; the grader
+  still averages it as 0.0, so the weighted score doesn't go up."""
+  judge = LLMAsJudge.correctness(threshold=0.0).add_criterion(
+      "helpfulness",
+      "H {trace_text} {final_response}",
+      "helpfulness",
+      threshold=0.0,
+  )
+  replies = {"H": "No score, sorry."}
+
+  async def generate(model, contents, config):
+    text = replies.get(contents.split(" ", 1)[0], '{"correctness": 9}')
+    return MagicMock(text=text, candidates=[])
+
+  client = MagicMock()
+  client.aio.models.generate_content = AsyncMock(side_effect=generate)
+  with patch("google.genai.Client", return_value=client):
+    verdict = (
+        await AggregateGrader(WeightedStrategy(threshold=0.5))
+        .add_llm_grader(judge)
+        .evaluate(trace_text="trace", final_response="response")
+    )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"correctness": 0.9, "helpfulness": 0.0}
+  assert result.passed is False
+  assert verdict.final_score == pytest.approx(0.45)
+  assert verdict.passed is False
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_keeps_a_score_for_a_name_it_did_not_ask_for():
+  """A score under a name that isn't one of the judge's criteria is kept
+  next to the criteria's scores."""
+  judge = LLMAsJudge.correctness(threshold=0.5)
+  judge.evaluate_session = AsyncMock(
+      return_value=SessionScore(
+          session_id="",
+          scores={"correctness": 0.8, "extra": 0.3},
+          passed=True,
+      )
+  )
+
+  verdict = (
+      await AggregateGrader(WeightedStrategy(threshold=0.5))
+      .add_llm_grader(judge)
+      .evaluate(trace_text="trace", final_response="response")
+  )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"correctness": 0.8, "extra": 0.3}
+  assert result.passed is True
+
+
+class _OwnNamesJudge(LLMAsJudge):
+  """A judge subclass that reports its own score names."""
+
+  def __init__(self, scores, passed):
+    super().__init__(name="own_names")
+    self.add_criterion("quality", "{trace_text} {final_response}", "quality")
+    self._result = SessionScore(session_id="", scores=scores, passed=passed)
+
+  async def evaluate_session(self, trace_text, final_response):
+    return self._result
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_keeps_a_passing_subclass_scores_as_reported():
+  """A passing session's scores are used as reported, so a subclass with
+  its own score names doesn't get a 0.0 for a criterion it never scores."""
+  judge = _OwnNamesJudge({"tone": 0.8, "clarity": 0.6}, passed=True)
+
+  verdict = (
+      await AggregateGrader(WeightedStrategy(threshold=0.5))
+      .add_llm_grader(judge)
+      .evaluate(trace_text="trace", final_response="response")
+  )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"tone": 0.8, "clarity": 0.6}
+  assert result.passed is True
+  assert verdict.final_score == pytest.approx(0.7)
+  assert verdict.passed is True
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_adds_zero_for_a_failed_subclass_criterion():
+  """When the session failed, a criterion missing from the scores still
+  counts as 0.0, for a subclass too."""
+  judge = _OwnNamesJudge({"tone": 0.8}, passed=False)
+
+  verdict = (
+      await AggregateGrader(WeightedStrategy(threshold=0.3))
+      .add_llm_grader(judge)
+      .evaluate(trace_text="trace", final_response="response")
+  )
+
+  [result] = verdict.grader_results
+  assert result.scores == {"quality": 0.0, "tone": 0.8}
+  assert result.passed is False
+  assert verdict.final_score == pytest.approx(0.4)

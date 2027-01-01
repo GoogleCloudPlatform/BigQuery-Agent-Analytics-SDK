@@ -97,14 +97,84 @@ def _is_cut_off(text: str, error: json.JSONDecodeError) -> bool:
   return False
 
 
+# Accepts raw control characters such as newlines inside strings. Those make
+# the text invalid JSON, so the strict decoder stops at the first one, but a
+# judge can still write them; this decoder reads on to see whether the value
+# was cut off.
+_LENIENT_DECODER = json.JSONDecoder(strict=False)
+
+
 def _is_cut_off_at(text: str, start: int) -> bool:
-  """Tells whether the JSON value starting at ``start`` is cut off."""
+  """Tells whether the JSON value starting at ``start`` is cut off.
+
+  Raw control characters inside strings are read through, so a value that
+  holds one is still checked to its end. A value that can't be decoded at
+  all (an integer past Python's digit limit, or nesting too deep) counts as
+  cut off too, so the caller doesn't fall back to one element of it.
+  """
   try:
-    json.JSONDecoder().raw_decode(text, start)
+    _LENIENT_DECODER.raw_decode(text, start)
   except json.JSONDecodeError as e:
     return _is_cut_off(text, e)
   except (ValueError, RecursionError):
+    return True
+  return False
+
+
+# Like the closing-fence scan in strip_markdown_fences, but a string may run
+# across lines, so a fence inside a multiline string isn't taken as the end.
+_MULTILINE_FENCE_BODY_RE = re.compile(
+    r'(?:"(?:\\.|[^"\\])*"|\\.|(?!```)[\s\S])*'
+)
+
+
+def _fence_body_with_multiline_strings(
+    text: str, stripped: str
+) -> Optional[str]:
+  """Returns the fenced JSON again when a fence inside a string cut it short.
+
+  strip_markdown_fences reads strings only within a line, so in a reply such
+  as '```json\n[{"note": "a\n```py\nx\n```\nb"}]\n```' it stops at the
+  fence inside the string and the JSON looks cut off. This scans the reply
+  again letting strings run across lines, and returns the longer body only
+  when it is one complete JSON value (raw control characters allowed).
+  Otherwise, as for a reply that really was cut off, it returns None.
+  """
+  text = text.strip()
+  if not text.startswith("```"):
+    return None
+  body = re.sub(r"^```[a-zA-Z0-9]*\s*\n?", "", text)
+  body = _MULTILINE_FENCE_BODY_RE.match(body).group().strip()
+  if len(body) <= len(stripped):
+    return None
+  try:
+    _, end = _LENIENT_DECODER.raw_decode(body)
+  except (ValueError, RecursionError):
+    return None
+  return body if end == len(body) else None
+
+
+def _is_cut_off_on_recheck(
+    stripped: str,
+    before_fence: Optional[str],
+    bracket: int,
+    error: json.JSONDecodeError,
+) -> bool:
+  """Checks again, in two cases, whether the array at ``bracket`` is cut off.
+
+  The strict decode of ``stripped`` can stop before the real end of the
+  reply: at a raw control character inside a string, or at a closing fence
+  that comes after the cut. In those cases the array is decoded again,
+  without the fence and reading through control characters. Any other error
+  sits well before the fence, and decoding again would only repeat it.
+  """
+  control_character = error.msg.startswith("Invalid control character")
+  if before_fence is not None:
+    if control_character or error.pos >= len(before_fence) - _MAX_PARTIAL_TAIL:
+      return _is_cut_off_at(before_fence, bracket)
     return False
+  if control_character:
+    return _is_cut_off_at(stripped, bracket)
   return False
 
 
@@ -123,7 +193,7 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
   try:
     return json.loads(stripped)
   except (json.JSONDecodeError, TypeError):
-    pass
+    stripped = _fence_body_with_multiline_strings(text, stripped) or stripped
   except (ValueError, RecursionError):
     # Decoding hit an integer longer than Python's digit limit or nesting
     # too deep to decode. The decoder raises these before it reaches the end,
@@ -156,8 +226,8 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
     try:
       result, end = decoder.raw_decode(stripped, bracket)
     except json.JSONDecodeError as e:
-      if _is_cut_off(stripped, e) or (
-          before_fence is not None and _is_cut_off_at(before_fence, bracket)
+      if _is_cut_off(stripped, e) or _is_cut_off_on_recheck(
+          stripped, before_fence, bracket, e
       ):
         # The array was cut off before it closed, as in '[{"a": 1}, {"b":'
         # or '[{"a": 1}, {"b": tru'.

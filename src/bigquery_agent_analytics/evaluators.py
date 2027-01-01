@@ -142,6 +142,15 @@ def _empty_reply_reason(response) -> str:
   return f"finish_reason={finish_reason}"
 
 
+class _FailedCallScore(float):
+  """The 0.0 that ``LLMAsJudge._judge_criterion`` returns when the call raises.
+
+  It fails the criterion at any threshold. A float subclass keeps the
+  method's two-value ``(score, feedback)`` result, which existing
+  wrappers of the method return.
+  """
+
+
 class LLMAsJudge:
   """Legacy criterion-based evaluator using the Gemini API per session.
 
@@ -247,7 +256,14 @@ class LLMAsJudge:
         final_response: Final agent response.
 
     Returns:
-        SessionScore with LLM-judged scores.
+        SessionScore with LLM-judged scores. A criterion whose reply has
+        no usable score (empty, unreadable or out of range) is left out
+        of ``scores`` and fails the session at any threshold, as on the
+        ``ML.GENERATE_TEXT`` judge path (``AI.GENERATE`` clamps an
+        out-of-range score into 0-10 instead). A judge call that raises
+        (an API error, a timeout, or ``google-genai`` not installed) is
+        recorded as a failed ``0.0`` score, and also fails at any
+        threshold.
     """
     scores: dict[str, float] = {}
     feedback_parts: list[str] = []
@@ -259,10 +275,14 @@ class LLMAsJudge:
           trace_text,
           final_response,
       )
-      scores[criterion.name] = score
       if feedback:
         feedback_parts.append(f"{criterion.name}: {feedback}")
-      if score < criterion.threshold:
+      if score is None:
+        passed = False
+        continue
+      call_failed = isinstance(score, _FailedCallScore)
+      scores[criterion.name] = 0.0 if call_failed else score
+      if call_failed or score < criterion.threshold:
         passed = False
 
     return SessionScore(
@@ -277,8 +297,16 @@ class LLMAsJudge:
       criterion: _JudgeCriterion,
       trace_text: str,
       final_response: str,
-  ) -> tuple[float, str]:
-    """Evaluates one criterion via LLM call."""
+  ) -> tuple[Optional[float], str]:
+    """Evaluates one criterion via LLM call.
+
+    Returns ``(score, feedback)``, the same two values as before, so code
+    that wraps this method keeps working. The score is ``None`` when the
+    reply has no usable score, so the caller can tell it apart from a
+    real 0. When the call itself raises, the score is a
+    ``_FailedCallScore`` of ``0.0``, so the criterion fails at any
+    threshold.
+    """
     prompt = criterion.prompt_template.format(
         trace_text=trace_text,
         final_response=final_response or "No response.",
@@ -305,30 +333,39 @@ class LLMAsJudge:
             "LLM judge: the model returned no text (%s).",
             escape_log_text(reason),
         )
-        return 0.0, f"The judge model returned no text ({reason})."
+        return None, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
       if isinstance(result, dict) and criterion.score_key in result:
+        invalid = "Invalid judge score: expected a number from 0 to 10"
         value = result[criterion.score_key]
         if isinstance(value, bool):
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
-        raw = float(value)
+          return None, invalid
+        try:
+          raw = float(value)
+        except (TypeError, ValueError, OverflowError) as e:
+          # A score that isn't a number is a bad reply, not a failed call:
+          # leave the criterion unscored. The error quotes the reply, so
+          # escape it for the CLI's stderr as below.
+          logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
+          return None, str(e)
         if not math.isfinite(raw) or not 0 <= raw <= 10:
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
+          return None, invalid
         score = raw / 10.0  # Normalize 0-10 to 0-1
         justification = result.get("justification", "")
         return score, justification
 
-      return 0.0, text
+      return None, text
 
     except ImportError:
       logger.warning("google-genai not installed, skipping LLM judge.")
-      return 0.0, "google-genai not installed"
+      return _FailedCallScore(0.0), "google-genai not installed"
     except Exception as e:
       # The error can quote the judge's reply, and the CLI prints SDK
       # warnings to stderr, which a CI runner parses for commands.
-      logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
-      return 0.0, str(e)
+      message = str(e) or type(e).__name__
+      logger.warning("LLM judge failed: %s", escape_log_text(message))
+      return _FailedCallScore(0.0), message
 
   # ---- Pre-built evaluators ---- #
 
@@ -417,20 +454,81 @@ _JUDGE_FINAL_RESPONSES = _final_response_sql(
     "`{project}.{dataset}.{table}`", "{where}"
 )
 
-_AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE = (
+# Limits on the judge's transcript, the same as ``dossier_from_events`` uses for
+# one tool result and for the whole text.
+_JUDGE_MAX_JSON_CHARS = 8000
+_JUDGE_MAX_TRACE_CHARS = 200_000
+_JUDGE_CUT_MARKER = " ... [truncated]"
+
+# A request for credentials can hold tokens or authorization codes, so the judge
+# only gets the name of the tool that asked. ADK also logs the request as a
+# TOOL_PAUSED row with the same content, which the pause kind and ADK's own tool
+# name identify.
+_JUDGE_CREDENTIAL_EVENTS = (
+    "HITL_CREDENTIAL_REQUEST",
+    "HITL_CREDENTIAL_REQUEST_COMPLETED",
+)
+_JUDGE_CREDENTIAL_PAUSE_KIND = "hitl_credential"
+_JUDGE_CREDENTIAL_TOOL = "adk_request_credential"
+
+
+def _judge_cut_sql(expression: str, limit: int) -> str:
+  """SQL for *expression*, cut to *limit* characters with a marker."""
+  return (
+      f"CASE WHEN LENGTH({expression}) > {limit}"
+      f" THEN CONCAT(SUBSTR({expression}, 1, {limit}), '{_JUDGE_CUT_MARKER}')"
+      f" ELSE {expression} END"
+  )
+
+
+# One event's text in the judge's transcript: the message, the model's or a
+# remote agent's reply, or a tool event's name, arguments and result as JSON,
+# then the error if there is one. ``client._judge_event_text`` is the same rule
+# in Python for the Gemini API judge.
+_JUDGE_EVENT_TEXT_SQL = f"""\
+CASE
+          WHEN event_type IN {_JUDGE_CREDENTIAL_EVENTS}
+            OR JSON_VALUE(attributes, '$.adk.pause_kind')
+              = '{_JUDGE_CREDENTIAL_PAUSE_KIND}'
+            OR JSON_VALUE(content, '$.tool') = '{_JUDGE_CREDENTIAL_TOOL}'
+            THEN COALESCE(JSON_VALUE(content, '$.tool'), '')
+          ELSE LTRIM(CONCAT(
+            COALESCE(
+              NULLIF(JSON_VALUE(content, '$.text_summary'), ''),
+              NULLIF(JSON_VALUE(content, '$.response'), ''),
+              CASE
+                WHEN JSON_TYPE(JSON_QUERY(content, '$.response'))
+                  IN ('object', 'array')
+                  THEN {_judge_cut_sql(
+                      "TO_JSON_STRING(JSON_QUERY(content, '$.response'))",
+                      _JUDGE_MAX_JSON_CHARS,
+                  )}
+              END,
+              NULLIF(JSON_VALUE(content, '$.artifacts[0].parts[0].text'), ''),
+              CASE
+                WHEN NULLIF(JSON_VALUE(content, '$.tool'), '') IS NOT NULL
+                  THEN {_judge_cut_sql(
+                      "TO_JSON_STRING(content)", _JUDGE_MAX_JSON_CHARS
+                  )}
+              END,
+              ''
+            ),
+            COALESCE(CONCAT(' error: ', NULLIF(error_message, '')), '')
+          ), ' ')
+        END"""
+
+# The sessions that the judge scores, with each transcript cut to its limit.
+_JUDGE_SESSION_TRACES_SQL = (
     """\
-WITH """
-    + _JUDGE_FINAL_RESPONSES
-    + """,
-session_traces AS (
+full_traces AS (
   SELECT
     session_id,
     STRING_AGG(
       CONCAT(
         event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
+        """
+    + _JUDGE_EVENT_TEXT_SQL
+    + """
       ),
       '\\n' ORDER BY timestamp
     ) AS trace_text,
@@ -441,8 +539,27 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
+),
+session_traces AS (
+  SELECT
+    session_id,
+    """
+    + _judge_cut_sql("trace_text", _JUDGE_MAX_TRACE_CHARS)
+    + """ AS trace_text,
+    final_response
+  FROM full_traces
+)"""
 )
+
+_AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE = (
+    """\
+WITH """
+    + _JUDGE_FINAL_RESPONSES
+    + ",\n"
+    + _JUDGE_SESSION_TRACES_SQL
+    + """
 SELECT
   session_id,
   trace_text,
@@ -618,28 +735,9 @@ _LEGACY_LLM_JUDGE_BATCH_QUERY = (
     """\
 WITH """
     + _JUDGE_FINAL_RESPONSES
-    + """,
-session_traces AS (
-  SELECT
-    session_id,
-    STRING_AGG(
-      CONCAT(
-        event_type, ': ',
-        COALESCE(
-          JSON_VALUE(content, '$.text_summary'), ''
-        )
-      ),
-      '\\n' ORDER BY timestamp
-    ) AS trace_text,
-    -- The final answer, chosen like Trace.final_response.
-    ANY_VALUE(final_responses.final_response) AS final_response
-  FROM `{project}.{dataset}.{table}`
-  LEFT JOIN final_responses USING (session_id)
-  WHERE {where}
-  GROUP BY session_id
-  HAVING LENGTH(trace_text) > 10
-  LIMIT @trace_limit
-)
+    + ",\n"
+    + _JUDGE_SESSION_TRACES_SQL
+    + """
 SELECT
   session_id,
   trace_text,

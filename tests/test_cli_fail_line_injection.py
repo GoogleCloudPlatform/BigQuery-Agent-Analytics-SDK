@@ -55,6 +55,7 @@ from typer.testing import CliRunner
 from bigquery_agent_analytics import client as client_module
 from bigquery_agent_analytics import evalbench
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics.cli import _emit_evaluate_failures
 from bigquery_agent_analytics.cli import _format_feedback_snippet
 from bigquery_agent_analytics.cli import app
 from bigquery_agent_analytics.evaluators import EvaluationReport
@@ -467,13 +468,54 @@ def test_judge_chosen_metric_name_cannot_carry_a_workflow_command(
   fail_lines = [line for line in result.stderr.splitlines() if "FAIL" in line]
   assert fail_lines == [
       f"  FAIL session=ordinary-session metric={rendered} score=0"
-      ' feedback="low"'
+      ' feedback="low"',
+      "  FAIL session=ordinary-session metric=correctness unscored"
+      ' threshold=0.5 feedback="low"',
   ]
   if fmt == "text":
     assert f"    {rendered}: 0.000" in result.stdout.splitlines()
   else:
     report = _decoded_report(result.stdout, fmt)
     assert report["aggregate_scores"] == {metric_name: 0.0}
+
+
+@pytest.mark.parametrize(
+    "metric_name, rendered",
+    [
+        ("evil\n::debug::forged", "evil\\n::debug::forged"),
+        ("evil\r::debug::forged", "evil\\r::debug::forged"),
+        ("evil ##[debug]x", "evil ##\\x5bdebug]x"),
+    ],
+    ids=["lf", "cr", "legacy-marker"],
+)
+def test_recorded_unscored_criterion_name_cannot_carry_a_workflow_command(
+    capsys, metric_name, rendered
+):
+  report = EvaluationReport(
+      dataset="test",
+      evaluator_name="correctness_judge",
+      total_sessions=1,
+      passed_sessions=0,
+      failed_sessions=1,
+      created_at=_NOW,
+      session_scores=[
+          SessionScore(
+              session_id="ordinary-session",
+              scores={},
+              passed=False,
+              details={"unscored_criteria": [metric_name]},
+          )
+      ],
+  )
+
+  _emit_evaluate_failures(report, judge_thresholds={metric_name: 0.5})
+
+  err = capsys.readouterr().err
+  assert _command_lines(err) == []
+  assert [line for line in err.splitlines() if "FAIL" in line] == [
+      f"  FAIL session=ordinary-session metric={rendered} unscored"
+      " threshold=0.5"
+  ]
 
 
 @pytest.mark.parametrize("command", ["evaluate", "evalbench-score"])
@@ -564,7 +606,7 @@ def test_judge_warning_is_escaped_when_logged(caplog):
 
 
 def _llm_response_row(session_id):
-  """A trace-listing row for an LLM_RESPONSE event whose response is a number.
+  """A trace-listing row for an LLM_RESPONSE event whose text is a number.
 
   Judging the trace fails: ``Span.summary`` calls ``len()`` on the number.
   """
@@ -578,7 +620,7 @@ def _llm_response_row(session_id):
       "trace_id": "trace-1",
       "span_id": "span-1",
       "parent_span_id": None,
-      "content": {"response": 7},
+      "content": {"text": 7},
       "content_parts": [],
       "attributes": {"root_agent_name": "root_agent", "experiment_id": "job-1"},
       "latency_ms": None,

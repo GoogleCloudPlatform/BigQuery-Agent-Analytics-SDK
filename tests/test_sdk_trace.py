@@ -199,6 +199,20 @@ class TestSpan:
     assert span.event_type == "UNKNOWN"
     assert span.has_error is False
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [
+          ("", "UNKNOWN"),
+          ("  ", "UNKNOWN"),
+          ("\n", "UNKNOWN"),
+          (" TOOL_STARTING ", " TOOL_STARTING "),
+      ],
+  )
+  def test_from_bigquery_row_normalizes_blank_event_type(self, value, expected):
+    span = Span.from_bigquery_row({"event_type": value})
+
+    assert span.event_type == expected
+
   def test_from_bigquery_row_normalizes_nullable_correlation_ids(self):
     pd = pytest.importorskip("pandas")
 
@@ -1083,6 +1097,63 @@ class TestSpan:
 
     output = json.loads(format_output(span), parse_constant=reject_constant)
     assert output["content"]["response"]["score"] is None
+
+  @pytest.mark.parametrize("dtype", ("float16", "float32", "float64"))
+  def test_final_response_writes_numpy_infinity_as_text(self, dtype):
+    np = pytest.importorskip("numpy")
+    scores = np.array([[np.inf, -np.inf], [np.nan, 1.5]], dtype=dtype)
+    self._assert_strict_response(
+        {"best": scores[0, 0], "scores": scores},
+        {
+            "best": "Infinity",
+            "scores": [["Infinity", "-Infinity"], [None, 1.5]],
+        },
+    )
+
+  def test_final_response_writes_native_non_finite_values(self):
+    self._assert_strict_response(
+        [("é NaN", math.inf, -math.inf, math.nan), {"finite": -0.0}],
+        [["é NaN", "Infinity", "-Infinity", None], {"finite": -0.0}],
+    )
+
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [(math.nan, "[null]"), (math.inf, '["Infinity"]')],
+  )
+  def test_final_response_writes_a_single_constant(self, value, expected):
+    assert self._final_response([value]) == expected
+
+  def test_final_response_rewrites_only_bare_constants(self):
+    assert self._final_response(
+        {1: "a", "1": 'NaN "Infinity\\', "x": math.inf}
+    ) == (r'{"1":"a","1":"NaN \"Infinity\\","x":"Infinity"}')
+
+  def test_loaded_answer_keeps_a_numeric_infinity(self):
+    span = Span.from_bigquery_row(
+        {"event_type": "AGENT_RESPONSE", "content": {"response": [math.inf]}}
+    )
+    assert span.content["response"] == [math.inf]
+
+  def test_span_summary_keeps_a_bare_infinity(self):
+    span = Span.from_bigquery_row(
+        {"event_type": "USER_MESSAGE_RECEIVED", "content": [math.inf]}
+    )
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert "[Infinity]" in format_output(trace, fmt="text")
+
+  def _final_response(self, value):
+    span = Span.from_bigquery_row(
+        {"event_type": "AGENT_RESPONSE", "content": {"response": value}}
+    )
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    return trace.final_response
+
+  def _assert_strict_response(self, value, expected):
+    def reject_constant(value):
+      raise ValueError(f"Unexpected JSON constant: {value}")
+
+    text = self._final_response(value)
+    assert json.loads(text, parse_constant=reject_constant) == expected
 
   def test_from_bigquery_row_normalizes_numpy_dict_keys(self):
     np = pytest.importorskip("numpy")
@@ -2387,6 +2458,14 @@ class TestTraceFilter:
     assert where == "TRUE"
     assert len(params) == 1  # trace_limit
 
+  def test_event_types_match_literally(self):
+    where, params = TraceFilter(event_types=["", "UNKNOWN"]).to_sql_conditions()
+    assert where == "event_type IN UNNEST(@event_types)"
+    assert next(p for p in params if p.name == "event_types").values == [
+        "",
+        "UNKNOWN",
+    ]
+
   def test_time_range_filter(self):
     filt = TraceFilter(
         start_time=datetime(2024, 1, 1, tzinfo=timezone.utc),
@@ -2836,6 +2915,34 @@ class TestSpanOtelCorrelation:
     span = Span.from_bigquery_row(row)
 
     assert getattr(span, field) == expected
+
+  @pytest.mark.parametrize(
+      "field", ["otel_span_id", "otel_trace_id", "source_event_id"]
+  )
+  def test_empty_correlation_ids_become_none(self, field):
+    row = self._row(
+        otel_span_id="",
+        otel_trace_id="",
+        source_event_id="",
+        attributes={
+            "otel": {"span_id": "", "trace_id": ""},
+            "adk": {"source_event_id": ""},
+            "source_event_id": "",
+        },
+    )
+
+    assert getattr(Span.from_bigquery_row(row), field) is None
+
+  def test_empty_source_event_ids_fall_back_to_legacy_key(self):
+    row = self._row(
+        source_event_id="",
+        attributes={
+            "adk": {"source_event_id": ""},
+            "source_event_id": "evt-legacy",
+        },
+    )
+
+    assert Span.from_bigquery_row(row).source_event_id == "evt-legacy"
 
   @pytest.mark.parametrize(
       "attributes",

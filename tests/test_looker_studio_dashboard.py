@@ -1571,9 +1571,10 @@ def test_bqca_sharing_records_owner_public_link_but_no_outside_check():
   """Public link sharing is on, but no outside account has verified it.
 
   On 2026-10-09 the owner turned on link sharing for anyone with the link.
-  link_access records that owner-side intent, as for the ADK template; only
-  the external-identity copy canary shows that an outside account can copy
-  the report, and it has not run, so nothing may claim verified access.
+  link_access records that owner-side intent, as for the ADK template. On
+  2026-12-28 the Permissions API confirmed the link role, but it does not
+  show whether viewers may copy the report. Only the external-identity copy
+  canary does, and it has not run, so nothing may claim verified access.
   """
   bqca = yaml.safe_load(
       (DASHBOARD / "bindings/bqca_report_template.yaml").read_text()
@@ -1586,12 +1587,15 @@ def test_bqca_sharing_records_owner_public_link_but_no_outside_check():
       "permissions_api_link_role_check",
       "external_identity_link_access_check",
   }
-  for control in controls.values():
-    assert control["last_result"] == "NOT_RUN"
-    assert control["last_observed_date"] is None
+  api_check = controls["permissions_api_link_role_check"]
+  assert api_check["last_result"] == "LINK_VIEWER_ALLUSERS_PRESENT"
+  assert api_check["last_observed_date"] == "2026-12-28"
   canary = controls["external_identity_link_access_check"]
+  assert canary["last_result"] == "NOT_RUN"
+  assert canary["last_observed_date"] is None
   assert canary["link_access_verified_date"] is None
   assert canary["last_identity_class"] == "unknown"
+  assert attestation["next_due_date"] == "2026-11-08"
   assert [
       issue["status"]
       for issue in bqca["known_live_issues"]
@@ -1621,6 +1625,194 @@ def test_bqca_sharing_records_owner_public_link_but_no_outside_check():
     html_text = " ".join((DASHBOARD / "docs" / name).read_text().split())
     assert "2026-10-09" not in html_text, name
     assert "outside-account copy check" not in html_text, name
+
+
+def test_bqca_external_access_attestation_is_dated_or_tracked():
+  """#515: the BQCA attestation follows the rules of the ADK one.
+
+  test_external_access_attestation_is_dated_or_tracked explains the evidence
+  that PASSING and FAILING need. BQCA has a third status,
+  PENDING_EXTERNAL_IDENTITY_CHECK, for a template whose copy canary has never
+  run: the canary has no result, date or identity, nothing is verified, and
+  the tracked issue stays OPEN. The first canary is due at most 35 days after
+  published_date. A dated Permissions API read may accompany that status, but
+  it neither verifies access nor moves the deadline. The checks below read the
+  committed binding without the validator, so that the two agree only if both
+  are right.
+  """
+  validator = _load_dashboard_module("validate_contracts")
+  assert [e for e in validator.validate_bqca() if "external_access" in e] == []
+
+  report = yaml.safe_load(
+      (DASHBOARD / "bindings/bqca_report_template.yaml").read_text()
+  )
+  attestation = report["external_access_verification"]
+  assert len(attestation["controls"]) == 2
+  controls = {control["method"]: control for control in attestation["controls"]}
+  assert set(controls) == {
+      "permissions_api_link_role_check",
+      "external_identity_link_access_check",
+  }
+  today = _latest_calendar_date()
+
+  api_check = controls["permissions_api_link_role_check"]
+  assert (
+      api_check["limitation"] == "does_not_expose_viewer_copy_disable_control"
+  )
+  canary = controls["external_identity_link_access_check"]
+  assert "c.explain=true" in canary["protocol"]
+  assert canary["last_identity_class"] in {
+      "personal",
+      "managed_verified_policy",
+      "unknown",
+  }
+  assert attestation["cadence"] == "monthly_manual_until_automated"
+
+  tracking_issue = attestation["tracking_issue"]
+  assert tracking_issue
+  tracked_entries = [
+      entry
+      for entry in report["known_live_issues"]
+      if entry["issue"] == tracking_issue
+  ]
+  assert tracked_entries, "resolve the tracked incident, never delete it"
+  for entry in tracked_entries:
+    assert entry["status"] in {"OPEN", "RESOLVED"}
+    incident = datetime.date.fromisoformat(entry["reported_date"])
+    if entry["status"] == "OPEN":
+      assert entry.get("resolution_observed_date") is None
+      assert incident <= today
+    else:
+      resolution = datetime.date.fromisoformat(
+          entry["resolution_observed_date"]
+      )
+      assert incident <= resolution <= today
+  open_tracked = any(entry["status"] == "OPEN" for entry in tracked_entries)
+  next_due = datetime.date.fromisoformat(attestation["next_due_date"])
+  published = datetime.date.fromisoformat(report["published_date"])
+  assert published <= today
+  max_interval = datetime.timedelta(days=35)
+
+  api_observed = None
+  if api_check["last_result"] == "NOT_RUN":
+    assert api_check["last_observed_date"] is None
+  else:
+    assert api_check["last_result"] in {
+        "LINK_VIEWER_ALLUSERS_PRESENT",
+        "LINK_VIEWER_ALLUSERS_ABSENT",
+    }
+    api_observed = datetime.date.fromisoformat(api_check["last_observed_date"])
+    assert api_observed <= today, "an observation cannot be dated in the future"
+
+  status = attestation["status"]
+  assert status in {"PASSING", "FAILING", "PENDING_EXTERNAL_IDENTITY_CHECK"}
+  if status == "PENDING_EXTERNAL_IDENTITY_CHECK":
+    assert canary["last_result"] == "NOT_RUN"
+    assert canary["last_observed_date"] is None
+    assert canary["link_access_verified_date"] is None
+    assert canary["last_identity_class"] == "unknown"
+    assert open_tracked, "an unverified template must stay an OPEN live issue"
+    assert published < next_due <= published + max_interval
+    # Whether next_due has passed is for the scheduled staleness workflow.
+    return
+
+  assert api_observed is not None
+  canary_observed = datetime.date.fromisoformat(canary["last_observed_date"])
+  assert (
+      published <= canary_observed <= today
+  ), "a canary runs on the published template, and not in the future"
+  if status == "PASSING":
+    assert report["link_access"] == "PUBLIC"
+    assert api_check["last_result"] == "LINK_VIEWER_ALLUSERS_PRESENT"
+    assert canary["last_result"] == "PASSED"
+    assert canary["last_identity_class"] != "unknown"
+    verified = datetime.date.fromisoformat(canary["link_access_verified_date"])
+    assert api_observed == canary_observed == verified
+    assert not open_tracked, "PASSING contradicts an OPEN live issue"
+    for entry in tracked_entries:
+      assert entry["resolution_observed_date"] == verified.isoformat()
+  else:
+    assert canary["last_result"] == "FAILURE_REPORTED"
+    assert canary["link_access_verified_date"] is None
+    assert open_tracked, "a FAILING status must be an OPEN known live issue"
+  assert canary_observed < next_due <= canary_observed + max_interval
+
+
+# A value for _bqca_binding_with_attestation that removes the field.
+_REMOVED = object()
+
+
+def _bqca_binding_with_attestation(binding, status, changes):
+  """Return `binding` with a new, valid attestation of `status`, then changed.
+
+  The attestation, the live issues, `published_date` and `link_access` are
+  built here rather than read from `binding`, so a test that uses them does
+  not depend on what the committed attestation currently says. `changes` maps
+  `<block>.<field>` to a value or to _REMOVED, where the block is `binding`,
+  `attestation`, `api`, `canary` or `issue`.
+  """
+  issue_ref = "GoogleCloudPlatform/BigQuery-Agent-Analytics-SDK#515"
+  api = {
+      "method": "permissions_api_link_role_check",
+      "protocol": "GET /v1/assets/{report_id}/permissions",
+      "limitation": "does_not_expose_viewer_copy_disable_control",
+      "last_observed_date": "2026-12-27",
+      "last_result": "LINK_VIEWER_ALLUSERS_PRESENT",
+  }
+  canary = {
+      "method": "external_identity_link_access_check",
+      "protocol": "/reporting/create?c.reportId={report_id}&c.explain=true",
+      "last_identity_class": "personal",
+      "last_observed_date": "2026-12-27",
+      "link_access_verified_date": "2026-12-27",
+      "last_result": "PASSED",
+  }
+  issue = {
+      "issue": issue_ref,
+      "reported_date": "2026-10-08",
+      "resolution_observed_date": "2026-12-27",
+      "status": "RESOLVED",
+  }
+  attestation = {
+      "controls": [api, canary],
+      "cadence": "monthly_manual_until_automated",
+      "next_due_date": "2027-01-28",
+      "status": status,
+      "tracking_issue": issue_ref,
+  }
+  if status != "PASSING":
+    canary["link_access_verified_date"] = None
+    issue["status"] = "OPEN"
+    del issue["resolution_observed_date"]
+  if status == "FAILING":
+    canary["last_result"] = "FAILURE_REPORTED"
+  elif status == "PENDING_EXTERNAL_IDENTITY_CHECK":
+    canary["last_result"] = "NOT_RUN"
+    canary["last_observed_date"] = None
+    canary["last_identity_class"] = "unknown"
+    # In the past on purpose: only the staleness workflow reads the clock.
+    attestation["next_due_date"] = "2026-11-08"
+  result = {
+      **binding,
+      "published_date": "2026-10-08",
+      "link_access": "PUBLIC",
+      "external_access_verification": attestation,
+      "known_live_issues": [issue],
+  }
+  blocks = {
+      "binding": result,
+      "attestation": attestation,
+      "api": api,
+      "canary": canary,
+      "issue": issue,
+  }
+  for target, value in changes.items():
+    block, field = target.split(".")
+    if value is _REMOVED:
+      del blocks[block][field]
+    else:
+      blocks[block][field] = value
+  return result
 
 
 def test_bqca_query_reads_only_bqca_events_with_canonical_extractions():
@@ -2591,6 +2783,41 @@ def test_live_attestation_holds_once_either_calendar_reaches_its_date(
   else:
     with pytest.raises(AssertionError, match="is not between published_date"):
       test_bqca_block_datasource_invariants_and_live_attestation_are_recorded()
+
+
+@pytest.mark.parametrize(
+    "clock, latest",
+    [
+        (_UTC_AHEAD, "2026-11-01"),
+        (_LOCAL_AHEAD, "2026-11-01"),
+        (_BOTH_BEFORE, "2026-10-31"),
+    ],
+    ids=["utc-ahead-of-hawaii", "local-ahead-of-utc", "both-before"],
+)
+def test_bqca_external_access_dates_reach_the_later_calendar_and_no_further(
+    monkeypatch, clock, latest
+):
+  """An observation may carry today's date on the local or the UTC calendar.
+
+  Otherwise a check recorded in UTC fails validation west of UTC until the
+  local date catches up.
+  """
+  validator = _load_dashboard_module("validate_contracts")
+  monkeypatch.setattr(validator, "datetime", _frozen_datetime(*clock))
+
+  def errors(observed):
+    return validator.bqca_external_access_errors(
+        _bqca_binding_with_attestation(
+            {},
+            "PENDING_EXTERNAL_IDENTITY_CHECK",
+            {"api.last_observed_date": observed},
+        )
+    )
+
+  assert errors(latest) == []
+  beyond = datetime.date.fromisoformat(latest) + datetime.timedelta(days=1)
+  (error,) = errors(beyond.isoformat())
+  assert f"last_observed_date '{beyond}' is in the future" in error
 
 
 @pytest.mark.usefixtures("openssh")
@@ -6224,31 +6451,312 @@ def test_bqca_json_template_bundle_and_compatibility_profile_parity():
   r3_08_errors = _validate_with_repinned_sql_sha(r3_08_sql)
   assert any("behavioral oracle" in e for e in r3_08_errors), r3_08_errors
 
-  # M08: setting external_access_verification.status = "PASSING" fails while
-  # the copy canary is unverified, even though link_access is PUBLIC.
-  tampered_binding = json.loads(json.dumps(binding))
-  tampered_binding["external_access_verification"]["status"] = "PASSING"
-  m08_errors = validator.validate_bqca(binding_override=tampered_binding)
-  assert any(
-      "external_access_verification.status is PASSING" in e for e in m08_errors
-  ), m08_errors
-  # Once both controls pass and the incident is resolved, PASSING validates,
-  # and still requires link_access: PUBLIC.
-  verified_binding = json.loads(json.dumps(tampered_binding))
-  for control in verified_binding["external_access_verification"]["controls"]:
-    if control["method"] == "permissions_api_link_role_check":
-      control["last_result"] = "LINK_VIEWER_ALLUSERS_PRESENT"
-    else:
-      control["last_result"] = "PASSED"
-      control["link_access_verified_date"] = "2026-10-09"
-  for issue in verified_binding["known_live_issues"]:
-    issue["status"] = "RESOLVED"
-  assert validator.validate_bqca(binding_override=verified_binding) == []
-  verified_binding["link_access"] = "PRIVATE"
-  assert any(
-      "external_access_verification.status is PASSING" in e
-      for e in validator.validate_bqca(binding_override=verified_binding)
-  )
+  # M08: an attestation validates only with the evidence that its status needs.
+  # Every case starts from a valid attestation and changes only the fields that
+  # it lists, so that change is what the validator accepts or rejects.
+  passing, failing = "PASSING", "FAILING"
+  pending = "PENDING_EXTERNAL_IDENTITY_CHECK"
+  api_result, api_date = "api.last_result", "api.last_observed_date"
+  canary_result = "canary.last_result"
+  canary_date = "canary.last_observed_date"
+  identity = "canary.last_identity_class"
+  verified_date = "canary.link_access_verified_date"
+  next_due_date = "attestation.next_due_date"
+  published_date = "binding.published_date"
+  reported_date = "issue.reported_date"
+  resolution_date = "issue.resolution_observed_date"
+  live_issues = "binding.known_live_issues"
+  (open_issue,) = _bqca_binding_with_attestation(binding, pending, {})[
+      "known_live_issues"
+  ]
+  earlier_issue = {
+      **open_issue,
+      "status": "RESOLVED",
+      "resolution_observed_date": "2026-10-20",
+  }
+  for status, changes in (
+      (passing, {}),
+      (failing, {}),
+      (pending, {}),
+      # The next canary is due 1 to 35 days after the last one.
+      (passing, {next_due_date: "2026-12-28"}),
+      (passing, {next_due_date: "2027-01-31"}),
+      (failing, {next_due_date: "2026-12-28"}),
+      (failing, {next_due_date: "2027-01-31"}),
+      # The first canary is due 1 to 35 days after published_date.
+      (pending, {next_due_date: "2026-10-09"}),
+      (pending, {next_due_date: "2026-11-12"}),
+      (passing, {identity: "managed_verified_policy"}),
+      # Everything may happen on one day.
+      (passing, {published_date: "2026-12-27", reported_date: "2026-12-27"}),
+      (failing, {published_date: "2026-12-27", reported_date: "2026-12-27"}),
+      # A failed canary needs neither link role nor a link role read that day.
+      (failing, {api_result: "LINK_VIEWER_ALLUSERS_ABSENT"}),
+      (failing, {api_date: "2026-10-09"}),
+      (failing, {identity: "unknown"}),
+      (failing, {identity: "managed_verified_policy"}),
+      (pending, {api_result: "LINK_VIEWER_ALLUSERS_ABSENT"}),
+      (pending, {api_result: "NOT_RUN", api_date: None}),
+      # An OPEN incident may spell out that it has no resolution date, and an
+      # earlier incident may have been resolved on any day.
+      (failing, {resolution_date: None}),
+      (pending, {resolution_date: None}),
+      (failing, {live_issues: [open_issue, earlier_issue]}),
+      (pending, {live_issues: [earlier_issue, open_issue]}),
+  ):
+    accepted = _bqca_binding_with_attestation(binding, status, changes)
+    errors = validator.bqca_external_access_errors(accepted)
+    assert errors == [], (status, changes)
+
+  in_two_days = _latest_calendar_date() + datetime.timedelta(days=2)
+  in_two_days = in_two_days.isoformat()
+  wrongly_handled = {}
+  for label, status, changes, reason in (
+      ("M08a", passing, {"binding.link_access": "PRIVATE"}, "link_access is"),
+      ("M08b", passing, {api_result: "NOT_RUN"}, "last_result is"),
+      (
+          "M08b",
+          passing,
+          {api_result: "LINK_VIEWER_ALLUSERS_ABSENT"},
+          "last_result is",
+      ),
+      ("M08c", passing, {canary_result: "NOT_RUN"}, "last_result is"),
+      ("M08c", passing, {canary_result: "PASSING"}, "last_result is"),
+      ("M08c", passing, {canary_result: "FAILURE_REPORTED"}, "last_result is"),
+      ("M08d", passing, {verified_date: None}, "is not a quoted"),
+      ("M08d", passing, {verified_date: "2026-10-09"}, "is not the date of"),
+      ("M08d", passing, {verified_date: "20261227"}, "is not a quoted"),
+      ("M08d", passing, {verified_date: "2026-12-32"}, "is not a quoted"),
+      (
+          "M08d (unquoted in YAML)",
+          passing,
+          {verified_date: datetime.date(2026, 12, 27)},
+          "is not a quoted",
+      ),
+      (
+          "M08d (older than the template)",
+          passing,
+          {published_date: "2026-12-28"},
+          "is before published_date",
+      ),
+      (
+          "M08d (template without a date)",
+          passing,
+          {published_date: "20261008"},
+          "published_date '20261008' is not a quoted",
+      ),
+      ("M08e", passing, {api_date: "2026-10-09"}, "is not the date of"),
+      ("M08e", passing, {api_date: None}, "is not a quoted"),
+      ("M08f", passing, {identity: "unknown"}, "last_identity_class is"),
+      (
+          "M08f",
+          passing,
+          {identity: "corp_unverified"},
+          "last_identity_class is",
+      ),
+      (
+          "M08g",
+          passing,
+          {"issue.status": "OPEN", resolution_date: _REMOVED},
+          "is still OPEN",
+      ),
+      ("M08g", passing, {live_issues: []}, "has no entry"),
+      ("M08h", passing, {resolution_date: _REMOVED}, "is not a quoted"),
+      ("M08h", passing, {resolution_date: "2026-12-26"}, "is not the date of"),
+      (
+          "M08h (resolved before it was reported)",
+          passing,
+          {reported_date: "2026-12-28"},
+          "is before reported_date",
+      ),
+      (
+          "M08h (never reported)",
+          passing,
+          {reported_date: _REMOVED},
+          "reported_date None is not a quoted",
+      ),
+      ("M08i", passing, {next_due_date: "2027-02-01"}, "1 to 35 days"),
+      ("M08i", passing, {next_due_date: "2026-12-27"}, "1 to 35 days"),
+      ("M08i", failing, {next_due_date: "2027-02-01"}, "1 to 35 days"),
+      ("M08i", failing, {next_due_date: "2026-12-27"}, "1 to 35 days"),
+      ("M08i", failing, {next_due_date: "20270128"}, "is not a quoted"),
+      ("M08j", failing, {verified_date: "2026-12-27"}, "is not null"),
+      (
+          "M08j",
+          failing,
+          {"issue.status": "RESOLVED", resolution_date: "2026-12-27"},
+          "has no OPEN entry",
+      ),
+      ("M08j", failing, {canary_result: "PASSED"}, "last_result is"),
+      ("M08j", failing, {canary_result: "NOT_RUN"}, "last_result is"),
+      ("M08j", failing, {api_result: "NOT_RUN"}, "last_result is"),
+      ("M08j", failing, {canary_date: None}, "is not a quoted"),
+      (
+          "M08j",
+          failing,
+          {identity: "corp_unverified"},
+          "last_identity_class is",
+      ),
+      (
+          "M08j (older than the template)",
+          failing,
+          {published_date: "2026-12-28"},
+          "is before published_date",
+      ),
+      ("M08k", pending, {verified_date: "2026-12-27"}, "is not null"),
+      ("M08k", pending, {canary_result: "PASSED"}, "last_result is"),
+      ("M08k", pending, {canary_result: "FAILURE_REPORTED"}, "last_result is"),
+      ("M08k", pending, {canary_date: "2026-12-27"}, "is not null"),
+      ("M08k", pending, {identity: "personal"}, "last_identity_class is"),
+      (
+          "M08k",
+          pending,
+          {identity: "managed_verified_policy"},
+          "last_identity_class is",
+      ),
+      ("M08k", pending, {api_date: None}, "is not a quoted"),
+      ("M08k", pending, {api_result: "NOT_RUN"}, "is not null"),
+      ("M08k", pending, {api_result: "PASSED"}, "last_result is"),
+      (
+          "M08k",
+          pending,
+          {"issue.status": "RESOLVED", resolution_date: "2026-12-27"},
+          "has no OPEN entry",
+      ),
+      ("M08k", pending, {next_due_date: "20261108"}, "is not a quoted"),
+      # The first canary cannot be put off past 35 days from published_date.
+      ("M08k", pending, {next_due_date: "2026-10-08"}, "1 to 35 days"),
+      ("M08k", pending, {next_due_date: "2026-11-13"}, "1 to 35 days"),
+      ("M08k", pending, {next_due_date: "2027-01-28"}, "1 to 35 days"),
+      ("M08k", pending, {next_due_date: "2099-12-31"}, "1 to 35 days"),
+      ("M08k", pending, {published_date: None}, "published_date None is not"),
+      # An observation cannot be dated in the future, in any status.
+      ("future", passing, {api_date: in_two_days}, "future"),
+      ("future", passing, {verified_date: in_two_days}, "future"),
+      ("future", passing, {resolution_date: in_two_days}, "future"),
+      ("future", failing, {canary_date: in_two_days}, "future"),
+      ("future", failing, {reported_date: in_two_days}, "future"),
+      ("future", pending, {api_date: in_two_days}, "future"),
+      ("future", pending, {reported_date: in_two_days}, "future"),
+      ("future", pending, {published_date: in_two_days}, "future"),
+      # The rules that hold whatever the status is.
+      ("limitation", pending, {"api.limitation": "none"}, "limitation is"),
+      (
+          "protocol",
+          pending,
+          {"canary.protocol": "/reporting/create"},
+          "protocol does not",
+      ),
+      (
+          "protocol",
+          pending,
+          {"canary.protocol": ["c.explain=true"]},
+          "protocol does not",
+      ),
+      ("cadence", pending, {"attestation.cadence": "yearly"}, "cadence is"),
+      # scripts/check_external_access_staleness.py reads it as \S+.
+      *(
+          (
+              "tracking_issue",
+              pending,
+              {"attestation.tracking_issue": issue, "issue.issue": issue},
+              f"tracking_issue {issue!r} is not",
+          )
+          for issue in (515, "", " ", "issue 515", "issue#515\n")
+      ),
+      (
+          "tracking_issue",
+          failing,
+          {"issue.issue": "GoogleCloudPlatform/other#1"},
+          "has no entry",
+      ),
+      ("live issues", pending, {live_issues: None}, "is not a list of"),
+      ("live issues", pending, {live_issues: [{}, "x"]}, "is not a list of"),
+      ("live issues", pending, {"issue.status": "CLOSED"}, "neither OPEN nor"),
+      ("live issues", failing, {reported_date: "20261008"}, "is not a quoted"),
+      ("live issues", pending, {reported_date: _REMOVED}, "is not a quoted"),
+      (
+          "live issues (OPEN, but resolved)",
+          failing,
+          {resolution_date: "2026-12-27"},
+          "is not null",
+      ),
+      (
+          "live issues (OPEN, but resolved)",
+          pending,
+          {resolution_date: "2026-12-27"},
+          "is not null",
+      ),
+      *(
+          (
+              "live issues (an earlier one)",
+              failing,
+              {
+                  live_issues: [
+                      open_issue,
+                      {**earlier_issue, "resolution_observed_date": resolved},
+                  ]
+              },
+              reason,
+          )
+          for resolved, reason in (
+              (None, "is not a quoted"),
+              ("20261020", "is not a quoted"),
+              ("2026-10-07", "is before reported_date"),
+              (in_two_days, "future"),
+          )
+      ),
+      ("controls", pending, {"attestation.controls": None}, "controls is not"),
+      ("controls", pending, {"canary.method": "manual"}, "controls is not"),
+      ("controls", failing, {"api.method": "manual"}, "controls is not"),
+  ):
+    errors = validator.bqca_external_access_errors(
+        _bqca_binding_with_attestation(binding, status, changes)
+    )
+    prefix = f"bqca external_access_verification.status is {status}, but "
+    if not any(reason in e for e in errors) or not all(
+        e.startswith(prefix) for e in errors
+    ):
+      wrongly_handled[f"{label}: {status} with {changes}"] = errors
+  assert not wrongly_handled, json.dumps(wrongly_handled, indent=2)
+
+  # A control or an incident cannot hide behind a second one.
+  verified = _bqca_binding_with_attestation(binding, passing, {})
+  controls = verified["external_access_verification"]["controls"]
+  for field, value, reason in (
+      ("attestation.controls", [*controls, controls[0]], "controls is not"),
+      ("attestation.controls", [*controls, controls[1]], "controls is not"),
+      ("attestation.controls", [*controls, "manual"], "controls is not"),
+      (
+          live_issues,
+          [*verified["known_live_issues"], open_issue],
+          "is still OPEN",
+      ),
+  ):
+    hidden = _bqca_binding_with_attestation(binding, passing, {field: value})
+    errors = validator.bqca_external_access_errors(hidden)
+    assert len(errors) == 1 and reason in errors[0], (field, value, errors)
+  for malformed, reason in (
+      ({"attestation.status": "VERIFIED"}, "status 'VERIFIED' invalid"),
+      ({"attestation.status": [passing]}, "status ['PASSING'] invalid"),
+      ({"binding.external_access_verification": [1]}, "is not a mapping"),
+  ):
+    errors = validator.bqca_external_access_errors(
+        _bqca_binding_with_attestation(binding, passing, malformed)
+    )
+    assert len(errors) == 1 and reason in errors[0], (malformed, errors)
+
+  # validate_bqca reports all of that, and nothing else about these bindings.
+  for status, changes in (
+      (passing, {}),
+      (passing, {canary_result: "NOT_RUN"}),
+      (pending, {next_due_date: "2027-01-28"}),
+      (passing, {"attestation.status": "VERIFIED"}),
+  ):
+    attested = _bqca_binding_with_attestation(binding, status, changes)
+    errors = validator.bqca_external_access_errors(attested)
+    assert bool(errors) == bool(changes), (status, changes, errors)
+    assert validator.validate_bqca(binding_override=attested) == errors
 
   tampered_compat = json.loads(json.dumps(bqca_compat))
   tampered_compat["allowed_event_types"].append("TOOL_COMPLETED")

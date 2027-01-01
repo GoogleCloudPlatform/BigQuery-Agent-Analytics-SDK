@@ -21,6 +21,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from decimal import Decimal
+from fractions import Fraction
 import json
 from pathlib import Path
 import sys
@@ -31,11 +32,19 @@ import uuid
 
 import pytest
 
+from bigquery_agent_analytics.export.langsmith import _as_datetime
 from bigquery_agent_analytics.export.langsmith import _build_source_query
 from bigquery_agent_analytics.export.langsmith import _canonical_source
+from bigquery_agent_analytics.export.langsmith import _clone_run_payload
 from bigquery_agent_analytics.export.langsmith import _create_langsmith_client
+from bigquery_agent_analytics.export.langsmith import _cursor_string
 from bigquery_agent_analytics.export.langsmith import _DroppedRowCollector
 from bigquery_agent_analytics.export.langsmith import _is_retryable
+from bigquery_agent_analytics.export.langsmith import _json_compatible
+from bigquery_agent_analytics.export.langsmith import _load_watermark
+from bigquery_agent_analytics.export.langsmith import _MAX_JSON_DEPTH
+from bigquery_agent_analytics.export.langsmith import _MISSING
+from bigquery_agent_analytics.export.langsmith import _path_value
 from bigquery_agent_analytics.export.langsmith import _prepare_trace_runs
 from bigquery_agent_analytics.export.langsmith import _Watermark
 from bigquery_agent_analytics.export.langsmith import export
@@ -68,6 +77,57 @@ class _BigQueryClient:
     return self.job
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+# Reference BigQuery CAST(... AS STRING) literals for BOOL and non-finite
+# FLOAT64 (matching FORMAT('%t', ...)), distinct from TO_JSON's title-case form.
+_BQ_BOOL_CAST_LITERALS: dict[bool, str] = {True: "true", False: "false"}
+_BQ_NON_FINITE_CAST_LITERALS: dict[str, str] = {
+    "nan": "nan",
+    "-nan": "nan",
+    "snan": "nan",
+    "-snan": "nan",
+    "inf": "inf",
+    "infinity": "inf",
+    "-inf": "-inf",
+    "-infinity": "-inf",
+}
+
+
+def _bq_coalesce_cast_string(value: Any) -> str:
+  """Return reference BigQuery ``COALESCE(CAST(value AS STRING), '')`` text."""
+  if value is None:
+    return ""
+  if isinstance(value, bool):
+    return _BQ_BOOL_CAST_LITERALS[value]
+  if isinstance(value, (float, Decimal)):
+    rendered = str(value)
+    return _BQ_NON_FINITE_CAST_LITERALS.get(rendered.lower(), rendered)
+  if isinstance(value, (str, int)):
+    return str(value)
+  return ""
+
+
+def _bq_coalesce_safe_cast_timestamp(value: Any) -> datetime:
+  """Approximate BigQuery ``COALESCE(SAFE_CAST(value AS TIMESTAMP), epoch)``."""
+  if isinstance(value, datetime):
+    parsed = value
+  elif isinstance(value, str):
+    try:
+      parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+      return _EPOCH
+  else:
+    return _EPOCH
+  if parsed.tzinfo is None:
+    return parsed.replace(tzinfo=timezone.utc)
+  try:
+    return parsed.astimezone(timezone.utc)
+  except OverflowError:
+    return _EPOCH
+
+
 class _IncrementalBigQueryClient(_BigQueryClient):
 
   def __init__(self, rows: list[dict[str, Any]]) -> None:
@@ -81,24 +141,19 @@ class _IncrementalBigQueryClient(_BigQueryClient):
     }
     watermark_time = parameters.get("bqaa_watermark_timestamp")
     if watermark_time is None:
-      selected = self._source_rows
+      selected = list(self._source_rows)
     else:
       watermark_trace = parameters["bqaa_watermark_trace_id"]
       watermark_run = parameters["bqaa_watermark_run_id"]
+      watermark_key = (watermark_time, watermark_trace, watermark_run)
 
       def follows_watermark(row: dict[str, Any]) -> bool:
-        timestamp = row.get("timestamp")
-        if not isinstance(timestamp, datetime):
-          return False
-        if timestamp != watermark_time:
-          return timestamp > watermark_time
-        trace_id = row.get("trace_id")
-        if not isinstance(trace_id, str):
-          return False
-        if trace_id != watermark_trace:
-          return trace_id > watermark_trace
-        run_id = row.get("span_id")
-        return isinstance(run_id, str) and run_id > watermark_run
+        row_key = (
+            _bq_coalesce_safe_cast_timestamp(row.get("timestamp")),
+            _bq_coalesce_cast_string(row.get("trace_id")),
+            _bq_coalesce_cast_string(row.get("span_id")),
+        )
+        return row_key > watermark_key
 
       selected = [row for row in self._source_rows if follows_watermark(row)]
     self.job = _QueryJob(selected)
@@ -1314,3 +1369,783 @@ def test_real_langsmith_transient_errors_and_groups_are_retryable() -> None:
   )
   assert not _is_retryable(langsmith_utils.LangSmithConflictError("conflict"))
   assert not _is_retryable(_RetryableError(409))
+
+
+@pytest.mark.parametrize(
+    "latency",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        1e300,
+        10**400,
+        1e16,
+        -1,
+        -0.5,
+        Decimal("-10"),
+        False,
+    ],
+)
+def test_invalid_or_overflowing_latency_omits_end_time_without_dropping_row(
+    latency: object,
+) -> None:
+  row = {
+      **_standard_rows()[0],
+      "latency_ms": {"total_ms": latency},
+  }
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(requests_per_second=None),
+      bq_client=_BigQueryClient([row]),
+      langsmith_client=(langsmith := _LangSmithClient()),
+  )
+
+  assert stats.exported == 1
+  assert stats.skipped == 0
+  assert stats.failed == 0
+  exported_run = langsmith.calls[0]["create"][1]
+  assert "end_time" not in exported_run
+
+
+def test_latency_overflowing_datetime_max_omits_end_time() -> None:
+  row = {
+      **_standard_rows()[0],
+      "timestamp": datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+      "latency_ms": {"total_ms": 5000},
+  }
+  prepared = _prepare_trace_runs(
+      [row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  )
+
+  assert prepared.skipped_count == 0
+  assert "end_time" not in prepared.runs[1]
+
+
+@pytest.mark.parametrize("latency", [0, 0.0, Decimal("0")])
+def test_zero_latency_sets_end_time_equal_to_start_time(
+    latency: object,
+) -> None:
+  row = {
+      **_standard_rows()[0],
+      "latency_ms": {"total_ms": latency},
+  }
+  run = _prepare_trace_runs(
+      [row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  ).runs[1]
+
+  assert run["end_time"] == _T0
+
+
+@pytest.mark.parametrize("field_name", ["trace_id", "span_id"])
+@pytest.mark.parametrize(
+    ("bad_id", "expected_cursor"),
+    [
+        (True, "true"),
+        (False, "false"),
+        (float("nan"), "nan"),
+        (float("-nan"), "nan"),
+        (float("inf"), "inf"),
+        (float("-inf"), "-inf"),
+        (Decimal("NaN"), "nan"),
+        (Decimal("-NaN"), "nan"),
+        (Decimal("sNaN"), "nan"),
+        (Decimal("-sNaN"), "nan"),
+        (Decimal("Infinity"), "inf"),
+        (Decimal("-Infinity"), "-inf"),
+    ],
+)
+def test_bool_and_non_finite_required_ids_are_skipped_with_sql_cursor(
+    tmp_path: Path, field_name: str, bad_id: object, expected_cursor: str
+) -> None:
+  watermark_path = tmp_path / "watermark.json"
+  row = {**_standard_rows()[0], field_name: bad_id}
+  config = ExportConfig(
+      incremental=True,
+      watermark_path=watermark_path,
+      requests_per_second=None,
+  )
+  bq = _IncrementalBigQueryClient([row])
+  langsmith = _LangSmithClient()
+
+  first = export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=bq,
+      langsmith_client=langsmith,
+  )
+
+  assert first.exported == 0
+  assert first.skipped == 1
+  assert first.failed == 0
+  assert langsmith.calls == []
+  stored = json.loads(watermark_path.read_text(encoding="utf-8"))
+  expected_key = "trace_id" if field_name == "trace_id" else "run_id"
+  assert stored[expected_key] == expected_cursor
+
+  second = export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=bq,
+      langsmith_client=langsmith,
+  )
+  assert second.rows_read == 0
+  assert second.exported == 0
+  assert second.skipped == 0
+  assert second.failed == 0
+
+
+def test_incremental_numeric_and_nan_run_ids_do_not_replay(
+    tmp_path: Path,
+) -> None:
+  template = _standard_rows()[0]
+  valid_row = {**template, "span_id": 1.5}
+  nan_row = {**template, "span_id": float("nan")}
+
+  # Same batch containing 1.5 and NaN at the same (timestamp, trace_id).
+  same_batch_wm = tmp_path / "same_batch.json"
+  same_batch_cfg = ExportConfig(
+      incremental=True,
+      watermark_path=same_batch_wm,
+      requests_per_second=None,
+  )
+  same_batch_bq = _IncrementalBigQueryClient([valid_row, nan_row])
+  same_batch_ls = _LangSmithClient()
+
+  p1 = export(
+      "project.dataset.agent_events",
+      config=same_batch_cfg,
+      bq_client=same_batch_bq,
+      langsmith_client=same_batch_ls,
+  )
+  assert (p1.rows_read, p1.exported, p1.skipped, p1.failed) == (2, 1, 1, 0)
+  assert json.loads(same_batch_wm.read_text(encoding="utf-8"))["run_id"] == (
+      "nan"
+  )
+  for _ in range(2):
+    followup = export(
+        "project.dataset.agent_events",
+        config=same_batch_cfg,
+        bq_client=same_batch_bq,
+        langsmith_client=same_batch_ls,
+    )
+    assert (
+        followup.rows_read,
+        followup.exported,
+        followup.skipped,
+        followup.failed,
+    ) == (0, 0, 0, 0)
+  assert len(same_batch_ls.calls) == 1
+
+  # Two waves: 1.5 exported first, NaN arrives before pass 2, pass 3 is empty.
+  wave_wm = tmp_path / "wave.json"
+  wave_cfg = ExportConfig(
+      incremental=True,
+      watermark_path=wave_wm,
+      requests_per_second=None,
+  )
+  wave_rows = [valid_row]
+  wave_bq = _IncrementalBigQueryClient(wave_rows)
+  wave_ls = _LangSmithClient()
+
+  w1 = export(
+      "project.dataset.agent_events",
+      config=wave_cfg,
+      bq_client=wave_bq,
+      langsmith_client=wave_ls,
+  )
+  assert (w1.rows_read, w1.exported, w1.skipped) == (1, 1, 0)
+  assert json.loads(wave_wm.read_text(encoding="utf-8"))["run_id"] == "1.5"
+
+  wave_rows.append(nan_row)
+  w2 = export(
+      "project.dataset.agent_events",
+      config=wave_cfg,
+      bq_client=wave_bq,
+      langsmith_client=wave_ls,
+  )
+  assert (w2.rows_read, w2.exported, w2.skipped) == (1, 0, 1)
+  assert json.loads(wave_wm.read_text(encoding="utf-8"))["run_id"] == "nan"
+
+  w3 = export(
+      "project.dataset.agent_events",
+      config=wave_cfg,
+      bq_client=wave_bq,
+      langsmith_client=wave_ls,
+  )
+  assert (w3.rows_read, w3.exported, w3.skipped) == (0, 0, 0)
+  assert len(wave_ls.calls) == 1
+
+
+def test_incremental_watermark_never_moves_backward(tmp_path: Path) -> None:
+  template = _standard_rows()[0]
+  watermark_path = tmp_path / "watermark.json"
+  config = ExportConfig(
+      incremental=True,
+      watermark_path=watermark_path,
+      requests_per_second=None,
+  )
+  export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=_BigQueryClient([{**template, "span_id": "span-z"}]),
+      langsmith_client=_LangSmithClient(),
+  )
+  assert json.loads(watermark_path.read_text(encoding="utf-8"))["run_id"] == (
+      "span-z"
+  )
+
+  export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=_BigQueryClient([{**template, "span_id": "span-a"}]),
+      langsmith_client=_LangSmithClient(),
+  )
+  assert json.loads(watermark_path.read_text(encoding="utf-8"))["run_id"] == (
+      "span-z"
+  )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_cursor", "expected_json"),
+    [
+        (float("nan"), "nan", "NaN"),
+        (float("-nan"), "nan", "NaN"),
+        (float("inf"), "inf", "Infinity"),
+        (float("-inf"), "-inf", "-Infinity"),
+        (Decimal("NaN"), "nan", "NaN"),
+        (Decimal("-NaN"), "nan", "-NaN"),
+        (Decimal("sNaN"), "nan", "sNaN"),
+        (Decimal("-sNaN"), "nan", "-sNaN"),
+        (Decimal("Infinity"), "inf", "Infinity"),
+        (Decimal("-Infinity"), "-inf", "-Infinity"),
+    ],
+)
+def test_non_finite_cursor_is_lowercase_while_json_payload_stays_unchanged(
+    value: object, expected_cursor: str, expected_json: str
+) -> None:
+  assert _cursor_string({"id": value}, ("id",)) == expected_cursor
+  assert _json_compatible(value) == expected_json
+
+
+@pytest.mark.parametrize(
+    "bad_scalar",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+    ],
+)
+def test_bool_and_non_finite_optional_scalars_are_ignored(
+    bad_scalar: object,
+) -> None:
+  healthy_row = {
+      **_standard_rows()[0],
+      "event_type": bad_scalar,
+      "parent_span_id": bad_scalar,
+      "error_message": bad_scalar,
+      "status": "OK",
+  }
+  errored_row = {
+      **_standard_rows()[0],
+      "span_id": "span-errored",
+      "error_message": bad_scalar,
+      "status": "ERROR",
+  }
+  bad_status_row = {
+      **_standard_rows()[0],
+      "span_id": "span-bad-status",
+      "error_message": None,
+      "status": bad_scalar,
+  }
+
+  prepared = _prepare_trace_runs(
+      [healthy_row, errored_row, bad_status_row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="source",
+      project_name="p",
+  )
+
+  by_source_id = {
+      run["extra"]["bqaa"]["source_run_id"]: run for run in prepared.runs[1:]
+  }
+  healthy = by_source_id["span-root"]
+  assert healthy["name"] == "BQAA event"
+  assert "error" not in healthy
+  assert "source_parent_run_id" not in healthy["extra"]["bqaa"]
+
+  errored = by_source_id["span-errored"]
+  assert errored["error"] == "[SOURCE_STATUS_ERROR]"
+
+  bad_status = by_source_id["span-bad-status"]
+  assert "error" not in bad_status
+
+
+def test_non_finite_floats_are_encoded_for_strict_json_across_payloads() -> (
+    None
+):
+  mapping = FieldMapping.from_dict(
+      {
+          "run_id": "event_key",
+          "trace_id": "trace_key",
+          "start_time": "occurred_at",
+          "inputs": "inputs_col",
+          "outputs": "outputs_col",
+      }
+  )
+  row = {
+      "event_key": "ev-1",
+      "trace_key": "tr-1",
+      "occurred_at": _T0,
+      "inputs_col": {
+          "nan": float("nan"),
+          "pos_inf": float("inf"),
+          "neg_inf": float("-inf"),
+          "nested": [1.5, float("nan"), True, 7],
+      },
+      "outputs_col": float("inf"),
+      "extra_metric": float("-inf"),
+  }
+
+  run = _prepare_trace_runs(
+      [row], mapping=mapping, source_fingerprint="src", project_name="p"
+  ).runs[1]
+
+  assert run["inputs"] == {
+      "nan": "NaN",
+      "pos_inf": "Infinity",
+      "neg_inf": "-Infinity",
+      "nested": [1.5, "NaN", True, 7],
+  }
+  assert run["outputs"] == {"value": "Infinity"}
+  assert run["extra"]["metadata"]["extra_metric"] == "-Infinity"
+  json.dumps(run["inputs"], allow_nan=False)
+  json.dumps(run["outputs"], allow_nan=False)
+  json.dumps(run["extra"], allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": False}, "batch_size"),
+        ({"batch_size": 1.5}, "batch_size"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"max_retries": True}, "max_retries"),
+        ({"max_retries": 1.5}, "max_retries"),
+        ({"max_retries": -1}, "max_retries"),
+        ({"max_dropped_rows": False}, "max_dropped_rows"),
+        ({"max_dropped_rows": 2.5}, "max_dropped_rows"),
+        ({"max_dropped_rows": -1}, "max_dropped_rows"),
+        ({"requests_per_second": True}, "requests_per_second"),
+        ({"requests_per_second": float("nan")}, "requests_per_second"),
+        ({"requests_per_second": float("inf")}, "requests_per_second"),
+        ({"requests_per_second": float("-inf")}, "requests_per_second"),
+        ({"requests_per_second": 10**400}, "requests_per_second"),
+        ({"requests_per_second": 1e-320}, "requests_per_second"),
+        ({"requests_per_second": 0}, "requests_per_second"),
+        ({"requests_per_second": -1.0}, "requests_per_second"),
+        ({"requests_per_second": Decimal("5.0")}, "requests_per_second"),
+        ({"retry_backoff_seconds": False}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("nan")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("inf")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": float("-inf")}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": 10**400}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": -0.1}, "retry_backoff_seconds"),
+        ({"retry_backoff_seconds": Decimal("1.0")}, "retry_backoff_seconds"),
+        ({"since": date(2026, 8, 10)}, "since"),
+        ({"until": "2026-08-10T00:00:00Z"}, "until"),
+    ],
+)
+def test_export_config_rejects_invalid_bounds_and_types(
+    kwargs: dict[str, Any], match: str
+) -> None:
+  with pytest.raises(ValueError, match=match):
+    ExportConfig(**kwargs)
+
+
+def test_export_config_normalizes_naive_and_aware_since_until_to_utc() -> None:
+  naive_t0 = datetime(2026, 8, 10, 12, 0)
+  aware_t1 = datetime(2026, 8, 10, 14, 0, tzinfo=timezone(timedelta(hours=1)))
+  config = ExportConfig(since=naive_t0, until=aware_t1)
+
+  assert config.since == datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc)
+  assert config.until == datetime(2026, 8, 10, 13, 0, tzinfo=timezone.utc)
+  assert config.since.tzinfo == timezone.utc
+  assert config.until.tzinfo == timezone.utc
+
+  with pytest.raises(ValueError, match="since must be before until"):
+    ExportConfig(
+        since=datetime(2026, 8, 10, 12, 0),
+        until=datetime(2026, 8, 10, 14, 0, tzinfo=timezone(timedelta(hours=2))),
+    )
+
+
+def test_watermark_rejects_boolean_version(tmp_path: Path) -> None:
+  watermark_path = tmp_path / "watermark.json"
+  config = ExportConfig(
+      incremental=True,
+      watermark_path=watermark_path,
+      requests_per_second=None,
+  )
+  export(
+      "project.dataset.agent_events",
+      config=config,
+      bq_client=_BigQueryClient(_standard_rows()),
+      langsmith_client=_LangSmithClient(),
+  )
+  stored = json.loads(watermark_path.read_text(encoding="utf-8"))
+  stored["version"] = True
+  watermark_path.write_text(json.dumps(stored), encoding="utf-8")
+
+  with pytest.raises(ValueError, match="unsupported watermark version"):
+    export(
+        "project.dataset.agent_events",
+        config=config,
+        bq_client=_BigQueryClient([]),
+        langsmith_client=_LangSmithClient(),
+    )
+
+
+def _make_nested_dict(depth: int, leaf: Any = 1) -> Any:
+  value = leaf
+  for _ in range(depth):
+    value = {"a": value}
+  return value
+
+
+def _make_nested_list(depth: int, leaf: Any = 1) -> Any:
+  value = leaf
+  for _ in range(depth):
+    value = [value]
+  return value
+
+
+def test_export_config_accepts_zero_and_normalizes_retry_backoff_to_float() -> (
+    None
+):
+  zero_float = ExportConfig(retry_backoff_seconds=0.0)
+  assert zero_float.retry_backoff_seconds == 0.0
+  assert type(zero_float.retry_backoff_seconds) is float
+
+  zero_int = ExportConfig(retry_backoff_seconds=0)
+  assert zero_int.retry_backoff_seconds == 0.0
+  assert type(zero_int.retry_backoff_seconds) is float
+
+  half = ExportConfig(retry_backoff_seconds=Fraction(1, 2))
+  assert half.retry_backoff_seconds == 0.5
+  assert type(half.retry_backoff_seconds) is float
+
+  # Exercises real time.sleep on retry with a Fraction input (0s sleep).
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(
+          max_retries=1,
+          retry_backoff_seconds=Fraction(0, 1),
+          requests_per_second=None,
+      ),
+      bq_client=_BigQueryClient(_standard_rows()),
+      langsmith_client=_LangSmithClient(failures=1),
+  )
+  assert stats.exported == 2
+  assert stats.failed == 0
+
+
+def test_export_config_normalizes_requests_per_second_to_float() -> None:
+  from_int = ExportConfig(requests_per_second=5)
+  assert from_int.requests_per_second == 5.0
+  assert isinstance(from_int.requests_per_second, float)
+
+  from_fraction = ExportConfig(requests_per_second=Fraction(50, 1))
+  assert from_fraction.requests_per_second == 50.0
+  assert isinstance(from_fraction.requests_per_second, float)
+
+  assert ExportConfig(requests_per_second=None).requests_per_second is None
+
+
+def test_path_value_catches_json_recursion_error(monkeypatch) -> None:
+  def fail_loads(_text: str) -> Any:
+    raise RecursionError("maximum recursion depth exceeded")
+
+  monkeypatch.setattr(
+      "bigquery_agent_analytics.export.langsmith.json.loads", fail_loads
+  )
+  assert (
+      _path_value(
+          {"latency_ms": "{}"}, ("latency_ms", "total_ms"), decode_json=True
+      )
+      is _MISSING
+  )
+  assert _path_value({"content": "{}"}, ("content",), decode_json=True) == "{}"
+
+  row = {
+      **_standard_rows()[0],
+      "content": '{"prompt": "deep"}',
+      "latency_ms": '{"total_ms": 100}',
+  }
+  run = _prepare_trace_runs(
+      [row],
+      mapping=FieldMapping.standard_adk(),
+      source_fingerprint="src",
+      project_name="p",
+  ).runs[1]
+  assert run["inputs"] == {"value": '{"prompt": "deep"}'}
+  assert "end_time" not in run
+
+
+def test_load_watermark_translates_recursion_error_to_value_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+  watermark_path = tmp_path / "watermark.json"
+  watermark_path.write_text("{}", encoding="utf-8")
+
+  def fail_loads(_text: str) -> Any:
+    raise RecursionError("maximum recursion depth exceeded")
+
+  with monkeypatch.context() as patched:
+    patched.setattr(
+        "bigquery_agent_analytics.export.langsmith.json.loads", fail_loads
+    )
+    with pytest.raises(ValueError, match="nested too deeply"):
+      _load_watermark(
+          watermark_path,
+          source="table:p.d.t",
+          mapping=FieldMapping.standard_adk(),
+          destination={},
+      )
+
+  deep_json = '{"a":' * 10000 + "1" + "}" * 10000
+  watermark_path.write_text(deep_json, encoding="utf-8")
+  with pytest.raises(ValueError):
+    export(
+        "project.dataset.agent_events",
+        config=ExportConfig(
+            incremental=True,
+            watermark_path=watermark_path,
+            requests_per_second=None,
+        ),
+        bq_client=_BigQueryClient([]),
+        langsmith_client=_LangSmithClient(),
+    )
+
+
+@pytest.mark.parametrize(
+    "field_name", ["inputs_col", "outputs_col", "extra_col"]
+)
+@pytest.mark.parametrize("depth", [_MAX_JSON_DEPTH + 1, 500, 600, 1000])
+def test_export_skips_deeply_nested_containers_without_recursion_error(
+    field_name: str, depth: int
+) -> None:
+  mapping = FieldMapping.from_dict(
+      {
+          "run_id": "event_key",
+          "trace_id": "trace_key",
+          "start_time": "occurred_at",
+          "inputs": "inputs_col",
+          "outputs": "outputs_col",
+      }
+  )
+  deep_row = {
+      "event_key": "deep-row",
+      "trace_key": "trace-1",
+      "occurred_at": _T0,
+      "inputs_col": {"ok": True},
+      "outputs_col": {"ok": True},
+      field_name: _make_nested_dict(depth),
+  }
+  healthy_row = {
+      "event_key": "healthy-row",
+      "trace_key": "trace-1",
+      "occurred_at": _T1,
+      "inputs_col": {"ok": True},
+      "outputs_col": {"ok": True},
+  }
+  langsmith = _LangSmithClient()
+
+  stats = export(
+      "project.dataset.events",
+      config=ExportConfig(mapping=mapping, requests_per_second=None),
+      bq_client=_BigQueryClient([deep_row, healthy_row]),
+      langsmith_client=langsmith,
+  )
+
+  assert stats.exported == 1
+  assert stats.skipped == 1
+  assert stats.failed == 0
+  assert stats.dropped_rows[0].source_run_id == "deep-row"
+  assert "maximum depth" in stats.dropped_rows[0].reason
+  exported_ids = [
+      run["extra"]["bqaa"]["source_run_id"]
+      for run in langsmith.calls[0]["create"][1:]
+  ]
+  assert exported_ids == ["healthy-row"]
+
+
+def test_export_handles_max_depth_and_deep_json_strings_and_cycles() -> None:
+  exact_dict_row = {
+      **_standard_rows()[0],
+      "span_id": "exact-dict",
+      "content": _make_nested_dict(_MAX_JSON_DEPTH),
+  }
+  exact_list_row = {
+      **_standard_rows()[0],
+      "span_id": "exact-list",
+      "content": _make_nested_list(_MAX_JSON_DEPTH),
+  }
+  deep_json_str_row = {
+      **_standard_rows()[0],
+      "span_id": "deep-json-str",
+      "content": '{"a":' * 500 + "1" + "}" * 500,
+  }
+  cyclic: dict[str, Any] = {}
+  cyclic["self"] = cyclic
+  cyclic_row = {
+      **_standard_rows()[0],
+      "span_id": "cyclic",
+      "content": cyclic,
+  }
+
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(requests_per_second=None),
+      bq_client=_BigQueryClient(
+          [exact_dict_row, exact_list_row, deep_json_str_row, cyclic_row]
+      ),
+      langsmith_client=_LangSmithClient(),
+  )
+  assert stats.exported == 2
+  assert stats.skipped == 2
+  assert stats.failed == 0
+  assert {row.source_run_id for row in stats.dropped_rows} == {
+      "deep-json-str",
+      "cyclic",
+  }
+
+
+def test_clone_run_payload_is_iterative_and_isolates_retry_mutations() -> None:
+  deep = _make_nested_dict(600, leaf=42)
+  cloned = _clone_run_payload(deep)
+  assert cloned is not deep
+  orig_cursor = deep
+  clone_cursor = cloned
+  for _ in range(599):
+    orig_cursor = orig_cursor["a"]
+    clone_cursor = clone_cursor["a"]
+  assert clone_cursor["a"] == 42
+  clone_cursor["a"] = 99
+  assert orig_cursor["a"] == 42
+
+  class _MutatingOnceClient(_LangSmithClient):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.seen_prompts: list[str] = []
+
+    def batch_ingest_runs(self, *, create=None, update=None) -> None:
+      del update
+      assert create is not None
+      child = create[1]
+      self.seen_prompts.append(child["inputs"]["nested"]["prompt"])
+      if len(self.seen_prompts) == 1:
+        child["inputs"]["nested"]["prompt"] = "mutated"
+        child["extra"]["bqaa"]["source_run_id"] = "mutated"
+        raise _RetryableError(429)
+
+  row = {
+      **_standard_rows()[0],
+      "content": {"nested": {"prompt": "original"}},
+  }
+  client = _MutatingOnceClient()
+  stats = export(
+      "project.dataset.agent_events",
+      config=ExportConfig(
+          max_retries=1,
+          retry_backoff_seconds=0.0,
+          requests_per_second=None,
+      ),
+      bq_client=_BigQueryClient([row]),
+      langsmith_client=client,
+  )
+  assert stats.exported == 1
+  assert client.seen_prompts == ["original", "original"]
+
+
+@pytest.mark.parametrize(
+    "raw_timestamp",
+    [
+        "0001-01-01T00:00:00+05:00",
+        "9999-12-31T23:59:59-05:00",
+    ],
+)
+def test_utc_overflow_timestamps_are_handled_without_overflow_error(
+    tmp_path: Path, raw_timestamp: str
+) -> None:
+  aware = datetime.fromisoformat(raw_timestamp)
+  assert _as_datetime(raw_timestamp) is None
+  assert _as_datetime(aware) is None
+
+  for field_name in ("since", "until"):
+    with pytest.raises(
+        ValueError, match=f"{field_name} is out of range for UTC conversion"
+    ):
+      ExportConfig(**{field_name: aware})
+
+  mapping = FieldMapping.from_dict(
+      {
+          "run_id": "id",
+          "trace_id": "trace",
+          "start_time": "start",
+          "end_time": "end",
+      }
+  )
+  run = _prepare_trace_runs(
+      [
+          {
+              "id": "r1",
+              "trace": "t1",
+              "start": raw_timestamp,
+              "end": aware,
+          }
+      ],
+      mapping=mapping,
+      source_fingerprint="src",
+      project_name="p",
+  ).runs[1]
+  assert run["start_time"] == _EPOCH
+  assert "end_time" not in run
+
+  watermark_path = tmp_path / "watermark.json"
+  watermark_path.write_text(
+      json.dumps(
+          {
+              "version": 1,
+              "source": "table:p.d.t",
+              "mapping": mapping.fingerprint(),
+              "destination": {},
+              "timestamp": raw_timestamp,
+              "trace_id": "t1",
+              "run_id": "r1",
+          }
+      ),
+      encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="timestamp/trace_id/run_id is invalid"):
+    _load_watermark(
+        watermark_path,
+        source="table:p.d.t",
+        mapping=mapping,
+        destination={},
+    )

@@ -24,6 +24,9 @@ import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
+from unittest.mock import patch
+
+import pytest
 
 # Make scripts/ importable.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -45,6 +48,72 @@ def _session(category, **extra):
   s = {"metrics": {"response_usefulness": {"category": category}}}
   s.update(extra)
   return s
+
+
+@pytest.mark.parametrize("override", [None, "gemini-2.5-pro"])
+@pytest.mark.parametrize("entry_point", ["function", "cli"])
+def test_evolution_model_selection(
+    monkeypatch, tmp_path, entry_point, override
+):
+  import skill_evolution
+
+  from deploy.skill_evolution_job.skill_evolution_job.config import get_config
+
+  with patch.dict(os.environ, clear=True):
+    expected = override or get_config().evolution_model_id
+  report = {"sessions": [_session("unhelpful")]}
+  client = Mock()
+  generate = client.models.generate_content
+  analyst_patch = (
+      "## Root Cause: MISSING_RULE\n## Proposed Patch\nContent: check the order"
+      " status before answering."
+  )
+  evolved = (
+      "---\nname: orders\n---\n## Tools\nCheck the order status before"
+      " answering.\n## Answers\nGive the date from the tool result."
+  )
+  generate.side_effect = [
+      SimpleNamespace(text=text)
+      # The first merge has no frontmatter, which triggers the guardrail retry.
+      for text in (analyst_patch, analyst_patch, evolved)
+  ]
+
+  if entry_point == "cli":
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report))
+    skill_path = tmp_path / "SKILL.md"
+    skill_path.write_text("original skill")
+    output_path = tmp_path / "output.md"
+    argv = [
+        "skill_evolution.py",
+        "--report",
+        str(report_path),
+        "--skill",
+        str(skill_path),
+        "--output",
+        str(output_path),
+        "--candidates",
+        "1",
+    ]
+    if override is not None:
+      argv.extend(["--model", override])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(
+        skill_evolution, "_make_client", Mock(return_value=client)
+    )
+    # _main() configures logging for the whole process.
+    monkeypatch.setattr(skill_evolution, "logging", Mock())
+    skill_evolution._main()
+    assert output_path.read_text() == evolved
+  else:
+    kwargs = {} if override is None else {"model": override}
+    result = skill_evolution.evolve_skill(
+        report, "original skill", client=client, candidates=1, **kwargs
+    )
+    assert result == evolved
+
+  models = [call.kwargs["model"] for call in generate.call_args_list]
+  assert models == [expected] * 3
 
 
 def test_consolidation_retries_change_the_request_without_temperature():

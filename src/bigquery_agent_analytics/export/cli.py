@@ -61,8 +61,13 @@ def _parse_datetime(value: str | None, option: str) -> datetime | None:
   except ValueError as exc:
     raise typer.BadParameter(f"{option} must be an ISO-8601 timestamp") from exc
   if parsed.tzinfo is None:
-    parsed = parsed.replace(tzinfo=timezone.utc)
-  return parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc)
+  try:
+    return parsed.astimezone(timezone.utc)
+  except OverflowError as exc:
+    raise typer.BadParameter(
+        f"{option} is out of range for UTC conversion"
+    ) from exc
 
 
 @export_app.command("langsmith")

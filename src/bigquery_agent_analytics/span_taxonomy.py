@@ -189,8 +189,10 @@ def label_failed_session_spans(
 
   Target selection is mechanical and per category, so every evidence
   string stays a true statement about its own anchor span. ``tool
-  blockers`` targets the first raw ``status == "ERROR"`` row when one
-  exists (``target_kind="span"``) and the last existing span otherwise.
+  blockers`` targets the first ordered row whose status alone satisfies
+  ``has_error_signal`` (the string ``"ERROR"``), with
+  ``target_kind="span"``. Otherwise it targets the last existing span
+  with ``target_kind="gap_after_span"``.
   ``finalization`` and ``task/planning`` describe end-of-trace absences,
   so they always anchor to the last existing span — the only span after
   which "no subsequent row exists" is true — with

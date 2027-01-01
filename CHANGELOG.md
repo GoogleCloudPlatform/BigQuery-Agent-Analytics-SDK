@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Close an issue on production evidence, and reopen it if it comes back (#1010)** —
+  `issue_store.update_issue_from_check()` runs `check_issue()` and says what it
+  would do. With `apply=True` it marks an issue that stopped as `resolved`, with
+  the deployment and the numbers of the check, or reopens the same issue after a
+  newer failure. It never changes an issue that is `not_an_issue`, and one
+  deployment closes an issue only once. `agent_issues_summary` and
+  `list_issues()` gain `resolved_by` and `reopened_count`. A view that already
+  exists is not changed: drop it to get the columns. See
+  `docs/failure_diagnosis.md`.
+
+- **Check whether a fixed issue has stopped in production (#1006)** —
+  `issue_store.check_issue()` compares the checked sessions before a deployment
+  with those since, and answers `still_happening`, `not_enough_data` or
+  `stopped`. It shows both rates, how many sessions are needed at the earlier
+  rate, and the sessions that say nothing certain. An unfinished check, a
+  diagnosis that was not recorded or a changed judge never counts as good news.
+  It only reads. See `docs/failure_diagnosis.md`.
+  An `agent_issue_evidence` table made from `main` before this needs a new
+  column once: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`.
+  Its older rows belong to no check until their diagnoses are recorded again.
+  Existing `agent_issues_summary` and `agent_checked_sessions` views keep their
+  old order until you drop them. The next record makes them again.
+
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
   each issue of an agent affects in two equal periods around a deployment. The
@@ -43,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
   `excluded` or `not_finished`, with the time of the session and the versions
   of the check. The view `agent_checked_sessions` counts each session once, by
-  its newest result, so running the check again after a judge outage repairs
+  the check that saw the most of it and, of those, the newest, so running the
+  check again after a judge outage repairs
   the record. A failed session without a finished judge is `not_finished`,
   never `passed`. See `docs/failure_diagnosis.md`.
 
@@ -137,6 +161,226 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session memory no longer answers a message with an earlier response** —
+  when the last user message of a past session had no response,
+  `BigQuerySessionMemory.get_recent_context()` paired it with the response to
+  an earlier message. `agent_response` is now `None` for that episode.
+- **`cost_per_session()` no longer reads a missing token count as $0 (#1014)** —
+  a session whose model calls had no token counts got an estimated cost of $0,
+  passed, and looked like the cheapest one. Its observed cost is now `None`.
+  The metric details have a `cost_state` (`estimated`, `missing_token_counts`,
+  `no_model_calls` or `invalid_telemetry`). For `missing_token_counts` they also
+  name the missing counts and give the known part of the cost as
+  `known_cost_usd`. Such a session still fails when the known part is over the
+  budget and otherwise passes, unless the new `fail_on_missing_telemetry=True`
+  is set. `bq-agent-sdk evaluate` prints the state, and the known cost if there
+  is one, on its failure lines. Negative token counts, which passed before, now
+  fail. So does a negative, boolean or non-finite `llm_calls`, which was not
+  read before.
+- **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
+  `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
+  function and its CLI. Both now use the deployed job's default. Standard
+  pay-as-you-go serves it from `global`, `us` and `eu`, so change a
+  `GOOGLE_CLOUD_LOCATION` of `us-central1` or pass `--location`. Explicit models
+  work as before.
+- **`SystemEvaluator` fails a session on a score it can't trust (#961)** — a
+  custom metric that returned `NaN` or `inf` was scored 1.0 and passed, `True`
+  and a numeric string such as `"0.9"` were read as scores, and `-inf` or
+  `False` passed at `threshold=0.0`. A score that is a boolean, a string,
+  `NaN` or infinite is now 0.0 and fails at any threshold. The pre-built
+  gates fail a boolean or `-inf` observation instead of passing it.
+  `context_cache_hit_rate` fails a session when a count it reads
+  (`input_tokens`, `cached_tokens` or `cache_telemetry_events`) is a boolean,
+  `NaN`, infinite or too large for a float, or when the ratio overflows;
+  several of these used to pass. Telemetry is still missing, not corrupt,
+  when `cache_telemetry_events` is `0` or `None`, or when it is absent and
+  `cached_tokens` is absent or `None` too; a summary that has a
+  `cached_tokens` value but no `cache_telemetry_events` key is still read as
+  having telemetry. `aggregate_scores` leaves non-finite scores out of an
+  average, where one `NaN` made the whole average `NaN`, and omits a metric
+  that has no finite score.
+- **`SystemEvaluator` checks thresholds and budgets when built (#961)** —
+  these were accepted and now raise `ValueError`, so `bq-agent-sdk evaluate`
+  exits 2 before any query: an `add_metric()` `threshold` outside `[0, 1]`,
+  or one that is a boolean or a string, and a `budget` that is not a finite
+  number; an `error_rate(max_error_rate=...)` outside `[0, 1]`, so
+  `--evaluator=error_rate --threshold=5` is rejected; a negative or
+  non-finite budget for `latency`, `ttft` or `cost_per_session`, or
+  `input_cost_per_1k` or `output_cost_per_1k` rate for `cost_per_session`;
+  and a `turn_count(max_turns=...)` or `token_efficiency(max_tokens=...)`
+  that is not a non-negative integer. That includes an integral float such as
+  `10.0` passed from Python; for these two the CLI still converts
+  `--threshold` to an integer.
+- **`report.dataset` names the table a `SystemEvaluator` read (#961)** —
+  `Client.evaluate(dataset="staging_events", evaluator=...)` with a
+  `SystemEvaluator` read `staging_events` but labelled the report with the
+  client's default table. `report.dataset` now names the table that was read.
+- **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
+  `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
+  values (leaving `end_time` unset) instead of aborting exports with
+  `OverflowError`, dropping valid rows on `NaN`, or emitting `end_time <
+  start_time`. `_required_string()` and `_optional_string()` reject booleans and
+  non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
+  malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
+  `error_message` or `parent_span_id` cells from marking healthy runs as errored
+  or corrupting parent links. `_row_watermark()` aligns missing/`None` (`""`),
+  `bool` (`"true"`/`"false"`), and non-finite `float`/`Decimal` (`"nan"`,
+  `"inf"`, `"-inf"`) cursor components with BigQuery
+  `COALESCE(CAST(... AS STRING), '')` output (finite floats and decimals keep
+  Python `str()`, and unsupported cursor types such as `BYTES`, `date`, or
+  `time` continue falling back to `""`), and saved watermarks stay monotonic so
+  skipped rows are not re-read or cause replays. `_path_value()` catches
+  `RecursionError`, `_load_watermark()` translates `RecursionError` to
+  `ValueError` and rejects boolean `version` values, and `_json_compatible()`
+  plus batch retry payload cloning run iteratively, encoding non-finite floats
+  in JSON payloads as strings (`"NaN"`, `"Infinity"`, `"-Infinity"`) and
+  skipping rows whose decoded payloads are nested deeper than 200 container
+  levels to avoid `RecursionError` in Python or downstream serializers. Non-UTC
+  timestamps near `datetime.min`/`datetime.max` that overflow
+  `.astimezone(timezone.utc)` return `None` in `_as_datetime()`, raise
+  `ValueError` in `ExportConfig`, and exit with a CLI parameter error.
+  `ExportConfig` now rejects boolean and non-integral integer limits, rejects
+  boolean/non-finite `requests_per_second` (also validated via CLI) and
+  `retry_backoff_seconds` (Python-API-only), storing both as validated `float`
+  values, rejects non-`datetime` `since`/`until` values such as ISO strings and `date`
+  objects, and normalizes naive/aware `since`/`until` datetimes to UTC before
+  comparison.
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
+- **The batch LLM judge says why a session was left unscored (#1201)** — On
+  the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
+  now gives the feedback "Invalid judge score for <criterion>: expected a
+  number from 0 to 10, got <value>.", the Gemini API judge's message plus the
+  value, followed by the judge's justification. Before, the feedback held only
+  the justification, often empty. A justification that is a list or an object
+  is written as JSON instead of a Python repr. After the replies for every
+  criterion are merged, a session left without a score for some criteria lists
+  them in `SessionScore.details["unscored_criteria"]`, on the `AI.GENERATE`
+  path too, and the debug log names them. A reply that isn't a JSON object,
+  including a list around a score object such as `[{"correctness": 9}]`, is
+  still left unscored, as the Gemini API judge leaves it, with the reply as the
+  feedback. Scores and pass results are unchanged.
+- **The `--exit-code` FAIL lines name an unscored judge criterion (#1201)** —
+  When an LLM judge's reply has no readable score for a criterion,
+  `bq-agent-sdk evaluate --evaluator=llm-judge --exit-code` and
+  `evalbench-score --exit-code` now print
+  `FAIL session=... metric=<criterion> unscored threshold=...` for it, with
+  the feedback snippet. Before, such a session got only
+  `FAIL session=...` with its feedback or `(no per-metric detail available)`,
+  which looked like a session with no detail rather than a judge reply with no
+  score, and a criterion missing next to a scored one wasn't named at all.
+  Sessions whose evaluation raised keep the old line. A scored judge
+  criterion is now checked against its own threshold, so one that passed no
+  longer gets a FAIL line next to the criterion that failed, and a failing
+  one shows `threshold=...`.
+- **Structured answers with infinity or NaN are written as valid JSON (#631)**
+  — When the SDK writes a dict or list answer as text for `final_response`, a
+  bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
+  `null`, because strict JSON readers reject the bare constants. The same goes
+  for `replay_session()` when the whole content of an `LLM_RESPONSE` row is a
+  list. Loaded content keeps its numbers. When `final_response` picks a row's
+  `text_summary`, it still returns that text as it is.
+- **A cut-off JSON array is caught when a string in it has a raw newline
+  (#1229 follow-up)** — a judge reply such as
+  `[{"score": 9}, {"note": "line one` followed by a raw line break and more
+  text, then cut off, was still read as its first object, because strict JSON
+  rejects the raw newline and decoding stopped there instead of at the cut.
+  `_parse_json_from_text` now reads through raw control characters when
+  checking whether an array was cut off, so these replies return `None` too.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
+- **`Client.evaluate` reads the most recent sessions (#55)** — with more
+  sessions than `limit` (100 by default), the `SystemEvaluator` query and the
+  `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an
+  `ORDER BY`, so BigQuery was free to return any of them. Two runs over the
+  same data could score different sessions, and a judge with several criteria,
+  which runs one query per criterion, could miss a criterion for a session and
+  fail it. All three now take the newest sessions first, with `session_id` as
+  the tiebreaker, as `list_traces` and `evaluate_categorical` do.
+- **Drift detection, question grouping and `BatchEvaluator` read the most
+  recent rows** — `Client.drift_detection`, the semantic grouping in
+  `Client.deep_analysis` and `BatchEvaluator.evaluate_recent_sessions` also had
+  a `LIMIT` without an `ORDER BY`, so BigQuery was free to return any of the
+  matching questions or sessions. They now take the newest first, with
+  `session_id` as the tiebreaker, and then the question text in the queries
+  that read questions. The `AI.EMBED` drift query picks those
+  questions in a subquery and embeds only them. `BigFramesEvaluator` and
+  `Client.insights` already took the newest sessions and now use the same
+  tiebreaker. In the `frequently_asked` and `frequently_unanswered` modes of
+  `Client.deep_analysis`, questions with the same count are now ordered by
+  their text, so the same ones make the `top_k` cut on every run.
+- **`LLMAsJudge` sees what the agent's tools returned** — through
+  `Client.evaluate`, the judge's transcript showed a tool call as an empty
+  line (`TOOL_COMPLETED: `), so the hallucination and correctness judges could
+  not check an answer against the tool results their prompts mention. The
+  `AI.GENERATE` and `ML.GENERATE_TEXT` queries read only
+  `content.text_summary`, which also left out model replies and remote (A2A)
+  agents' replies. They now add those, structured final answers, a tool event's
+  name, arguments and result as JSON, and error messages. The Gemini API
+  fallback follows the same rule; it used to cut every message at 120
+  characters. One event's JSON is cut at 8,000 characters and the transcript at
+  200,000. Credential requests, including the `TOOL_PAUSED` row that ADK logs
+  with each one, show only the tool's name. Judge prompts get longer, so token
+  use rises with the size of the tool results.
+- **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
+  `bq-agent-sdk distribution` in the `frequently_asked` and
+  `frequently_unanswered` modes added up only the `top_k` questions they
+  returned (20 by default), so `total_questions` was too low and every
+  `percentage` too high when there were more. Both now count every question
+  that matches the filters. The same applies when semantic grouping falls back
+  to `frequently_asked`.
+- **A context graph rebuild clears decisions a session no longer has, and keeps
+  a kept span's candidates unique (#1242, #1201)** — when the decision
+  extraction read rows for a session but they now give no decisions (every
+  span returned `[]`), `build_context_graph(include_decisions=True)` used to
+  skip the store, or leave that session out of it when another session had
+  decisions, so its old decision points, candidates and edges stayed. The list
+  `extract_decision_points` returns now also carries `sessions_read`, the
+  sessions the query returned rows for, and `store_decision_points` replaces
+  those sessions even with no new rows. Spans whose extraction failed are still
+  kept, a session the query returned no rows for (for example, expired traces)
+  keeps its decisions, and a failed query replaces nothing. Lists you build
+  or filter yourself behave as before: changing the returned list in place
+  clears `sessions_read`, and it isn't used when you pass `keep_spans`. Separately, when `keep_spans` is in use, a
+  supplied candidate whose decision is one of the kept decisions is no longer
+  inserted next to the stored copy, even when that decision isn't among the
+  supplied points, so the candidate and its edge stay unique.
+- **The Gemini API judge fails a criterion it couldn't score, even at a
+  threshold of 0 (#1201)** — `LLMAsJudge.evaluate_session` recorded `0.0` for
+  a criterion whose reply had no usable score (no text, a reply that isn't a
+  JSON object, a missing score key, or a score outside 0-10 or not a number)
+  and failed it only when `0.0` was below the threshold, so with
+  `threshold=0.0` such a session passed. That criterion is now left out of
+  `scores` and fails the session at any threshold, as on the
+  `ML.GENERATE_TEXT` path (`AI.GENERATE` also leaves a reply with no score
+  unscored, but clamps a score outside 0-10 into range); its feedback is the
+  reply or a message saying why the score was rejected, and report
+  averages no longer include those synthetic `0.0`s. A judge call that
+  raises (an API error, a timeout, or `google-genai` not installed) is still
+  recorded as a `0.0` score, so strict mode doesn't count it as a parse
+  error, but it now fails at any threshold too. An exception with no message
+  uses its type name as feedback. An `AggregateGrader` LLM grader still
+  counts an unscored criterion as `0.0` when it averages the scores of a
+  failed session; a passing session's scores are used as reported, so an
+  `LLMAsJudge` subclass that reports its own score names keeps them.
+
+- **Blank trace event types and empty correlation IDs (#1251, #1253)** —
+  `Span.from_bigquery_row()` and `TraceEvent.from_bigquery_row()` read empty
+  or whitespace-only event types as `UNKNOWN`. `Span.from_bigquery_row()`
+  returns `None` for empty `otel_span_id`, `otel_trace_id` and
+  `source_event_id` when no fallback supplies a value. Session and selector
+  reads match `NULL`, empty, whitespace-only and `UNKNOWN` event types when
+  the filter includes `UNKNOWN` or a blank string.
+
 - **`LLMAsJudge` rejects two criteria with the same name (#1201)** —
   `LLMAsJudge(criteria=...)` and `LLMAsJudge.add_criterion()` now raise
   `ValueError` when a criterion name is already used, as
@@ -207,8 +451,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside a fenced block that follows prose), `_parse_json_from_text` returned the first object as if it were the
   whole reply, so a judge could score a session from part of an answer. It
   now returns `None`, like any other reply without usable JSON: `LLMAsJudge`
-  gives a score of 0 with the reply as feedback, the `ML.GENERATE_TEXT` batch
-  judge leaves the session unscored, and the performance judges and insights
+  leaves the criterion unscored with the reply as feedback, the
+  `ML.GENERATE_TEXT` batch judge leaves the session unscored, and the
+  performance judges and insights
   facets treat it as unreadable. Brackets in prose before an object, such as
   `[1]` or `[see below]`, are still skipped.
 
@@ -244,8 +489,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first `{`, such as `[1]`, `tool_calls[0]` or `- [ ]`, are
   skipped, so they can't hide the object after them. A judge reply that is a
   list rather than an object no longer breaks the judges: `LLMAsJudge`
-  handles it like any other unreadable reply (a score of 0, with the reply
-  as feedback) instead of failing with a `TypeError`, and the
+  handles it like any other unreadable reply (the criterion is left
+  unscored, with the reply as feedback) instead of failing with a `TypeError`, and the
   `ML.GENERATE_TEXT` batch judge leaves that session unscored instead of
   raising and sending the whole batch to the API fallback. The same goes
   for a reply that is a single scalar, such as `1`, `true` or `"correctness"`.
@@ -254,7 +499,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Here is my evaluation: [{"correctness": 9, "justification": "ok"}]`,
   used to score 0.9 from the array's first object. It now comes back as the
   list and is treated like a bare `[{"correctness": 9}]` reply, which was
-  already left unscored (a score of 0 from `LLMAsJudge`). Elsewhere the same
+  already left unscored. Elsewhere the same
   reply shape now matches a bare array too: `parse_facet_response` returns a
   default facet, and `PerformanceEvaluator._judge_scores` raises its
   "must contain a JSON score object" error, so that rubric is reported as
@@ -350,8 +595,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1193)** — a key such as `EvalCategory.CAPABILITY` showed as
   `capability` in the header of a list-of-dicts table but as
   `EvalCategory.CAPABILITY` in a flat dict table. Both now show
-  `capability`. `StrEnum` keys already showed their value in both, and a
-  plain `Enum` key still shows as `Class.NAME`.
+  `capability`. The same goes for any `str` subclass with its own
+  `__str__`: both tables show its underlying string. `StrEnum` keys already
+  showed their value in both, and a plain `Enum` key still shows as
+  `Class.NAME`.
 
 - **`summarize_old_context(preserve_recent=0)` summarizes every memory
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
@@ -552,9 +799,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example when thinking used up `max_output_tokens`), the criterion
   scored 0 with the feedback "'NoneType' object has no attribute
   'strip'"; an empty or whitespace-only reply scored 0 with no
-  explanation. Both still score 0, and the feedback and a warning now say
-  the model returned no text, with the finish reason or the prompt's
-  block reason.
+  explanation. Both now leave the criterion unscored, and the feedback and
+  a warning say the model returned no text, with the finish reason or the
+  prompt's block reason.
 
 - **Insights API fallbacks report empty or cut-off replies (#769)** —
   `extract_facets_via_api`, `run_analysis_prompt` and
@@ -1176,8 +1423,9 @@ change (#663).
   `tool_outcome`, `label_failed_session_spans`, and EvalBench
   `classify_sessions` paths no longer count or raise on nullable/non-string
   statuses. Traces and `udf_kernels.is_error_event()` also ignore blank or
-  missing-text error messages; tool outcomes, `label_failed_session_spans()`
-  labels, and EvalBench session classification check status only.
+  missing-text error messages. Tool outcomes give `TOOL_ERROR` precedence and
+  otherwise check only status for errors. `label_failed_session_spans()` labels
+  and EvalBench session classification check status only.
   Generated BigQuery Python UDF bodies match this behavior; redeploy
   existing UDFs to pick it up (#621 / #622).
 - **`label_failed_session_rules()` / `collect_session_facts()` error-message

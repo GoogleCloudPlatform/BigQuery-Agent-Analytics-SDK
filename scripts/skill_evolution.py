@@ -86,6 +86,9 @@ _SEGMENT_OUTCOME_ICONS = {"recovered": "+", "parroted": "~"}
 
 logger = logging.getLogger("skill_evolution")
 
+# Keep in sync with the deployed job's EVOLUTION_MODEL_ID default.
+_DEFAULT_MODEL = "gemini-3.8-flash"
+
 # ---------------------------------------------------------------------------
 # Analyst + consolidator system prompts (Trace2Skill / AutoSkill)
 # ---------------------------------------------------------------------------
@@ -1395,7 +1398,7 @@ def evolve_skill(
     report,
     current_skill: str,
     *,
-    model: str = "gemini-2.5-pro",
+    model: str = _DEFAULT_MODEL,
     project: Optional[str] = None,
     location: Optional[str] = None,
     max_workers: int = 10,
@@ -1431,6 +1434,8 @@ def evolve_skill(
     current_skill: The current SKILL.md content (the base to merge into).
     model: Gemini model for analysts + consolidator (Vertex AI).
     project, location: Vertex project/location (default: env GOOGLE_CLOUD_*).
+      Standard pay-as-you-go serves the default model from ``global``, ``us``
+      and ``eu``, not from ``us-central1``.
     candidates: Number of consolidation candidates to generate (best-of-N).
     max_chars: If set, compact any candidate that exceeds this size.
     analyst_mode: "both" (default), "error-only", or "success-only".
@@ -1608,9 +1613,17 @@ def _main():
       required=True,
       help="where to write the evolved SKILL.md",
   )
-  ap.add_argument("--model", default="gemini-2.5-pro")
+  ap.add_argument("--model", default=_DEFAULT_MODEL)
   ap.add_argument("--project", default=None)
-  ap.add_argument("--location", default=None)
+  ap.add_argument(
+      "--location",
+      default=None,
+      help=(
+          "Vertex AI location (default: GOOGLE_CLOUD_LOCATION, then global);"
+          " standard pay-as-you-go serves the default model from global, us"
+          " and eu"
+      ),
+  )
   ap.add_argument("--candidates", type=int, default=3)
   ap.add_argument("--max-chars", type=int, default=None)
   ap.add_argument(

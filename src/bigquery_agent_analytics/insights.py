@@ -434,7 +434,7 @@ WHERE {where}
 GROUP BY session_id
 HAVING event_count >= @min_events
   AND turn_count >= @min_turns
-ORDER BY start_time DESC
+ORDER BY start_time DESC, session_id
 LIMIT @max_sessions
 """
 )

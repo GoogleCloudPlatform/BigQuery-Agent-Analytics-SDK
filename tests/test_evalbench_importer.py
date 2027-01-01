@@ -1608,13 +1608,14 @@ def test_materialize_replace_cannot_relocate_a_version() -> None:
   # The transaction guard enforces the same binding even when the pre-read
   # missed the manifest row.
   stale = _FakeWriteClient(store=second.store, stale_manifest_reads=True)
-  with pytest.raises(ValueError, match="published concurrently"):
+  with pytest.raises(ValueError, match="published concurrently") as info:
     run.materialize(
         target_dataset="bqaa",
         scores_table="evalbench_scores_imported_v2",
         replace=True,
         bq_client=stale,
     )
+  assert str(info.value).endswith("Pass a new import_version")
   assert stale.store.rows == [imported.manifest]
 
 
@@ -1708,14 +1709,20 @@ def test_materialize_transaction_failure_drops_staging_and_raises() -> None:
   assert set(fake.deleted) == staged
 
 
-def test_materialize_dml_conflict_reports_rerun_without_retrying() -> None:
+@pytest.mark.parametrize("replace", [False, True])
+def test_materialize_dml_conflict_reports_rerun_without_retrying(
+    replace: bool,
+) -> None:
   error = RuntimeError(
       "400 Concurrent conflicting update to DML transaction conflict"
   )
   fake = _FakeWriteClient(transaction_error=error)
   with pytest.raises(ValueError, match="claimed the import lock") as info:
-    _scored_run().materialize(target_dataset="bqaa", bq_client=fake)
+    _scored_run().materialize(
+        target_dataset="bqaa", replace=replace, bq_client=fake
+    )
 
+  assert str(info.value).endswith("Re-run materialize()")
   assert info.value.__cause__ is error
   assert len(_transaction_queries(fake)) == 1
   assert fake.store.rows == []
@@ -1849,10 +1856,11 @@ def test_materialize_stale_pre_read_is_caught_by_transaction_guard() -> None:
 
   # Importer B's pre-read observed nothing, so it reaches the transaction;
   # the in-transaction guard sees A's committed row and refuses.
-  with pytest.raises(ValueError, match="published concurrently"):
+  with pytest.raises(ValueError, match="published concurrently") as info:
     run_b.materialize(
         target_dataset="bqaa", import_version="v1", bq_client=importer_b
     )
+  assert str(info.value).endswith("Pass a new import_version")
   assert store.rows == [first.manifest]
   assert len(_transaction_queries(importer_b)) == 1
   staged = {destination for destination, _, _ in importer_b.loads}
@@ -3273,6 +3281,7 @@ def test_materialize_reports_a_view_failure_after_publishing() -> None:
   ) as exc:
     _scored_run().materialize(**_TARGET, import_version="v1", bq_client=fake)
   assert "403 no bigquery.tables.update" in str(exc.value)
+  assert str(exc.value).endswith("Re-run materialize() to retry the view")
   assert len(fake.manifest_rows) == 1
   assert _VIEW_REF not in fake.store.views
   # The retry path: the import is a no-op and the view gets created.
@@ -3367,7 +3376,7 @@ def test_materialize_policy_change_on_the_same_version_rerenders_the_view() -> (
             True,
             id="dml-conflict",
         ),
-        pytest.param("403 permission denied", False, id="unrelated-error"),
+        pytest.param("403 permission denied", False, id="permission-denied"),
     ],
 )
 def test_materialize_reports_failed_view_policy_update(
@@ -3403,9 +3412,8 @@ def test_materialize_reports_failed_view_policy_update(
     assert info.value.__cause__.__cause__ is error
   else:
     assert str(info.value) == (
-        f"{prefix} {error_message}. Re-run"
-        " materialize() to retry the view; the import itself then reports"
-        " 'unchanged'"
+        f"{prefix} {error_message}. Re-run materialize() to retry the policy"
+        " update"
     )
     assert info.value.__cause__ is error
   (script,) = _transaction_queries(reimport)
@@ -3444,10 +3452,7 @@ def test_materialize_reports_concurrent_view_failure_after_policy_update() -> (
         **_TARGET, import_version="v1", policy=policy, bq_client=reimport
     )
 
-  assert str(info.value).endswith(
-      "Re-run materialize() to retry the view; the import itself then reports"
-      " 'unchanged'"
-  )
+  assert str(info.value).endswith("Re-run materialize() to retry the view")
   assert info.value.__cause__ is error
   assert _row(fake, "v1")["view_policy"] == _policy_json(0.5)
   generation = _generation(fake)

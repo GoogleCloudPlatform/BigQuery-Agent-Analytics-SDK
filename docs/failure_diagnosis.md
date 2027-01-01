@@ -313,7 +313,7 @@ client's dataset:
 | `agent_issue_evidence` | one row per recorded diagnosis; rows are only added |
 | `agent_issues` | one row per issue: ID, matching fields, title, definition |
 | `agent_issue_events` | what you decided about an issue, and its fixes; rows are only added |
-| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count` and `status` |
+| `agent_issues_summary` (view) | each issue's `first_seen`, `last_seen`, `session_count`, `status`, `resolved_by` and `reopened_count` |
 
 ```python
 from bigquery_agent_analytics.issue_store import create_issue
@@ -366,10 +366,12 @@ before treating them as one problem.
   compared. Rows with neither an experiment
   nor tags are shared by all runs of the identity. Rows with tags but no
   experiment belong to a run without an experiment.
-- **Which diagnosis counts.** The one with the latest `diagnosed_at`, then
-  the one stored last. If the newest one is waiting or excluded, the
-  session leaves its issue. `diagnosed_at` defaults to the time of the
-  call, so set it when you record older diagnoses.
+- **Which diagnosis counts.** The one made from the most of the session: the
+  latest `session_time`, then the latest `diagnosed_at`, then the one stored
+  last. So a batch that saw only the start of a session doesn't replace one
+  that saw more, even if it finishes last. If the one that counts is waiting
+  or excluded, the session leaves its issue. `diagnosed_at` defaults to the
+  time of the call, so set it when you record older diagnoses.
 - **Times.** `first_seen` and `last_seen` are failure times, not diagnosis
   times: when the blamed tool call ended, or the run's last row when no
   step is blamed. All are stored in UTC, and a row time without a time zone
@@ -450,7 +452,7 @@ refused.
 | --- | --- |
 | `event_id`, `issue_id`, `event_type` | a hash of the event, its issue, and `status` or `fix` |
 | `status`, `reason`, `decided_by`, `person_name`, `decided_at` | a status event; null for a fix |
-| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event |
+| `change_url`, `deployment`, `deployed_at`, `agent_version` | a fix; null for a status event, but for the `deployment` of one that [`update_issue_from_check`](#close-and-reopen-an-issue-from-a-check) wrote when it closed the issue |
 | `created_at` | when the call that wrote the row was made |
 
 - **Which status counts.** The one with the latest `decided_at`, which
@@ -477,7 +479,8 @@ refused.
   with the right time and a new name, such as `support-2026-03-02-corrected`,
   and select it by that name. `fixes` still has the wrong one too, so don't
   take the first or the last of them.
-- **A fix does not change the status.** Nothing is closed or reopened for you.
+- **A fix does not change the status.** Nothing is closed or reopened unless you
+  [ask for it](#close-and-reopen-an-issue-from-a-check).
 - **What is refused.** An issue ID that `create_issue` did not store, a blank
   reason, a status that is not in the table above, a time without a time zone,
   a time in the future, and a `url` that is not an `https://` or `http://` link
@@ -485,8 +488,11 @@ refused.
 - **Names.** `person_name` is never read from credentials. BigQuery's own job
   history still shows which account ran a query. `reason` is stored as given.
 - **An older view.** If `agent_issues_summary` was created before it had a
-  `status`, both functions log a warning and leave it as it is. `list_issues`
-  doesn't read the view, so it shows the status either way.
+  `status`, a `resolved_by` or a `reopened_count`, both functions log a warning
+  and leave it as it is. `list_issues` doesn't read the view, so it shows them
+  either way. If the view can't
+  be looked up, for example without `bigquery.tables.get`, that is also only
+  logged, and the event is stored.
 - **What it sends.** `list_issues` only reads, so it needs no right to create
   tables. It sends one query. If the dataset has no `agent_issue_events` yet,
   it sends a second one without that table, and every issue is `open` and has
@@ -530,7 +536,7 @@ print(checked.result)
 | Name | Holds |
 | --- | --- |
 | `agent_session_checks` | one row per check; rows are only added |
-| `agent_checked_sessions` (view) | one row per session, with its newest result |
+| `agent_checked_sessions` (view) | one row per session, with the result of the check that counts |
 
 Count sessions in the view. This gives those since a deployment:
 
@@ -543,15 +549,15 @@ GROUP BY result
 
 **Read `not_finished` before you read zero failures as good news.** After a
 judge outage every failed session is `not_finished`. Run the check again and
-record it: the newer result replaces it.
+record it: the newer result replaces it, unless it saw less of the session.
 
 - **You choose.** The store does not pick sessions or decide which ones
   failed. Leave out a session whose own check did not run.
-- **Which check counts.** The one with the latest `checked_at`, then the later
-  call, then the higher `check_id`, so two calls in the same instant have a
-  fixed order too. `checked_at` defaults to the time of the call, so set it
-  when you record an older check. The newest check counts even when it did not
-  finish.
+- **Which check counts.** The one that saw the most of the session: the latest
+  `session_time`, then the latest `checked_at`, then the later call, then the
+  higher `check_id`, so two calls in the same instant have a fixed order too.
+  `checked_at` defaults to the time of the call, so set it when you record an
+  older check. The check that counts can be one that did not finish.
 - **Which session.** The key and the row checks are those of
   `agent_issue_evidence`, so two users with one session ID are two sessions.
 - **`session_time`.** The time of the session's last row, for every result. A
@@ -566,6 +572,200 @@ record it: the newer result replaces it.
 - **Text.** No evidence, rationale, quote or error text is stored.
 - **Table and view.** Each call creates them when they are missing and never
   changes them. Pass many sessions in one call rather than one at a time.
+
+## Check whether a fix worked
+
+A fix that is live is not yet a fix that works. "No new failures" can also mean
+little traffic, or a check that didn't run. `check_issue` compares the checked
+sessions before the deployment with those since:
+
+```python
+from bigquery_agent_analytics.issue_store import check_issue
+
+found = check_issue(client, issue_id, "support-2026-03-02")
+print(found.summary())
+```
+
+It needs the fix from `record_fix`, and for every session both
+`record_checked_sessions` and, if it failed, `record_diagnoses`. Before the
+first `record_checked_sessions` it raises `NotFound`. It returns the first
+answer that applies:
+
+| `answer` | When |
+| --- | --- |
+| `still_happening` | a session failed with the issue after the deployment, by the check that counts, or without a check that saw the failure |
+| `not_enough_data` | one of the reasons below |
+| `stopped` | none of them |
+
+| In `reasons` | Meaning | What to do |
+| --- | --- | --- |
+| `no_baseline` | no session was checked before, or none had the issue | record older sessions and their missing diagnoses, or raise `baseline_days` |
+| `too_few_sessions` | fewer than `sessions_needed` were checked since | wait, or check more sessions |
+| `checks_not_finished` | a session that failed since is `not_finished` | run its check again and record it |
+| `diagnoses_not_recorded` | a session is `failed_clear` since, and no `matchable` diagnosis belongs to the check that counts | record the diagnosis; if it was made by another judge, with other categories or from more of the session than the check, record a check with it too |
+| `checks_changed` | a column in `changed` has more than one value | check the older sessions again with the new version |
+
+In this made-up example, 5 of 100 sessions had the issue before the fix:
+
+```text
+not_enough_data (too_few_sessions)
+Fix 'support-2026-03-02', deployed 2026-03-02T09:30:00+00:00
+Before: 5 of 100 checked sessions (5.0%)
+After: 0 of 40 checked sessions (0.0%); left out: 2 with an unclear cause
+Sessions needed after the fix: 59
+Stopped after a fix does not mean stopped by it.
+```
+
+- **How many are enough.** At 5%, 59 sessions in a row without the issue happen
+  by chance less than 5% of the time if nothing changed. At 1% it takes 299. At
+  20% it would take 14, but the minimum is 20. This says that you looked hard
+  enough, not that the fix worked with a chance of 95%. The earlier rate is
+  itself an estimate: after one failure in 20 sessions it is a rough one. It
+  also assumes that sessions fail independently of each other.
+- **Which sessions count.** Those of the issue's root agent, each once. The
+  check that counts is the one with the latest `session_time` and, of those, the
+  newest. So if two batches overlap and one saw only the start of a session, the
+  other one counts, whichever finished last. A rate is made of sessions that
+  `passed` or are `failed_clear`, so a clear failure with another issue counts
+  as one without this issue. If a session is checked again and passes, or its
+  new check does not finish, an older diagnosis no longer counts.
+- **Which diagnosis belongs to a check.** The session's diagnosis is picked in
+  the same way as its check. It belongs to the check if it has the same
+  `judge_id` and `taxonomy_version` as the check, is for a failure no later than
+  the last row that the check saw, and was itself made from the session up to
+  that row or further. So when a session goes on, fails again and the new
+  diagnosis is not stored, the older one does not stand in for it, also if it is
+  recorded late. Only the time of the last row is compared. So two cases can't
+  be seen: the same rows checked again with the same judge, and more rows with
+  the same last time, when only the new diagnosis is missing. Record both again.
+- **Tables from before `session_time`.** An `agent_issue_evidence` table made
+  from `main` before this column existed needs it once, or reading and recording
+  fail: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`. Its
+  older rows have no value there. They still count in the list of issues, but
+  belong to no check, so their sessions are in `undiagnosed_sessions` until you
+  record the diagnoses again. Record all of them again, not only those of the
+  issue that was fixed: otherwise the other failures stay out of the earlier
+  rate, which comes out too high, and `sessions_needed` too low. Give each its
+  original `diagnosed_at`: without it, an older diagnosis becomes the newest,
+  and a session that passed a check since can count as a new failure. An older
+  row that was diagnosed after its session's check counts as a failure without
+  a check, unless that check is `failed_clear`. The views `agent_issues_summary` and
+  `agent_checked_sessions` keep their old order until you drop them. They are
+  made again with the next record.
+- **What is left out.** Sessions that are `failed_unclear`, `not_finished` or
+  `excluded`, or `failed_clear` without a stored diagnosis. They could have the
+  issue or say nothing about it, so they are shown apart. Look at the unclear
+  ones since the fix before you rely on `stopped`.
+- **Failures without a check.** Sessions with a diagnosis but no check are in no
+  rate, since nothing says how many clean ones there were beside them. The same
+  goes for a failure later than the last row that the check saw, for one whose
+  check has no `session_time`, and for one that the check did not find. That is
+  when the check isn't `failed_clear` and the diagnosis saw more of the session,
+  whichever ended last, or as much and was made later. An example is an unclear
+  session that you look at again and record only the diagnosis of. One since the
+  deployment still means `still_happening`.
+- **Older failures without a diagnosis.** A session that was `failed_clear`
+  before the deployment and has no diagnosis is not in the earlier rate. If
+  such sessions failed for other reasons, the rate comes out too high and
+  `sessions_needed` too low. If they had this issue, it is the other way round.
+  When `undiagnosed_sessions` in `before` isn't 0, record those diagnoses
+  before you rely on `stopped`.
+- **Before or after.** A session with the issue counts by the time it failed, any
+  other by its `session_time`. One without a time is in neither period. A
+  `not_finished` check stays unfinished when only a failure from an earlier
+  period than its session is diagnosed: a later one may still be missing. If
+  the fix reached users step by step, take the time at which it had reached all
+  of them as `deployed_at`: failures in the old version would count against it.
+- **Several fixes.** `after` has no end, so a later fix is part of it. Check the
+  later one by its own name.
+- **Versions.** `rules_version`, `sdk_version`, `taxonomy_version` and
+  `judge_id` are compared over all finished checks of both periods, also those
+  of sessions that are in no rate because of a newer diagnosis. Name your
+  own check in `rules_version`: a change that has no name can't be seen.
+  `agent_version` is not compared, since a fix changes it.
+- **What it sends.** Two queries that only read. The issue's status stays as it
+  is.
+
+## Close and reopen an issue from a check
+
+`update_issue_from_check` records the answer on the issue: it closes one that
+stopped, and reopens the same one if it fails again. First look at what it
+would do:
+
+```python
+from bigquery_agent_analytics.issue_store import update_issue_from_check
+
+found = update_issue_from_check(client, issue_id, "support-2026-03-02")
+print(found.summary())  # this has written nothing
+
+update_issue_from_check(client, issue_id, "support-2026-03-02", apply=True)
+```
+
+It runs `check_issue`, and with `apply=True` adds at most one event to
+`agent_issue_events`:
+
+| `action` | When | Event |
+| --- | --- | --- |
+| `close` | the issue is `open` or `in_progress`, and the answer is `stopped` | `resolved`, decided by `production_check`, with the `deployment` and, in `reason`, the numbers of the check |
+| `close` | the issue is `resolved` and has a newer failure, but only from before this fix, and the answer is `stopped` | the same, so the issue stays `resolved`, now by this fix |
+| `reopen` | the issue is `resolved` and has a newer failure, and the row above doesn't apply | `open` |
+| `none` | `reason` says why | none |
+
+| `reason` of `none` | Meaning |
+| --- | --- |
+| `not_stopped` | the answer is `still_happening` or `not_enough_data`; see `check` |
+| `no_new_failure` | the issue is resolved, and nothing newer failed |
+| `closed_before` | a check of this deployment closed the issue once, and it was opened again since |
+| `not_an_issue` | a person said so, and that is never changed here |
+
+- **What is a newer failure.** If a check closed the issue, one since the
+  deployment of the fix that it checked, because it said that there was none.
+  If a person did, one after `decided_at`: they may have known the earlier
+  ones. The time at which the session failed counts, not when it was recorded,
+  so an older failure that arrives late changes nothing. A session counts if
+  its failure is confirmed and diagnosed as this issue, or is diagnosed as it
+  and its check was not recorded. An unclear or excluded session, one whose
+  check did not finish, and one without a diagnosis reopen nothing.
+- **The answer is about the fix that you name.** The issue can reopen for a
+  failure from before that fix, so `check.answer` can be `not_enough_data`.
+  `summary()` then says since when the sessions are counted. If the answer is
+  `stopped` and the fix is newer, it becomes the one that closed the issue:
+  from then on only a failure since its deployment is a newer one, and
+  `resolved_by` is `production_check`, also if a person had closed it.
+  `reopened_count` doesn't count the failures in between. To have them counted,
+  run this before the next fix is deployed.
+- **One deployment closes an issue once.** If it was opened again since, by a
+  failure or by a person, the same check doesn't overrule that. Record the next
+  fix and check that one, or let a person decide.
+- **A resolved issue still needs a fix here**, also one that a person closed:
+  `deployment` names the check to run. Which failures are newer does not depend
+  on it.
+- **If someone decides at the same time.** The event is written only if the
+  status is still the one that this call read before the check. Otherwise it
+  raises `RuntimeError` and writes nothing, and you can repeat the call. Two
+  such calls at the same moment can each store a row, and both count as one
+  change.
+- **How often a fix lasts.** `reopened_count` is how often an issue went from
+  `resolved` back to `open` or `in_progress`, whoever reopened it.
+  `resolved_by` tells the closed ones apart:
+
+  ```sql
+  SELECT resolved_by, COUNT(*) AS issues, COUNTIF(reopened_count > 0) AS came_back
+  FROM `my-project.agent_analytics.agent_issues_summary`
+  WHERE status = 'resolved'
+  GROUP BY resolved_by
+  ```
+
+  This covers the issues that are closed now. One that is open again is not in
+  it, and `resolved_by` is who closed the issue last, not whose closing failed.
+  `agent_issue_events` has every change.
+
+- **What it does not do.** It runs when you call it, for one issue. It sends no
+  alert, and closes nothing in another tracker.
+- **What it sends.** A preview sends three queries that only read, and a fourth
+  for a resolved issue. `apply=True` then creates the tables if needed and adds
+  the event, as `set_issue_status` does, but only if the status is still the
+  one that was read.
 
 ## Compare issues before and after a fix
 
@@ -622,19 +822,19 @@ sessions.
   deployment, when both periods are short. `prior_failure_sessions` has the
   number of these sessions for each issue, and the text shows it when there
   are any. They stay in the rate and don't change the mark.
-- **When it failed.** The time of the step that the session's newest diagnosis
+- **When it failed.** The time of the step that the session's diagnosis
   blames, or of the run's last row if it blames none. The second can be later
   than the failure itself, so the number can be too low.
-- **Rates.** Out of the sessions whose newest check is `passed` or
+- **Rates.** Out of the sessions whose check that counts is `passed` or
   `failed_clear`. All others are in no rate. The numbers of `failed_unclear`,
   `excluded` and `not_finished` are shown for each period. A new kind of failure
   often shows up as unclear first. Many unfinished checks can make every rate
   look better than it is.
-- **What `new` can miss.** Only a session's newest diagnosis counts. If a
+- **What `new` can miss.** Only one diagnosis of a session counts. If a
   session failed before the deployment, went on and was diagnosed again after
   it, the earlier failure is not counted, so an old issue can be marked `new`.
   The same happens if the earlier failures were never recorded, or if the
-  newest check of those sessions is not `failed_clear`.
+  check that counts for those sessions is not `failed_clear`.
 - **Diagnoses without a check.** They are in no count, but they can stop an
   issue from being `new`. There is no check to take a `session_time` from, so
   the failure time decides whether the session is an earlier one.
@@ -649,7 +849,7 @@ sessions.
   `taxonomy_version` or `sdk_version` is not the same for all finished checks
   of both periods, the result names it in `changed_versions` and gives no
   marks. The versions are those of the recorded checks, excluded sessions
-  included, and of the newest diagnosis of each clear failure. An unnamed
+  included, and of the diagnosis of each clear failure. An unnamed
   `rules_version` or `sdk_version` differs from a named one. To compare anyway,
   check and diagnose the sessions of both periods again with one setup.
 
@@ -744,7 +944,7 @@ the same figures with the issue IDs.
   `occurred_at` is not used. A ticket reopened next week changes this week's
   ranking, so run it again later. Issues without a failure in the period are
   not listed.
-- **Issues.** A session belongs to the issue of its newest diagnosis, as in
+- **Issues.** A session belongs to the issue of the diagnosis that counts, as in
   `agent_issues_summary`, so it counts for one issue at most. The status plays
   no part: issues marked `not_an_issue` are ranked too.
 - **Rejected rows.** `basis` is anything but `observed` or `projected`, or

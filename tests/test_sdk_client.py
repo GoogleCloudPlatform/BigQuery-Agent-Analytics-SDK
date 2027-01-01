@@ -18,6 +18,7 @@ import asyncio
 from datetime import datetime
 from datetime import timezone
 import json
+import logging
 import re
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -399,6 +400,71 @@ class TestClientEvaluate:
 
     with pytest.raises(TypeError, match="Unsupported"):
       client.evaluate(evaluator="not_an_evaluator")
+
+  def test_evaluate_code_evaluator_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset reflects the evaluated table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "avg_latency_ms": 1200.0,
+            }
+        )
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client.evaluate(
+        dataset="staging_events",
+        evaluator=SystemEvaluator.latency(threshold_ms=5000),
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.dataset.startswith("proj.ds.staging_events WHERE ")
+
+  def test_build_report_skips_non_finite_scores_in_aggregate(self):
+    """Issue #961: non-finite scores do not poison aggregate_scores."""
+    from bigquery_agent_analytics.client import _build_report
+    from bigquery_agent_analytics.evaluators import SessionScore
+
+    report = _build_report(
+        evaluator_name="test_eval",
+        dataset="proj.ds.agent_events WHERE TRUE",
+        session_scores=[
+            SessionScore(
+                session_id="s1",
+                scores={"m": 1.0, "only_nan": float("nan")},
+                passed=True,
+            ),
+            SessionScore(
+                session_id="s2",
+                scores={"m": float("nan")},
+                passed=False,
+            ),
+            SessionScore(
+                session_id="s3",
+                scores={"m": float("inf")},
+                passed=False,
+            ),
+            SessionScore(
+                session_id="s4",
+                scores={"m": 0.5},
+                passed=True,
+            ),
+        ],
+    )
+
+    assert report.aggregate_scores == {"m": pytest.approx(0.75)}
+    assert "only_nan" not in report.aggregate_scores
 
   @patch("google.genai.Client")
   def test_llm_judge_tries_ai_generate_with_vertex_endpoint_url(
@@ -786,6 +852,82 @@ class TestAIGenerateJudge:
     }.issubset(names)
     assert "judge_prompt" not in names
 
+  def test_ai_generate_judge_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset names the judged table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "trace_text": "USER: hi",
+                "final_response": "hello",
+                "score": 8,
+                "justification": "ok",
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    evaluator = LLMAsJudge.correctness(threshold=0.5)
+
+    report = client._ai_generate_judge(
+        evaluator,
+        evaluator._criteria[0],
+        "staging_events",
+        "TRUE",
+        [],
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.total_sessions == 1
+    assert report.dataset == "proj.ds.staging_events WHERE TRUE"
+
+  def test_bqml_judge_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset names the judged table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "trace_text": "USER: hi",
+                "final_response": "hello",
+                "evaluation": '{"correctness": 8, "justification": "ok"}',
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    evaluator = LLMAsJudge.correctness(threshold=0.5)
+
+    report = client._bqml_judge(
+        evaluator,
+        evaluator._criteria[0],
+        "staging_events",
+        "TRUE",
+        [],
+        text_model="proj.ds.judge_model",
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.total_sessions == 1
+    assert report.dataset == "proj.ds.staging_events WHERE TRUE"
+
   def test_ai_generate_success_sets_execution_mode(self):
     """When AI.GENERATE succeeds, report.details says so explicitly."""
     mock_bq = _mock_bq_client()
@@ -1104,10 +1246,19 @@ class TestAIGenerateJudge:
     api_judge.assert_not_called()
     assert report.details["execution_mode"] == "ml_generate_text"
     assert report.session_scores[0].scores == {"correctness": score}
+    # 0 is a real score, not a missing one.
+    assert "unscored_criteria" not in report.session_scores[0].details
 
   @pytest.mark.parametrize(
       "justification, feedback",
-      [(9, "9"), (["short", "answer"], "['short', 'answer']"), (None, None)],
+      [
+          (9, "9"),
+          # A list or object is written as JSON, not as a Python repr.
+          (["short", "answer"], '["short", "answer"]'),
+          ({"tone": "terse"}, '{"tone": "terse"}'),
+          (True, "true"),
+          (None, None),
+      ],
   )
   def test_legacy_judge_reads_a_non_string_justification(
       self, justification, feedback
@@ -1245,6 +1396,296 @@ class TestAIGenerateJudge:
       assert by_id[sid].passed is False
     assert by_id["s7"].scores == {"correctness": 0.9}
     assert report.aggregate_scores == {"correctness": 0.9}
+
+  @pytest.mark.parametrize(
+      "evaluation, feedback",
+      [
+          (
+              '{"correctness": -1, "justification": "Bad answer."}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got -1. Bad answer.",
+          ),
+          (
+              '{"correctness": 11}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got 11.",
+          ),
+          (
+              '{"correctness": "nine", "justification": ""}',
+              "Invalid judge score for correctness: expected a number from 0"
+              ' to 10, got "nine".',
+          ),
+          (
+              '{"correctness": true}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got true.",
+          ),
+          (
+              '{"correctness": null}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got null.",
+          ),
+          (
+              '{"correctness": %s}' % ("9" * 400),
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got %s...." % ("9" * 40),
+          ),
+          # A blank justification adds nothing after the reason.
+          (
+              '{"correctness": 11, "justification": "   "}',
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got 11.",
+          ),
+          (
+              '{"correctness": [9], "justification": ["too", "short"]}',
+              "Invalid judge score for correctness: expected a number from 0"
+              ' to 10, got [9]. ["too", "short"]',
+          ),
+      ],
+  )
+  def test_legacy_judge_says_why_a_score_was_rejected(
+      self, evaluation, feedback
+  ):
+    # A rejected score leaves the session unscored, and the feedback says
+    # why, with the value the judge sent.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    assert report.details["execution_mode"] == "ml_generate_text"
+    session = report.session_scores[0]
+    assert session.scores == {}
+    assert session.passed is False
+    assert session.llm_feedback == feedback
+
+  @pytest.mark.parametrize(
+      "evaluation",
+      [
+          "[9]",
+          '[{"correctness": 9}]',
+          'Here are the scores: [{"correctness": 9}]',
+          "I cannot score this session.",
+          '"correctness"',
+      ],
+  )
+  def test_legacy_judge_keeps_a_non_object_reply_as_feedback(self, evaluation):
+    # A reply that isn't a JSON object, including a list around a score
+    # object, is left unscored like the Gemini API judge leaves it, and the
+    # reply itself is the feedback.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(LLMAsJudge.correctness())
+
+    api_judge.assert_not_called()
+    session = report.session_scores[0]
+    assert session.scores == {}
+    assert session.passed is False
+    assert session.llm_feedback == evaluation
+    assert session.details["unscored_criteria"] == ["correctness"]
+
+  def test_legacy_judge_fails_a_single_criterion_scored_under_another_key(
+      self,
+  ):
+    # With one criterion at threshold 0 and its score key missing, a number
+    # under another key is kept in the scores but doesn't count as this
+    # criterion's score, so the session fails.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": '{"other": 9}', "gen_status": ""},
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = LLMAsJudge(name="custom").add_criterion(
+        "correctness", "{trace_text}", score_key="score", threshold=0.0
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    session = report.session_scores[0]
+    assert "correctness" not in session.scores
+    assert session.passed is False
+    assert session.details["unscored_criteria"] == ["correctness"]
+    assert report.passed_sessions == 0
+
+  def test_legacy_judge_names_the_unscored_criteria(self, caplog):
+    # The merged report and the debug log name the criterion left without
+    # a score, after the replies are merged, so a session that has every
+    # score isn't listed.
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.side_effect = [
+        [
+            {
+                "session_id": "s1",
+                "evaluation": '{"score": 9}',
+                "gen_status": "",
+            },
+            {
+                "session_id": "s2",
+                "evaluation": '{"score": 8}',
+                "gen_status": "",
+            },
+        ],
+        [
+            {
+                "session_id": "s1",
+                "evaluation": '{"score": 7}',
+                "gen_status": "",
+            },
+            {
+                "session_id": "s2",
+                "evaluation": '{"score": -1, "correctness": 9}',
+                "gen_status": "",
+            },
+        ],
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = (
+        LLMAsJudge(name="custom")
+        .add_criterion("correctness", "{trace_text}", score_key="score")
+        .add_criterion("helpfulness", "{trace_text}", score_key="score")
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="bigquery_agent_analytics"):
+      with patch.object(client, "_api_judge") as api_judge:
+        report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    by_id = {s.session_id: s for s in report.session_scores}
+    assert "unscored_criteria" not in by_id["s1"].details
+    assert by_id["s2"].details["unscored_criteria"] == ["helpfulness"]
+    assert by_id["s2"].passed is False
+    assert "Invalid judge score for helpfulness" in by_id["s2"].llm_feedback
+    unscored_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "no readable 0-10 score" in r.getMessage()
+    ]
+    assert unscored_logs == [
+        "LLM judge: session s2 has no readable 0-10 score for helpfulness."
+    ]
+
+  def test_legacy_judge_names_two_unscored_criteria_in_one_log_line(
+      self, caplog
+  ):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.side_effect = [
+        [{"session_id": "s1", "evaluation": '{"score": 11}', "gen_status": ""}],
+        [{"session_id": "s1", "evaluation": "no score", "gen_status": ""}],
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = (
+        LLMAsJudge(name="custom")
+        .add_criterion("correctness", "{trace_text}", score_key="score")
+        .add_criterion("helpfulness", "{trace_text}", score_key="score")
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="bigquery_agent_analytics"):
+      with patch.object(client, "_api_judge") as api_judge:
+        report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    session = report.session_scores[0]
+    assert session.scores == {}
+    assert session.passed is False
+    assert session.details["unscored_criteria"] == [
+        "correctness",
+        "helpfulness",
+    ]
+    unscored_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "no readable 0-10 score" in r.getMessage()
+    ]
+    assert unscored_logs == [
+        "LLM judge: session s1 has no readable 0-10 score for"
+        " correctness, helpfulness."
+    ]
+
+  def test_ai_generate_judge_names_a_null_score_as_unscored(self):
+    # AI.GENERATE returns score=None when the model gives no score. That
+    # session is listed as unscored; a session scored 0 is not.
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "score": None,
+                "gen_status": "",
+                "justification": "no score",
+            }
+        ),
+        _make_mock_row(
+            {
+                "session_id": "s2",
+                "score": 0,
+                "gen_status": "",
+                "justification": "wrong",
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+
+    report = client._evaluate_llm_judge(
+        LLMAsJudge.correctness(threshold=0.0), "agent_events", "TRUE", []
+    )
+
+    assert report.details["execution_mode"] == "ai_generate"
+    by_id = {s.session_id: s for s in report.session_scores}
+    assert by_id["s1"].scores == {}
+    assert by_id["s1"].passed is False
+    assert by_id["s1"].details["unscored_criteria"] == ["correctness"]
+    assert by_id["s2"].scores == {"correctness": 0.0}
+    assert by_id["s2"].passed is True
+    assert "unscored_criteria" not in by_id["s2"].details
 
   def test_both_bq_paths_fail_falls_back_to_api(self):
     """AI.GENERATE + ML.GENERATE_TEXT both fail -> Gemini API fallback."""

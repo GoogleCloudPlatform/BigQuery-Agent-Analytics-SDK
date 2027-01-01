@@ -51,10 +51,12 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
+import decimal
 from enum import Enum
 import json
 import logging
 import math
+import numbers
 import re
 import time
 from typing import Any, Optional
@@ -73,6 +75,7 @@ from .categorical_evaluator import _build_evaluation_inputs_parameter
 from .categorical_evaluator import _CategoricalEvaluationInput
 from .categorical_evaluator import _normalize_categorical_evaluation_inputs
 from .categorical_evaluator import _spans_to_categorical_transcript
+from .categorical_evaluator import _trace_content_text
 from .categorical_evaluator import _validated_context_mapping
 from .categorical_evaluator import build_ai_classify_query
 from .categorical_evaluator import build_ai_generate_query
@@ -91,6 +94,12 @@ from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
+from .evaluators import _JUDGE_CREDENTIAL_EVENTS
+from .evaluators import _JUDGE_CREDENTIAL_PAUSE_KIND
+from .evaluators import _JUDGE_CREDENTIAL_TOOL
+from .evaluators import _JUDGE_CUT_MARKER
+from .evaluators import _JUDGE_MAX_JSON_CHARS
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
 from .evaluators import _parse_json_from_text
 from .evaluators import _render_ai_generate_judge_query as render_ai_generate_judge_query
@@ -129,6 +138,7 @@ from .system_evaluator import SessionScore
 from .system_evaluator import SystemEvaluator
 from .trace import _is_unaddressable_label_key
 from .trace import _jsonpath_member_segment
+from .trace import _row_event_type
 from .trace import AmbiguousSessionError
 from .trace import ResolvedTraceSelector
 from .trace import Span
@@ -521,6 +531,35 @@ WHERE e.session_id = @session_id
 # outside U2.
 
 
+def _event_type_filter(event_types: list[str], params: list) -> str:
+  """Binds the selected types and returns the row-fetch predicate."""
+  params.append(
+      bigquery.ArrayQueryParameter(
+          "selected_event_types", "STRING", event_types
+      )
+  )
+  exact_match = "e.event_type IN UNNEST(@selected_event_types)"
+  if not any(_row_event_type(name) == "UNKNOWN" for name in event_types):
+    return exact_match
+
+  # Pass Python str.strip()'s code points explicitly, including U+001C–U+001F.
+  # BigQuery TRIM with a second argument removes exactly the supplied set.
+  whitespace = (
+      "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+      "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+      "\u2028\u2029\u202f\u205f\u3000"
+  )
+  params.append(
+      bigquery.ScalarQueryParameter(
+          "event_type_whitespace", "STRING", whitespace
+      )
+  )
+  return (
+      f"({exact_match} OR e.event_type = 'UNKNOWN' OR e.event_type IS NULL "
+      "OR TRIM(e.event_type, @event_type_whitespace) = '')"
+  )
+
+
 def _error_history_time(
     name: str, value: Optional[datetime]
 ) -> Optional[datetime]:
@@ -810,14 +849,85 @@ class ErrorHistoryResult:
   error: Optional[str] = None
 
 
+def _judge_event_text(span: Span) -> str:
+  """One span's text in the Gemini API judge's transcript.
+
+  The same rule as ``evaluators._JUDGE_EVENT_TEXT_SQL``, so a tool event keeps
+  its arguments, result and error. ``Span.summary`` is for display: it is
+  empty for a tool event and cuts everything at 120 characters. It is only
+  the fallback, for content that has none of the fields the SQL reads.
+  """
+  content = _plain_json(span.content)
+  content = content if isinstance(content, dict) else {}
+  tool = _trace_content_text({"tool": content.get("tool")})
+  if _is_judge_credential_event(span, tool):
+    return tool
+
+  response = content.get("response")
+  text = _trace_content_text({"text_summary": content.get("text_summary")})
+  if not text and isinstance(response, (dict, list)):
+    text = _judge_json(response)
+  elif not text:
+    text = _trace_content_text({"response": response})
+  if not text:
+    text = _trace_content_text({"artifacts": content.get("artifacts")})
+  if not text and tool:
+    text = _judge_json(content)
+  if not text and not span.error_message:
+    summary = span.summary
+    text = summary if isinstance(summary, str) else ""
+  if span.error_message:
+    text = f"{text} error: {span.error_message}"
+  # Only spaces, as the SQL's two-argument LTRIM does.
+  return text.lstrip(" ")
+
+
+def _is_judge_credential_event(span: Span, tool: str) -> bool:
+  """Whether *span* can hold credentials, by the same rule as the SQL."""
+  attributes = _plain_json(span.attributes)
+  adk = attributes.get("adk") if isinstance(attributes, dict) else None
+  pause_kind = adk.get("pause_kind") if isinstance(adk, dict) else None
+  return (
+      _judge_event_type(span) in _JUDGE_CREDENTIAL_EVENTS
+      or pause_kind == _JUDGE_CREDENTIAL_PAUSE_KIND
+      or tool == _JUDGE_CREDENTIAL_TOOL
+  )
+
+
+def _judge_event_type(span: Span) -> Any:
+  """The event type's text, also for a span made with an ``EventType``."""
+  event_type = span.event_type
+  return event_type.value if isinstance(event_type, Enum) else event_type
+
+
+def _plain_json(value: Any) -> Any:
+  """*value* with every mapping in it as a ``dict``."""
+  if isinstance(value, Mapping):
+    return {key: _plain_json(item) for key, item in value.items()}
+  if isinstance(value, (list, tuple)):
+    return [_plain_json(item) for item in value]
+  return value
+
+
+def _judge_json(value: Any) -> str:
+  """*value* as the compact JSON BigQuery writes, cut to the judge's limit."""
+  text = json.dumps(
+      value, ensure_ascii=False, separators=(",", ":"), default=str
+  )
+  return _judge_cut(text, _JUDGE_MAX_JSON_CHARS)
+
+
+def _judge_cut(text: str, limit: int) -> str:
+  return text if len(text) <= limit else text[:limit] + _JUDGE_CUT_MARKER
+
+
 def _judge_score(value: Any) -> Optional[float]:
   """Reads a judge reply's 0-10 score as a float, or None if it isn't one.
 
   A boolean, a value ``float()`` can't read, an integer too large for a float,
   NaN or infinity, and a number outside 0-10 give None, so one bad reply is
   left unscored instead of failing the whole batch. The Gemini API judge
-  also treats a score outside 0-10 as invalid, though it records 0.0 for
-  it rather than leaving the session unscored.
+  also leaves a criterion with such a score unscored.
   """
   if isinstance(value, bool):
     return None
@@ -826,6 +936,31 @@ def _judge_score(value: Any) -> Optional[float]:
   except (TypeError, ValueError, OverflowError):
     return None
   return raw if math.isfinite(raw) and 0 <= raw <= 10 else None
+
+
+_MAX_SHOWN_SCORE_CHARS = 40
+
+
+def _shown_judge_value(value: Any) -> str:
+  """Renders a judge reply value as JSON for feedback, cut to a short length."""
+  try:
+    text = json.dumps(value)
+  except (TypeError, ValueError):
+    # ValueError: an integer longer than Python's digit limit.
+    text = "an unreadable value"
+  if len(text) > _MAX_SHOWN_SCORE_CHARS:
+    text = text[:_MAX_SHOWN_SCORE_CHARS] + "..."
+  return text
+
+
+def _judge_feedback_text(value: Any) -> Optional[str]:
+  """Returns a judge's justification as text, writing a list or object as JSON."""
+  if value is None or isinstance(value, str):
+    return value
+  try:
+    return json.dumps(value)
+  except (TypeError, ValueError):
+    return str(value)
 
 
 class Client:
@@ -2306,13 +2441,7 @@ class Client:
         raise ValueError(
             f"No events found for session_id={identity.session_id}"
         )
-      event_where = "e.event_type IN UNNEST(@selected_event_types)"
-      params = [
-          *params,
-          bigquery.ArrayQueryParameter(
-              "selected_event_types", "STRING", event_types
-          ),
-      ]
+      event_where = _event_type_filter(event_types, params)
 
     fetch_query = _GET_SESSION_TRACE_QUERY.format(
         project=self.project_id,
@@ -2595,12 +2724,7 @@ class Client:
     )
     event_where = "TRUE"
     if event_types is not None:
-      event_where = "e.event_type IN UNNEST(@selected_event_types)"
-      params.append(
-          bigquery.ArrayQueryParameter(
-              "selected_event_types", "STRING", event_types
-          )
-      )
+      event_where = _event_type_filter(event_types, params)
 
     fetch_query = _GET_SESSION_TRACE_QUERY.format(
         project=self.project_id,
@@ -2997,7 +3121,7 @@ class Client:
 
     return _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
 
@@ -3259,7 +3383,7 @@ class Client:
 
     report = _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
     if row_errors:
@@ -3320,10 +3444,18 @@ class Client:
         parsed = None
 
       scores: dict[str, float] = {}
+      rejected = None
       if parsed and criterion.score_key in parsed:
         raw = _judge_score(parsed[criterion.score_key])
         if raw is not None:
           scores[criterion.name] = raw / 10.0
+        else:
+          # Same message as the Gemini API judge, plus the value it got.
+          rejected = (
+              f"Invalid judge score for {criterion.name}: expected a number"
+              " from 0 to 10, got"
+              f" {_shown_judge_value(parsed[criterion.score_key])}."
+          )
       elif parsed:
         for k, v in parsed.items():
           if k == "justification":
@@ -3333,20 +3465,22 @@ class Client:
           if raw is not None:
             scores[k] = raw / 10.0
 
-      if not scores:
-        logger.debug(
-            "LLM judge: session %s left unscored, no readable 0-10 score in"
-            " the reply.",
-            escape_log_text(str(sid)),
-        )
       passed = bool(scores) and all(
           s >= criterion.threshold for s in scores.values()
       )
       if parsed:
-        feedback = parsed.get("justification", "")
-        if feedback is not None and not isinstance(feedback, str):
-          feedback = str(feedback)
+        feedback = _judge_feedback_text(parsed.get("justification", ""))
+        if rejected:
+          feedback = (
+              f"{rejected} {feedback}"
+              if feedback and feedback.strip()
+              else rejected
+          )
       else:
+        # Not a JSON object, including a list around a score object such as
+        # [{"correctness": 9}]: the Gemini API judge doesn't read those
+        # either, so the session is left unscored and the reply is kept as
+        # the feedback.
         feedback = eval_text
       session_scores.append(
           SessionScore(
@@ -3359,7 +3493,7 @@ class Client:
 
     report = _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
     if row_errors:
@@ -3427,8 +3561,10 @@ class Client:
     async def evaluate_trace(trace):
       trace_lines = []
       for span in trace.spans:
-        trace_lines.append(f"{span.event_type}: {span.summary}")
-      trace_text = "\n".join(trace_lines)
+        trace_lines.append(
+            f"{_judge_event_type(span)}: {_judge_event_text(span)}"
+        )
+      trace_text = _judge_cut("\n".join(trace_lines), _JUDGE_MAX_TRACE_CHARS)
       final = trace.final_response or ""
 
       return await evaluator.evaluate_session(
@@ -5219,11 +5355,22 @@ def _build_report(
   passed = sum(1 for s in session_scores if s.passed)
   failed = total - passed
 
-  # Aggregate scores
+  # Aggregate only finite numeric scores so non-finite values cannot
+  # poison aggregate_scores with NaN/inf.
   agg: dict[str, list[float]] = {}
   for ss in session_scores:
     for name, score in ss.scores.items():
-      agg.setdefault(name, []).append(score)
+      if isinstance(score, bool) or not isinstance(
+          score, (numbers.Real, decimal.Decimal)
+      ):
+        continue
+      try:
+        val = float(score)
+      except (OverflowError, ValueError):
+        continue
+      if not math.isfinite(val):
+        continue
+      agg.setdefault(name, []).append(val)
 
   aggregate = {
       name: sum(vals) / len(vals) for name, vals in agg.items() if vals
@@ -5252,7 +5399,8 @@ def _merge_criterion_reports(
   pair.  Scores from all criteria are combined per session, each
   criterion's score taken only from its own report, and ``passed`` is
   recalculated requiring every criterion to meet
-  its threshold.
+  its threshold. A session left without a score for some criteria lists
+  them in ``details["unscored_criteria"]``.
   """
   # Merge on the ATTRIBUTED evaluation unit, not session_id alone
   # (PR #371 review round 8, P2-7): per-scope expanded traces emit
@@ -5309,6 +5457,14 @@ def _merge_criterion_reports(
         c.name in scores and scores[c.name] >= thresholds.get(c.name, 0.5)
         for c in criteria
     )
+    unscored = [c.name for c in criteria if c.name not in scores]
+    if unscored:
+      data["details"]["unscored_criteria"] = unscored
+      logger.debug(
+          "LLM judge: session %s has no readable 0-10 score for %s.",
+          escape_log_text(str(data["session_id"])),
+          escape_log_text(", ".join(unscored)),
+      )
     session_scores.append(
         SessionScore(
             session_id=data["session_id"],

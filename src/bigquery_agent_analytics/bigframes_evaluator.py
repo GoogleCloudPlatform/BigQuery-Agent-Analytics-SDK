@@ -294,7 +294,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         f"{where}"
         "GROUP BY session_id "
         "HAVING LENGTH(trace_text) > 10 "
-        "ORDER BY MAX(timestamp) DESC "
+        "ORDER BY MAX(timestamp) DESC, session_id "
         f"LIMIT {max_sessions}"
     )
 
@@ -399,7 +399,7 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         f".{self.table_id}` "
         f"WHERE {where} "
         "GROUP BY session_id "
-        "ORDER BY MAX(timestamp) DESC "
+        "ORDER BY MAX(timestamp) DESC, session_id "
     )
     if session_ids is None:
       query += f"LIMIT {max_sessions}"

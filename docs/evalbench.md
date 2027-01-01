@@ -245,9 +245,8 @@ mixed corpus under one supposedly immutable version. The claim `UPDATE`
 always mutates the pre-existing sentinel, so at most one of the two
 transactions commits; BigQuery cancels the other with a "concurrent update"
 error, which `materialize()` reports as `ValueError` (nothing written).
-Re-running that importer then reports `unchanged` or the fingerprint error as
-usual. The same claim also serializes replace/re-import publishes into the
-dataset.
+Re-run the import after this error. The same claim also serializes
+replace/re-import publishes into the dataset.
 
 The manifest check runs both before staging (so an unchanged source is a
 cheap no-op) and again inside the transaction, after the claim. An importer
@@ -431,8 +430,10 @@ policy, or SQL) would change, and is written after the publish transaction
 committed; if the write fails (for example a missing
 `bigquery.tables.update` permission, or a view that kept changing
 underneath the conditional replace) `materialize()` raises a `ValueError`
-naming the published version, and simply re-running it retries the view
-(`status == "unchanged"`). A specific older version is queried
+naming the published version. Re-run `materialize()` to retry the view. For
+the same published version and source, a successful retry reports
+`unchanged` by default or `replaced` with `replace=True`.
+A specific older version is queried
 with the parameterized `failed_sessions_sql()` shown above or with
 `failed_sessions(import_version=...)`.
 

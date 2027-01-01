@@ -533,6 +533,16 @@ alternate paths recognized by the separate input and output counters.
 `thoughts_token_count` field, so do not treat it as provider invoice
 reconciliation when thinking tokens are present.
 
+The metric details include a `cost_state`. When a count is missing, it is
+`missing_token_counts`: the observed cost is `None`, and `known_cost_usd`
+holds the part that is known. The session fails if that part is already over
+the budget. Otherwise it passes by default; set
+`fail_on_missing_telemetry=True` to make it fail. Only the Python API has
+this option so far. `no_model_calls` means that both counts are missing and
+no `LLM_REQUEST` events were found, and the cost is $0. It does not prove
+that no model ran: a setup that filters those events out looks the same.
+Negative, boolean and non-finite counts fail as `invalid_telemetry`.
+
 `context_cache_hit_rate()` requires source telemetry that includes
 Gemini `usage_metadata.cached_content_token_count`. Older plugin data
 may not contain that field. When cache telemetry is absent, the
@@ -703,7 +713,12 @@ threshold. A 100% pass rate can therefore cover only part of the batch.
 Check the unevaluated count in `report.summary()` or use `--exit-code` with
 `evaluate` or `evalbench-score` to fail the gate on any inference error.
 These errors do not count toward strict-mode `parse_errors`. The Gemini
-API fallback still records judge exceptions as failed zero scores.
+API fallback still records judge exceptions (an API error, a timeout, or
+`google-genai` not installed) as failed zero scores, which fail the session
+at any threshold. A Gemini API reply with no usable score (empty, unreadable
+or outside 0-10) leaves that criterion out of `scores`. The `ML.GENERATE_TEXT`
+path does the same. `AI.GENERATE` also leaves a session with no score
+unscored, but clamps a score outside 0-10 into range.
 
 ```python
 from bigquery_agent_analytics import LLMAsJudge
@@ -734,7 +749,11 @@ An empty-score result already fails during normal evaluation. Strict mode
 makes those failures easy to count. It does not classify every judge error:
 legacy criterion failures represented as a populated zero score remain
 low-score results, while performance judge errors are also described in
-per-session `details["errors"]` and judge feedback.
+per-session `details["errors"]` and judge feedback. On the Gemini API
+judge path, a judge call that raises is such a zero score and is not
+counted. A session counts as a parse error there only when `scores` is
+empty: no criterion got a usable score or recorded a failed-call zero
+score.
 
 Operational counters are placed in `report.details` (not
 `aggregate_scores`) so downstream consumers can treat scores as
@@ -809,6 +828,15 @@ print(f"Trajectory score: {result.scores.get('trajectory_in_order')}")
 print(f"Response match: {result.scores.get('response_match')}")
 print(f"Step efficiency: {result.scores.get('step_efficiency')}")
 ```
+
+In a loaded trace, `include_event_types` with `"UNKNOWN"` or a blank string
+(empty or whitespace-only) selects `UNKNOWN` spans, including spans loaded
+from rows with `NULL` or blank event types. A blank filter also matches a
+manually constructed span with that exact blank type.
+In BigQuery, `get_session_trace()` and `get_trace_by_selector()` match stored
+`NULL`, empty, whitespace-only and `UNKNOWN` types for either filter value.
+`TraceFilter.to_sql_conditions()`, used by `list_traces()`, matches stored
+event types literally.
 
 ### Batch Evaluation
 
@@ -2446,9 +2474,18 @@ cgm.store_decision_points(dps, cands)  # keeps the failed spans' decisions
 cgm.create_decision_edges(session_ids)
 ```
 
+The list also carries `dps.sessions_read`, the sessions the query returned
+rows for. The store replaces those sessions even when they gave no new
+decisions, so a session whose spans now all return `[]` has its old decisions
+cleared. A session the query returned no rows for, for example because its
+traces expired, keeps its decisions. Changing the list in place (for example
+`dps[:] = [...]`) clears `sessions_read`.
+
 If you build or filter the lists yourself, pass the spans to keep as
 `store_decision_points(dps, cands, keep_spans=...)`. Passing `keep_spans=[]`
-replaces every span.
+replaces every span. Only sessions that appear in the lists you pass are
+replaced; `dps.sessions_read` is not used then. A supplied candidate whose decision is kept is left out, even if you
+removed that decision from the decision points.
 
 ### Extract Business Entities (BizNodes)
 
@@ -3119,8 +3156,12 @@ scalar/list is wrapped as `{"value": ...}` because LangSmith inputs and outputs
 are objects. Unmapped columns are copied to `extra.metadata`. When a nested
 path is mapped, the original top-level column also remains in metadata so
 sibling data is not lost. Non-JSON BigQuery scalars use loss-minimizing
-transport encodings: decimal/date/time values become strings and bytes become
-a tagged base64 object.
+transport encodings: decimal, date, time, and non-finite float values (`NaN`,
+`Infinity`, `-Infinity`) become strings, and bytes become a tagged base64
+object. Rows whose decoded payloads are nested deeper than 200 container levels
+are skipped and reported in `dropped_rows`; for the built-in ADK mapping, a JSON
+string too deep for Python's JSON decoder is left as raw text rather than
+decoded (so nested sub-paths inside it are treated as missing).
 
 ```python
 from bigquery_agent_analytics.export import FieldMapping
