@@ -64,7 +64,19 @@ def test_evolution_model_selection(
   report = {"sessions": [_session("unhelpful")]}
   client = Mock()
   generate = client.models.generate_content
-  generate.return_value.text = "NO_PATCH"
+  analyst_patch = (
+      "## Root Cause: MISSING_RULE\n## Proposed Patch\nContent: check the order"
+      " status before answering."
+  )
+  evolved = (
+      "---\nname: orders\n---\n## Tools\nCheck the order status before"
+      " answering.\n## Answers\nGive the date from the tool result."
+  )
+  generate.side_effect = [
+      SimpleNamespace(text=text)
+      # The first merge has no frontmatter, which triggers the guardrail retry.
+      for text in (analyst_patch, analyst_patch, evolved)
+  ]
 
   if entry_point == "cli":
     report_path = tmp_path / "report.json"
@@ -80,6 +92,8 @@ def test_evolution_model_selection(
         str(skill_path),
         "--output",
         str(output_path),
+        "--candidates",
+        "1",
     ]
     if override is not None:
       argv.extend(["--model", override])
@@ -90,15 +104,16 @@ def test_evolution_model_selection(
     # _main() configures logging for the whole process.
     monkeypatch.setattr(skill_evolution, "logging", Mock())
     skill_evolution._main()
-    assert output_path.read_text() == "original skill"
+    assert output_path.read_text() == evolved
   else:
     kwargs = {} if override is None else {"model": override}
-    skill_evolution.evolve_skill(
-        report, "original skill", client=client, **kwargs
+    result = skill_evolution.evolve_skill(
+        report, "original skill", client=client, candidates=1, **kwargs
     )
+    assert result == evolved
 
-  generate.assert_called_once()
-  assert generate.call_args.kwargs["model"] == expected
+  models = [call.kwargs["model"] for call in generate.call_args_list]
+  assert models == [expected] * 3
 
 
 def test_consolidation_retries_change_the_request_without_temperature():

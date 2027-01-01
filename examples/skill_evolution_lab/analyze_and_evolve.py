@@ -93,9 +93,9 @@ def main():
       default="gemini-3.1-pro-preview",
       help=(
           "Analyst/consolidator model. Defaults to gemini-3.1-pro-preview"
-          " rather than the engine's generic gemini-2.5-pro default because, on"
-          " this task, gemini-2.5-pro baked specific (and wrong) figures into"
-          " the skill; 3.1-pro-preview produces clean, tool-first skills."
+          " rather than the engine's default. On this task, gemini-2.5-pro"
+          " baked specific (and wrong) figures into the skill;"
+          " 3.1-pro-preview produces clean, tool-first skills."
       ),
   )
   parser.add_argument("--candidates", type=int, default=3)
