@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Close an issue on production evidence, and reopen it if it comes back (#1010)** —
+  `issue_store.update_issue_from_check()` runs `check_issue()` and says what it
+  would do. With `apply=True` it marks an issue that stopped as `resolved`, with
+  the deployment and the numbers of the check, or reopens the same issue after a
+  newer failure. It never changes an issue that is `not_an_issue`, and one
+  deployment closes an issue only once. `agent_issues_summary` and
+  `list_issues()` gain `resolved_by` and `reopened_count`. A view that already
+  exists is not changed: drop it to get the columns. See
+  `docs/failure_diagnosis.md`.
+
 - **Check whether a fixed issue has stopped in production (#1006)** —
   `issue_store.check_issue()` compares the checked sessions before a deployment
   with those since, and answers `still_happening`, `not_enough_data` or
