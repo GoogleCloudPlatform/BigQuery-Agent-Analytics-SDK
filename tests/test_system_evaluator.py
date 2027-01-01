@@ -1334,14 +1334,73 @@ class TestCostPerSessionPrebuilt:
     assert score.scores["cost"] == 0.0
     assert score.passed is False
 
-  def test_missing_tokens_defaults_to_zero(self):
-    evaluator = SystemEvaluator.cost_per_session(max_cost_usd=1.0)
-    score = evaluator.evaluate_session(
-        {
-            "session_id": "s1",
-        }
+  @pytest.mark.parametrize("strict", [False, True])
+  @pytest.mark.parametrize(
+      "summary", [{}, {"llm_calls": None}, {"llm_calls": 1}]
+  )
+  def test_missing_counts_have_no_observed_cost(self, strict, summary):
+    evaluator = SystemEvaluator.cost_per_session(
+        fail_on_missing_telemetry=strict
     )
-    assert score.scores["cost"] == 1.0
+    score = evaluator.evaluate_session({"session_id": "s1", **summary})
+    detail = score.details["metric_cost"]
+    assert score.passed is (not strict)
+    assert detail["observed"] is None
+    assert detail["cost_state"] == "missing_token_counts"
+    assert detail["missing_token_counts"] == ["input_tokens", "output_tokens"]
+    assert detail["known_cost_usd"] == 0.0
+
+  @pytest.mark.parametrize(
+      "summary, state",
+      [
+          ({"input_tokens": 0, "output_tokens": 0}, "estimated"),
+          ({"llm_calls": 0, "input_tokens": None}, "no_model_calls"),
+      ],
+  )
+  def test_zero_cost_is_known_even_in_strict_mode(self, summary, state):
+    evaluator = SystemEvaluator.cost_per_session(fail_on_missing_telemetry=True)
+    score = evaluator.evaluate_session({"session_id": "s1", **summary})
+    assert score.passed
+    assert score.details["metric_cost"]["observed"] == 0.0
+    assert score.details["metric_cost"]["cost_state"] == state
+
+  @pytest.mark.parametrize(
+      "field, count, missing, expected, passed",
+      [
+          ("output_tokens", 1_000_000, "input_tokens", 1.25, False),
+          ("output_tokens", 800_000, "input_tokens", 1.0, True),
+          ("output_tokens", 800_001, "input_tokens", 1.00000125, False),
+          ("input_tokens", 4_000_000, "output_tokens", 1.0, True),
+          ("input_tokens", 4_000_001, "output_tokens", 1.00000025, False),
+      ],
+  )
+  def test_known_subtotal_uses_raw_budget(
+      self, field, count, missing, expected, passed
+  ):
+    summary = {"session_id": "s1", "llm_calls": 0, field: count, missing: None}
+    score = SystemEvaluator.cost_per_session().evaluate_session(summary)
+    detail = score.details["metric_cost"]
+    assert score.passed is passed
+    assert detail["observed"] is None
+    assert detail["cost_state"] == "missing_token_counts"
+    assert detail["known_cost_usd"] == pytest.approx(expected, abs=1e-12)
+    assert detail["missing_token_counts"] == [missing]
+    strict = SystemEvaluator.cost_per_session(fail_on_missing_telemetry=True)
+    assert not strict.evaluate_session(summary).passed
+
+  @pytest.mark.parametrize(
+      "field", ["input_tokens", "output_tokens", "llm_calls"]
+  )
+  @pytest.mark.parametrize(
+      "bad", [False, -1, float("inf"), float("nan"), "bad"]
+  )
+  def test_invalid_count_takes_priority_over_missing_data(self, field, bad):
+    score = SystemEvaluator.cost_per_session().evaluate_session(
+        {"session_id": "s1", field: bad}
+    )
+    assert not score.passed
+    assert score.details["metric_cost"]["observed"] is None
+    assert score.details["metric_cost"]["cost_state"] == "invalid_telemetry"
 
 
 class TestTTFTPrebuilt:
