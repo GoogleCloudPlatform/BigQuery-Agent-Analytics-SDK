@@ -1060,8 +1060,23 @@ SELECT
       ) AS INT64), 0
     )
   )) AS total_tokens
-FROM `{project}.{dataset}.{table}`
-WHERE {where}
+FROM (
+  SELECT
+    session_id, timestamp, event_type, trace_id, span_id,
+    content, attributes, latency_ms, status, error_message,
+    ROW_NUMBER() OVER (
+      PARTITION BY session_id, trace_id, span_id, event_type
+      ORDER BY timestamp DESC
+    ) AS newest_first
+  FROM `{project}.{dataset}.{table}`
+  WHERE {where}
+)
+-- A streamed call logs one LLM_RESPONSE per chunk, each with the token counts
+-- and latency so far. Only its last row has the call's totals.
+WHERE newest_first = 1
+  OR COALESCE(event_type, '') != 'LLM_RESPONSE'
+  OR NULLIF(trace_id, '') IS NULL
+  OR NULLIF(span_id, '') IS NULL
 GROUP BY session_id
 ORDER BY MAX(timestamp) DESC, session_id
 LIMIT @trace_limit

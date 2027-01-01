@@ -161,6 +161,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The code evaluators count a streamed model call once** — with streaming on,
+  ADK logs one `LLM_RESPONSE` per chunk, each with the token counts and latency
+  so far, and `SESSION_SUMMARY_QUERY` added them all up. `token_efficiency` and
+  `cost_per_session` now use the counts on the call's last row, so they go down
+  for streamed sessions, and `latency` and `ttft` no longer average the chunks.
+  The `total_events` that custom metrics read counts such a call's responses
+  once. Rows without a `trace_id` or `span_id` still count separately.
 - **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
   `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
   function and its CLI. Both now use the deployed job's default. Standard
