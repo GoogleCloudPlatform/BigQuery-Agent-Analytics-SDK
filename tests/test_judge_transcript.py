@@ -356,6 +356,41 @@ def test_batch_evaluator_reads_tools_errors_and_replies(connection):
   ]
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    ["LLM_RESPONSE", "AGENT_RESPONSE", "A2A_INTERACTION", "TOOL_ERROR"],
+)
+def test_batch_evaluator_skips_events_without_a_session(connection, event_type):
+  # The filter has to run before the query groups, limits and scores.
+  where = re.search(
+      r"INTERVAL @days DAY\s*\)\s*AND (.*?)\s*GROUP BY session_id",
+      _batch_evaluation_query(),
+      re.DOTALL,
+  )
+  connection.execute("CREATE TABLE agent_events (session_id, event_type)")
+  connection.executemany(
+      "INSERT INTO agent_events VALUES (?, ?)",
+      [("s1", event_type), (None, event_type)],
+  )
+  sessions = connection.execute(
+      "SELECT session_id FROM agent_events"
+      f" WHERE {where[1]} GROUP BY session_id"
+  )
+  client = MagicMock(location="US")
+  client.query.return_value.result.return_value = [
+      {
+          "session_id": session_id,
+          "task_completion": 9,
+          "efficiency": 8,
+          "tool_usage": 7,
+      }
+      for (session_id,) in sessions
+  ]
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
 def _total_limit_sql(query):
   """The SQL that cuts the whole transcript, which the model has to read."""
   cte = re.search(

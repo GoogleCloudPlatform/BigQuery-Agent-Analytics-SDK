@@ -1758,6 +1758,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     WHERE timestamp > TIMESTAMP_SUB(
       CURRENT_TIMESTAMP(), INTERVAL @days DAY
     )
+      AND session_id IS NOT NULL
       AND event_type IN (
         'USER_MESSAGE_RECEIVED',
         'LLM_RESPONSE',
