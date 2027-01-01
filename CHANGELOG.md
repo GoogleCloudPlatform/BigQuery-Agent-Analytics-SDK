@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check whether a fixed issue has stopped in production (#1006)** —
+  `issue_store.check_issue()` compares the checked sessions before a deployment
+  with those since, and answers `still_happening`, `not_enough_data` or
+  `stopped`. It shows both rates, how many sessions are needed at the earlier
+  rate, and the sessions that say nothing certain. An unfinished check, a
+  diagnosis that was not recorded or a changed judge never counts as good news.
+  It only reads. See `docs/failure_diagnosis.md`.
+  An `agent_issue_evidence` table made from `main` before this needs a new
+  column once: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`.
+  Its older rows belong to no check until their diagnoses are recorded again.
+  Existing `agent_issues_summary` and `agent_checked_sessions` views keep their
+  old order until you drop them. The next record makes them again.
+
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
   each issue of an agent affects in two equal periods around a deployment. The
@@ -43,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
   `excluded` or `not_finished`, with the time of the session and the versions
   of the check. The view `agent_checked_sessions` counts each session once, by
-  its newest result, so running the check again after a judge outage repairs
+  the check that saw the most of it and, of those, the newest, so running the
+  check again after a judge outage repairs
   the record. A failed session without a finished judge is `not_finished`,
   never `passed`. See `docs/failure_diagnosis.md`.
 

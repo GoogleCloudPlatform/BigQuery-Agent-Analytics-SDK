@@ -1393,18 +1393,14 @@ class EvalBenchRun:
               f"EvalBench job {self.job_id!r} import_version "
               f"{import_version!r} was published concurrently with different "
               "source fingerprints, source project/dataset, or destination "
-              "tables; nothing was written. Re-run to get status "
-              "'unchanged', or pass a new import_version (or omit it to "
-              "derive one from the source)"
+              "tables; nothing was written. Pass a new import_version"
           ) from exc
         if _is_concurrent_update_error(exc):
           raise ValueError(
               f"EvalBench job {self.job_id!r} import_version "
               f"{import_version!r}: BigQuery cancelled this publish because a "
               f"concurrent import into {prefix!r} claimed the import lock "
-              f"({lock_ref!r}) first; nothing was written. Re-run: the "
-              "result is 'unchanged' if the other import published identical "
-              "content, otherwise the fingerprint conflict is reported"
+              f"({lock_ref!r}) first; nothing was written. Re-run materialize()"
           ) from exc
         raise
     finally:
