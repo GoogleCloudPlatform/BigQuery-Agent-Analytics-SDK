@@ -161,6 +161,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
+  `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
+  function and its CLI. Both now use the deployed job's default. Standard
+  pay-as-you-go serves it from `global`, `us` and `eu`, so change a
+  `GOOGLE_CLOUD_LOCATION` of `us-central1` or pass `--location`. Explicit models
+  work as before.
 - **`SystemEvaluator` fails a session on a score it can't trust (#961)** — a
   custom metric that returned `NaN` or `inf` was scored 1.0 and passed, `True`
   and a numeric string such as `"0.9"` were read as scores, and `-inf` or
