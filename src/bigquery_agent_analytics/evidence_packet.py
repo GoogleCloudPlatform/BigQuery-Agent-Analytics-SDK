@@ -151,18 +151,47 @@ _BEFORE_PRICE = re.compile(
 )
 # The text between a label and its number, as in Total 5.
 _BEFORE_LABELED = re.compile(r"[^\W\d_]\s+$")
-# The digits that can continue an amount after a comma. Text can follow 000,
-# as in 5,000 mm, but not another number, as in 5,000 $7, 5,000 USD 7 or
-# 5,000.50 x5. Other digits must end the field, as in 5,250.00 USD.
-_NEXT_GROUP = re.compile(
-    rf"(?:000(?:\.[0-9]+)?|[0-9]{{3}}(?:\.[0-9]+)?(?=\s*(?:{_CURRENCY}\s*)?\)?$))"
-    rf"(?:\s*({_CURRENCY})(?![\w(-]|\s*[+−-]?\.?[0-9]|{_CURRENCY_SIGN})"
-    rf"|(?![0-9A-Za-z_]|(?:\.[0-9]*)?\s*(?:{_CURRENCY}|[^\W\d_]+[0-9])))"
+# The currency of a number, as in 5,000 USD. The one in 5,000 USD 7 can belong
+# to the 7.
+_UNIT = rf"\s*({_CURRENCY})(?![\w(-]|\s*[+−-]?\.?[0-9]|{_CURRENCY_SIGN})"
+# A currency code or word, but not the start of a word such as frames.
+_WHOLE_WORD = rf"(?:{_CURRENCY_CODES}|{_CURRENCY_WORD})(?![^\W\d_])"
+_MARK = rf"(?:[A-Za-z]{{0,3}}{_CURRENCY_SIGN}|{_WHOLE_WORD})"
+# The text after a number, if it holds another one: a range such as 5-2 or
+# 5–$2, a suffix such as x5 or e+2, a second price such as 5 -US$7 or 5 Rs. 7,
+# or only a number, as in 5 (7) or 5 x 7 USD. But 5 (2 items) and 5 2 days ago
+# do not. To stay fast on long text, only \W matches a sign before the last 7.
+_SECOND_NUMBER = (
+    r"(?:[^\w\s([]+[0-9]|[^\W\d]+[+−-]?[0-9]"
+    rf"|(?:(?!{_CURRENCY_SIGN})\W)*{_MARK}\.?\s*[+–−-]?\.?[0-9]"
+    rf"|(?!\.)\W*(?:(?:(?!{_CURRENCY_SIGN}){_MARK}|[Xx])\W*)?"
+    rf"[0-9][\w.]*(?:\s*{_MARK}|[\s)]*$))"
 )
-# A field that can stand alone. It can start a range, as in 1,000-2,500, or
-# hold another number, as in $5,000 $7.
+# The digits that can continue an amount after a comma. Text can follow 000,
+# as in 5,000 mm, but not another number, as in 5,000 $7 or 5,000.50 x5. Other
+# digits must end the field, as in 5,250.00 USD.
+_NEXT_GROUP = re.compile(
+    rf"(?:000(?:\.[0-9]+|(?![A-Za-z_])|(?={_WHOLE_WORD}))(?![0-9])|"
+    rf"[0-9]{{3}}(?:\.[0-9]+)?(?=\s*(?:{_CURRENCY}\s*)?\)?$))"
+    rf"(?!{_SECOND_NUMBER})(?:{_UNIT}(?!{_SECOND_NUMBER})|"
+    rf"(?!\.?\s*(?:{_CURRENCY_SIGN}|{_WHOLE_WORD}|[^\W\d_]+[0-9])))"
+)
+# A field with another number, as in $5,000-2 or $5,000,250 $7. It can stand
+# alone. But 202-555-0199 is an identifier, and so is 192.168.1.1.
 _RANGE_FIELD = re.compile(
-    rf"000(?:\.[0-9]+)?[-/:]\.?[0-9]|(?!{_NEXT_GROUP.pattern})000(?![0-9])"
+    rf"(?!{_NEXT_GROUP.pattern})000(?![0-9])"
+    rf"(?!(?!{_WHOLE_WORD})[A-Za-z_][^0-9]*$)"
+    rf"(?:(?:\.[0-9]+)?{_UNIT})?"
+    r"|(?!000|[0-9]+(?:[-/:][0-9]+){2})[0-9]{3}(?:\.[0-9]+)?(?!\.?[0-9])"
+    rf"(?:\s*{_CURRENCY}(?![A-Za-z_]))?{_SECOND_NUMBER}"
+)
+# The start of a range, and the currency if it ends in another price.
+_RANGE = re.compile(
+    rf"000(?:\.[0-9]+)?(?:\s*{_CURRENCY}(?=\s))?\s*[-–—−/:]\s*({_MARK})?"
+)
+# A range that ends in a price, as in 10-$2 or $10 - USD 2.
+_PRICED_RANGE = re.compile(
+    rf"[0-9](?:\s*{_CURRENCY})?\s*[-–—−]\s*{_MARK}\.?\s*[1-9][0-9]{{0,2}}$"
 )
 # A CSV field as csv.reader reads it. Only a quote at the start opens a string,
 # and text after the closing quote still belongs to the field.
@@ -369,13 +398,17 @@ def _literals(
     plain = "\n".join(line for line, found in lines if found[0][1])
     yield plain, True
     # A CSV row with one quoted cell, such as "$5,000-2", is a JSON string too.
-    table = "\n".join(
-        line
+    # Read these rows below the column names.
+    cells = [
+        line.strip()
         for line, found in lines
-        if found[0][1] or line.lstrip().startswith('"')
-    )
-    if table != plain and _csv_rows(table):
-      yield table, True
+        if not found[0][1] and re.fullmatch(r'\s*"[^"]*"\s*', line)
+    ]
+    if cells:
+      names = plain.partition("\n")[0].split(",")
+      table = "\n".join([",".join(name.strip() for name in names), *cells])
+      if _csv_rows(table):
+        yield table, True
     for _, found in lines:
       is_json = not found[0][1]
       for literal, readable in found:
@@ -747,9 +780,18 @@ def _grouped_fields(row: list[str], width: int) -> list[tuple[str, list[int]]]:
       fields.append(i)
     else:
       kind, fields = _splits_amount(left), [i]
+      if _RANGE_FIELD.match(left) or _PRICED_RANGE.search(left):
+        # The last 000 in $5,000-$7,000 ends a range of two prices. The 500 in
+        # 1,000-$2,500 continues the end of the range too, but a 000 there
+        # belongs to the price.
+        start = amounts[-1] if amounts else ("", [0])
+        if kind == start[0] == "price" and start[1][-1] == i - 1:
+          kind = "end"
+        elif kind != "price" or not cell.startswith("000"):
+          kind = "range"
     if kind:
       # Below order_id, amount the 101 in 101,000 USD can be a field.
-      if kind == "bare" and group[1] and len(row) > width:
+      if kind == "bare" and group.lastindex and len(row) > width:
         kind = "price"
       amounts.append((kind, fields))
   return amounts
@@ -777,11 +819,16 @@ def _raw_fields(
       pos += 1
     field = _CSV_FIELD.match(raw, pos)
     pos = field.end() + 1
-    if field[1]:
+    # The 120x50 in $5,000, 120x50 is a complete cell too.
+    if field[1] or (
+        i and space and cell[:3] != "000" and _RANGE_FIELD.match(cell)
+    ):
       quoted.add(i)
     if i and space:
       inner.add(i)
-    elif i and (field[1] or not _NEXT_GROUP.match(cell)):
+    elif i and (
+        field[1] or not (_NEXT_GROUP.match(cell) or _RANGE_FIELD.match(cell))
+    ):
       compact = True
   if spaced and not compact and len(inner) == width - 1:
     inner = set()
@@ -795,14 +842,16 @@ def _divide_row(
     prose: set[str],
     quoted: set[int],
     inner: set[int],
-) -> list[str]:
+) -> tuple[list[str], bool]:
   """Return the cells of a row, rejoining amounts such as Total €5,000.
 
   Commas inside amounts give a row more fields than the header has columns.
   A row with one field for each column is not changed. But below a line such
   as Paris, France, which can be prose, the 000 in $5,000 is not a field. The
   names in such a line are given in prose. The fields in quoted are complete
-  cells, and those in inner follow a comma that does not separate columns.
+  cells, and those in inner follow a comma that does not separate columns. Also
+  return whether joining leaves extra fields that no range, date or comma in
+  text explains. Then the row before joining is another reading, so keep both.
   """
   # Total 5,000 can be prose too, but not Order 101,000 below Order, Amount.
   prose_label = (
@@ -834,15 +883,20 @@ def _divide_row(
   last = len(row) - 1
   joined: set[int] = set()
   thousands: list[list[int]] = []
-  need = 0
+  # How many fields the prices with a 000 need, and all prices.
+  need = total = 0
   ranges: set[int] = set()
   prices: set[int] = set()
   likely: set[int] = set()
+  # The fields of labeled or longer numbers, those of other ranges, and those
+  # at the end of a range of two prices.
   labels: set[int] = set()
+  bounds: set[int] = set()
+  ends: set[int] = set()
   others: set[int] = set()
-  # Whether a price has a group that can be a field, or ends in more than
-  # digits.
-  unclear = mixed = False
+  # Whether a price has a group that can be a field, ends in more than digits,
+  # or needs more than its first 000.
+  unclear = mixed = partial = False
   starts = {i for i, cell in enumerate(row) if _RANGE_FIELD.match(cell)}
   plain = ["" if i in quoted else cell for i, cell in enumerate(row)]
   for kind, fields in _grouped_fields(plain, width):
@@ -852,6 +906,7 @@ def _divide_row(
     decimal = r"000\." if count > 1 else r"000\.[0-9]*[1-9]"
     if zeros and (zeros[-1] in starts or re.match(decimal, row[zeros[-1]])):
       zeros.pop()
+    end = max((i for i in fields if row[i].startswith("000")), default=0)
     if kind == "price":
       ranged = fields[-1] in starts
       # In 101,000,250 USD the 101 can be a field. So can the 101 in
@@ -861,18 +916,22 @@ def _divide_row(
         zeros = []
       elif prose:
         joined.update(zeros)
-      end = max((i for i in fields if row[i].startswith("000")), default=0)
+      # The 101.50 in $5,000,101.50 can be a field, but the 250 USD in
+      # 101,000,250 USD needs the 101,000.
+      size = (
+          (end if end and signed and not ranged else fields[-1]) - fields[0] + 1
+      )
+      total += size
       # Without extra fields, 000 joins only when the whole row is a number such
       # as $5,000,000, or when a short row ends in a price.
-      if end and (
+      if (end or ranged) and (
           len(row) > width
           or 1 < len(zeros) == last
           or (len(row) < width and zeros[-1:] == [last])
       ):
         thousands.append(zeros)
-        # The 101.50 in $5,000,101.50 can be a field, but the 250 USD in
-        # 101,000,250 USD needs the 101,000.
-        need += (end if signed else fields[-1]) - fields[0] + 1
+        need += size
+        partial |= len(zeros) < size and not ranged
       if ranged:
         ranges.update(fields)
         continue
@@ -886,54 +945,82 @@ def _divide_row(
           fields = fields[:-1]
       likely.update(fields)
       continue
-    others.update(fields)
-    if kind == "label":
-      if prose_label:
+    if kind == "end":
+      # The last 000 in $5,000-$7,000 needs room too, and joins only with the
+      # start of the range. A 101 after it can be a field, but not a 101-2.
+      ends.update(fields)
+      if end:
+        if fields[-1] not in starts:
+          fields = [i for i in fields if i <= end]
+        need += len(fields)
+      if prose:
         joined.update(zeros)
-      labels.add(fields[0])
+    if kind in ("range", "end"):
+      bounds.update(fields)
+      continue
+    others.update(fields)
+    if kind == "label" and prose_label:
+      joined.update(zeros)
+    if kind == "label" or len(fields) > 1:
+      labels.update(fields)
     # A number such as 5,000,000 or a range such as 1,500,000-2,000 can
-    # explain the extra fields too.
-    if spaced and fields[-1] in starts:
-      ranges.update(fields)
+    # explain the extra fields too. But 1,000 - 2,500 can be two numbers.
+    if fields[-1] in starts:
+      bounds.update(fields)
+      if spaced and re.match(r"000(?:\.[0-9]+)?[-/:]\.?[0-9]", row[fields[-1]]):
+        ranges.update(fields)
     elif spaced and extra > 0 and len(zeros) == len(row) - 1:
       joined.update(fields)
-  # In $5,000,$2,000 below three columns, one 000 must be a field. So if there
-  # are several prices, their 000 joins only if the row has room for all of
-  # them. The commas inside other cells need room too.
-  if len(thousands) == 1:
-    need = len(thousands[0])
-  if len(row) <= width or need + len(inner) + dates <= len(row) - width:
-    joined.update(*thousands)
   # Other digits join only if the row has room for all of them. In
   # 18,500,$3,250,101 the 101 can also be a field, and so can a last 101.50.
   # And in $3,000,000.50,Total 5,000 either price can be complete.
-  fits = len(ranges | prices) <= extra
+  fits = len(ranges | prices | ends) <= extra
   rivals = others if unclear else set()
   if mixed and not unclear:
     rivals = {i for i in others if not row[i].startswith("000")}
     rivals |= labels
-  # The 500 in 1,000-2,500 can end the range too.
-  rivals |= {i + 1 for i in starts - {last} if _NEXT_GROUP.match(plain[i + 1])}
+  rivals |= bounds
   for groups in (prices, likely):
     if len(groups | rivals | ranges) <= extra and (fits or not mixed):
       joined |= groups
+  # In $5,000,$2,000 below three columns, one 000 must be a field. So if there
+  # are several prices, their 000 joins only if the row has room for all of
+  # them. The commas inside other cells need room too. And $5,000,101,000.50 can
+  # end in 101,000.50. But in 1,$5,000,000.50 only the 000.50 can be a field.
+  room = len(row) - width - len(inner) - dates
+  partial &= unclear or len(ranges | prices | bounds) > need
+  if len(thousands) == 1:
+    need = len(thousands[0])
+  if len(row) <= width or need <= room and not partial:
+    joined.update(*thousands)
   # In 1,000-2,500 the row is one range. Elsewhere, 000-2 can be a field.
   if (
       fits
       and len(starts - {last}) == len(starts) == 1
-      and _NEXT_GROUP.match(row[min(starts)])
+      and _RANGE.match(row[min(starts)])
       and all(
           left[-1:].isdigit() and re.match("[0-9]{3}(?![0-9])", cell)
           for left, cell in zip(plain, plain[1:])
       )
   ):
     joined |= ranges
+  # A range such as $5,000-$7,000 ends in another price, which needs room too.
+  if (prose or total + len(labels | bounds) <= room) and all(
+      i < last
+      and _splits_amount(row[i - 1]) == "price"
+      and (match := _RANGE.match(row[i]))
+      and match[1]
+      and _NEXT_GROUP.match(plain[i + 1])
+      for i in ranges
+  ):
+    joined |= ranges | {i for i in ends if row[i].startswith("000")}
   # The last field can complete a label, as in 101,000,Total 5,000.
   if (
       last in labels - joined
+      and last - 1 not in labels
       and len(row) - width - len(joined) == 1
       and not inner
-      and (ranges | prices) <= joined
+      and (ranges | prices | bounds) <= joined
       and last not in starts
       and re.match(r"000(?!\.)", row[last])
   ):
@@ -945,7 +1032,13 @@ def _divide_row(
       cells[-1].append(cell)
     else:
       cells.append([cell])
-  return [",".join(parts) for parts in cells]
+  # The groups of a range can explain the other cells, but not if the end of a
+  # range joined without its start.
+  explained = ranges | bounds
+  if (explained - joined) & {i - 1 for i in joined}:
+    explained = set()
+  ragged = bool(joined) and len(joined | explained) < extra
+  return [",".join(parts) for parts in cells], ragged
 
 
 def _csv_rows(text: str) -> list[list[str]]:
@@ -978,7 +1071,12 @@ def _csv_rows(text: str) -> list[list[str]]:
       cells = row
       if spaced or len(row) > len(header):
         quoted, inner = _raw_fields(raw, row, len(header), spaced)
-        cells = _divide_row(row, len(header), spaced, prose, quoted, inner)
+        cells, ragged = _divide_row(
+            row, len(header), spaced, prose, quoted, inner
+        )
+        if ragged:
+          # The joined fields can be separate cells too.
+          table.append(row)
       if not spaced and len(cells) != len(header) and len(row) > 1:
         # A ragged row can still disclose each field. Keep the complete
         # reading as well, including a grouped value after a fraction.

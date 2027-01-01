@@ -1460,6 +1460,251 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                     )
                 ),
                 ('a,b\n"$5,000.50-2"', "Paid 5,000.50"),
+                ('a,b\n "$5,000-2"', "Paid 5,000"),
+                # Another number in the cell can be a price of its own.
+                *(
+                    (f"a,b\n$5,000{end},x", "Total $5")
+                    for end in (
+                        ".50_1",
+                        ".50a-2",
+                        ".50e+2",
+                        ".50e-2",
+                        " -$7",
+                        " ($7)",
+                        " -USD 7",
+                        " 7 USD",
+                        " 7 US$",
+                        " Rs. 7",
+                        " Fr. 7",
+                        " руб. 7",
+                        " kr. (7)",
+                        " $ (7)",
+                        " USD - 7",
+                        " USD $7",
+                        " USD (7)",
+                        " US$7",
+                        " 7",
+                        " -7",
+                        " +7",
+                        " .5",
+                        " 1e3",
+                        " (7)",
+                        " x 7",
+                        " X 7",
+                        " -$7 fee",
+                        " ($ 7 fee)",
+                        " ($-7 fee)",
+                        " ($ .5 fee)",
+                        " Rs. 7 fee",
+                        " $(net)",
+                        " USD-based",
+                        " m2",
+                        "(7)",
+                        "+7",
+                        "–2",
+                        "—2",
+                        "..2",
+                        "-$2",
+                        "/$2",
+                        "–$2",
+                        "-USD 2",
+                    )
+                ),
+                *(
+                    (f"a,b\n$5,000,250{end}", "Total $5")
+                    for end in (
+                        "-2",
+                        ".50-2",
+                        "-$2",
+                        "–2",
+                        " $7",
+                        " 7",
+                        " USD 7",
+                        "USD 7",
+                        "USD(7)",
+                        "EUR$7",
+                        "x5",
+                        "_1",
+                    )
+                ),
+                *(
+                    (f"a,b\n$5,250,000{end}", "Total $5", "Count 250")
+                    for end in (
+                        "-$2",
+                        "-USD 2",
+                        ".50_1",
+                        "USD 7",
+                        "USD-7",
+                        "USD(7)",
+                        "USD(net)",
+                        "EUR$7",
+                        "abc 7",
+                    )
+                ),
+                *(
+                    (f"a, b\n{row},x", "Total $5", "Count 250")
+                    for row in (
+                        "$5,250,000-$2",
+                        "$5,250,000-USD 2",
+                        "$5,250,100-2",
+                    )
+                ),
+                # So can one after the currency of the first price.
+                *(
+                    (f"{header}\n{price}{end}", "Total $5")
+                    for header in ("a,b", "a, b")
+                    for end in (
+                        " USD EUR 7",
+                        " USD CHF 7",
+                        " USD US$7",
+                        " USD Rs. 7",
+                        " USD ($7 fee)",
+                        " USD($7 fee)",
+                        " USD - $7 fee",
+                        " USD + $7 fee",
+                        "USD ($7 fee)",
+                        " € ($7 fee)",
+                        "€ + $7 fee",
+                    )
+                    for price in ("x,$5,000", "$5,000,250")
+                ),
+                ("a, b\n$5,000,250-2,x", "Total $5"),
+                ("Paris, France\nTotal $5,000,000-$2", "Observed $5"),
+                ("Paris, France\nTotal $5,000,250-2", "Observed $5"),
+                # Each range and longer number needs room too.
+                *(
+                    (f"{header}\n{row},$5,250", "Total $5", "Count 250")
+                    for header in ("a,b,c", "a, b, c")
+                    for row in (
+                        "1,000-2,500",
+                        "1,000-$2,500",
+                        "1,000-2,500,000",
+                        "1,000 ($7)",
+                    )
+                ),
+                *(
+                    (f"{header}\n$2,101,1,000-2,500", "Order ID 101, fee $2")
+                    for header in (
+                        "fee,order_id,note",
+                        "fee, order_id, note",
+                        "order_id,fee,note",
+                    )
+                ),
+                *(
+                    (
+                        f"{header}\n$7,125,100-1,000",
+                        "Unit price $7",
+                        "Stock 125",
+                    )
+                    for header in (
+                        "unit_price,stock,reorder_range",
+                        "unit_price, stock, reorder_range",
+                    )
+                ),
+                ("a, b, c\nTotal 5,000,000,$3,000,000.50", "Delta 0.5"),
+                ("a, b, c\n5,000,000,$3,000,000.50", "Delta 0.5"),
+                ("a, b, c\n$5,000,250-2,$2,000", "Total $5", "Total $2"),
+                ("a, b, c\n$5,250-2,$2,000", "Total $2"),
+                ("a, b\n$5,000, 000-2,x", "Total $5"),
+                ("a,b,c\n101,000-2,Total 5,000", "Step 5 failed"),
+                ("order_id, fee, note\n$101,000, Jan 1, 1999", "Order ID 101"),
+                # So do both ends of a range, which can also be two numbers.
+                *(
+                    (row, "Total $5")
+                    for row in (
+                        "a, b\n$5,000-$7,500,101",
+                        "a, b\nx,$5,000-7,500",
+                        "a, b\nx,$5,000 USD-$7,000",
+                        "a,b,c\nx,y,$5,000-$2",
+                        "a, b, c\n$5,000-$2,500,x",
+                        "a, b, c\n$5,000-$7,000,Total 2,000",
+                        "a,b,c\n1,000,000-2,$5,000-$7,000",
+                        "a,b,c\nTotal 1,000,000-2,$5,000-$7,000",
+                        "a, b, c\n101,000,250 USD,$5,000-$7,000",
+                    )
+                ),
+                *(
+                    (f"{header}\n{row}", "Total $5", "Total $7")
+                    for header in ("a,b,c", "a, b, c")
+                    for row in (
+                        "100-1,000,$5,000-$7,000",
+                        "1,000-2,500,$5,000-$7,000",
+                        "$5,000-$7,000,100-1,000",
+                        "$5,000-$7,000,1,000-2,500",
+                        "$5,000 $7,000,1,000-2,500",
+                        "1,000,000,$5,000-$7,000",
+                        "Total 1,000,000,$5,000-$7,000",
+                    )
+                ),
+                ("a, b, c, d\n1,500,250,$5,000-$7,000", "Total $5"),
+                ("a, b, c, d\nx,Total 1,000,000,$5,000-$7,000", "Total $5"),
+                ("a, b, c\n$5,000-$7,000", "Total $7"),
+                ("a, b, c\n$5,000-$7,000.50,$2,000", "Total $2"),
+                # The 1,000 after a range can be a cell, and then so can the $5.
+                *(
+                    (
+                        f"{header}\n$5,000-$7,000,100-1,000,$5,250",
+                        "Total $5",
+                        "Count 250",
+                    )
+                    for header in ("a,b,c", "a, b, c")
+                ),
+                # The end of a range can be a price, and its 500 a field.
+                *(
+                    (f"{header}\n{row},10,20", f"Total ${digit}", "Count 500")
+                    for header in ("range,count,note", "range, count, note")
+                    for row, digit in (
+                        ("100-$2,500", 2),
+                        ("100-USD 2,500", 2),
+                        ("$100-$2,500", 2),
+                        ("10-$2,500", 2),
+                        ("10-Rs. 2,500", 2),
+                        ("Total 10 USD - $2,500", 2),
+                        ("1,000-$2,500", 2),
+                        ("1,000-USD 2,500", 2),
+                        ("Total 5,000-$2,500", 2),
+                        ("Total 5,000-USD 2,500", 2),
+                        ("$5,000-$7,500", 7),
+                        ("$5,000 $7,500", 7),
+                    )
+                ),
+                *(
+                    (
+                        f"range,count,note\n100-$2,500,{rest}",
+                        "Total $2",
+                        "Count 500",
+                    )
+                    for rest in ("ok,done", "Paris,France")
+                ),
+                ("a, b, c\n1,000-$2,000,10,20", "Total $2"),
+                ("a, b, c\n1,000-$2,000,1,000-2,500", "Total $2"),
+                ("a, b\n1,000 - 2,500", "Step 1 failed"),
+                ("Paris, France\n1,000-$2,500", "Step 1 failed"),
+                ("a, b\nx,101,000 USD - $7,000", "Order 101"),
+                ("a,b\n18,000,000.50 USD - $7,000", "Step 7 failed"),
+                ("a,b\n101,000 USD - $7,000", "Step 7 failed"),
+                ("a,b\n101,000.50 USD - $7,000", "Step 7 failed"),
+                ("a, b\n101,000 frames, 7", "Order 101"),
+                # A price does not join only some of its groups.
+                ("a, b, c\n$3,000,000.50,Total 5,000", "Total $3"),
+                ("a, b, c\n$5,000,000.50,Total 2,000", "Total $5"),
+                ("a, b, c\n$5,000,000.50,$2,000-2,500", "Total $5"),
+                ("a, b, c\n5,000,$3,000,250,000.50", "Total $3"),
+                ("a, b, c\n$5,000,101,000.50", "Total $5"),
+                ("a, b, c\n$5,000,101,000,250 USD", "Total $5"),
+                (
+                    "a, b, c\n$5,000,250,$2,000,000.50",
+                    "Total $5",
+                    "Total $2",
+                ),
+                # If that leaves too many cells, each field can be one too.
+                *(
+                    (row, "Total $5", "Order 101")
+                    for row in (
+                        "a, b, c, d, e\nAnn,36,101,Paris,$5,000,000.50",
+                        "a, b, c\n$1,234,567.89,USD 5,000,101",
+                    )
+                ),
                 # A currency code can be next to the number.
                 ("USD5,000", "Paid 5,000", "Total $5,000"),
                 ("XCG5,000", "Paid 5,000"),
@@ -1961,6 +2206,94 @@ def test_private_amount_after_punctuation(reference, quote):
         ),
         ("Hello, world\nRead 5,000/day", "Read 5,000 mm", "Step 5 failed"),
         ("Hello, world\nRead 5,000.0mm", "Read 5,000 mm", "Step 5 failed"),
+        # This text does not add another amount to the cell.
+        *(
+            (f"a,b\n$5,000{end},x", "Paid 5,000", "Step 5 failed")
+            for end in (
+                " (2 items)",
+                " USD (2 items)",
+                " 2 days ago",
+                " - 2 items",
+                " (+7%)",
+                " and $7",
+                ": 2 rooms",
+                "(2 items)",
+                "[1]",
+                ". 7",
+                "USD fee",
+                " mm",
+                " frames",
+                " TOPIC",
+                " рублей",
+            )
+        ),
+        *(
+            (f"{header}\n$5,000,250{end}", "Paid 5,000,250", "Step 5 failed")
+            for header in ("a,b", "a, b")
+            for end in (" USD (2 items)", " USD fee", "€ mm")
+        ),
+        *(
+            (f"a,b,c\nx,$5,000,{cell}", "Paid 5,000", "Step 5 failed")
+            for cell in (
+                "202-555-0199",
+                "192.168.1.1",
+                "100 items",
+                "100 frames2",
+                "120 m2",
+            )
+        ),
+        ("a,b,c\n101,000 USD 7,$5,000", "Paid 5,000", "Step 5 failed"),
+        ("a,b\n$101,250,000_a", "Paid 101,250", "Step 101 failed"),
+        ("a,b\n$101,250,000abc", "Paid 101,250", "Step 101 failed"),
+        ("a,b\n$101,250,000abc", "Paid 101,250", "Count 250"),
+        ("a, b, c\n$5,000 $7, $2,000, x", "Paid 2,000", "Step 2 failed"),
+        ("a, b, c\n$5,250-2, $2,000, x", "Paid 2,000", "Step 2 failed"),
+        ('a, b\n"$5,250-2"', "Paid 5,250", "Step 5 failed"),
+        (
+            'Paris, France\n"say \\"hi\\", rate \\".75\\""',
+            "Expected 0.75",
+            "Check 75 rows",
+        ),
+        # Both ends of a range are complete prices.
+        *(
+            (row, "Paid 5,000", "Step 5 failed")
+            for row in (
+                "Paris, France\n$5,000-$7,000",
+                "a, b\nx,$5,000 - $7,000",
+                "a, b\nx,$5,000–$7,000",
+                "a, b\nx,$5,000 USD - $7,000",
+                "a,b,c,d\n$7,000-2,000,x,$5,000",
+                "price, order_id\n$5,000-$7,000, 101",
+                "size,price\n120x50,$5,000-$7,000",
+                "price, size\n$5,000-$7,000, 120x50",
+                "price, size\n$5,000, 120x50",
+            )
+        ),
+        ("a, b\nx,$5,000-$7,500", "Paid 7,500", "Step 5 failed"),
+        *(
+            (row, "Paid 7,000", "Step 7 failed")
+            for row in (
+                "a, b\nx,$5,000-$7,000",
+                "a, b\n$5,000-$7,000,$1,000-$2,000",
+                "a, b, c\n$5,000,x,100-$7,000",
+                "a, b, c, d\n$5,250,x,100-$7,000",
+                "Paris, France\n$5,000 $7,000",
+            )
+        ),
+        ("a,b\n$5,000-$7,000,1,000-2,500", "Paid 5,000", "Step 5 failed"),
+        ("a, b\nx,$5,000-$7,000.50", "Paid 7,000.50", "Step 7 failed"),
+        ("a, b, c\n100-$2,000,10,20", "Paid 2,000", "Step 2 failed"),
+        ("a, b, c\n10-$2,000,10,20", "Paid 2,000", "Step 2 failed"),
+        ("a, b, c\n10-$2500,500,$5,250", "Paid 5,250", "Step 5 failed"),
+        # The groups of a range explain the extra fields.
+        ("a,b,c\n1,000-2,x,$5,250", "Paid 5,250", "Step 5 failed"),
+        (
+            "a,b,c,d\n$5,000,$2,000,1,000-2,500",
+            "Paid 5,000",
+            "Step 5 failed",
+        ),
+        ("a, b\nx,$5,000.50-$7,000", "Paid 5,000.50", "Step 5 failed"),
+        ("a,b\n101,000 USD-$7,000", "Paid 7,000", "Step 7 failed"),
         # Other capitals before a number are part of an identifier.
         *(
             (name + number, f"Got {name}{number}", f"Step {number} failed")
