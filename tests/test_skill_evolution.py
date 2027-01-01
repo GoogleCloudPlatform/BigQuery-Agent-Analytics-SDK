@@ -24,6 +24,9 @@ import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
+from unittest.mock import patch
+
+import pytest
 
 # Make scripts/ importable.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -45,6 +48,57 @@ def _session(category, **extra):
   s = {"metrics": {"response_usefulness": {"category": category}}}
   s.update(extra)
   return s
+
+
+@pytest.mark.parametrize("override", [None, "gemini-2.5-pro"])
+@pytest.mark.parametrize("entry_point", ["function", "cli"])
+def test_evolution_model_selection(
+    monkeypatch, tmp_path, entry_point, override
+):
+  import skill_evolution
+
+  from deploy.skill_evolution_job.skill_evolution_job.config import get_config
+
+  with patch.dict(os.environ, clear=True):
+    expected = override or get_config().evolution_model_id
+  report = {"sessions": [_session("unhelpful")]}
+  client = Mock()
+  generate = client.models.generate_content
+  generate.return_value.text = "NO_PATCH"
+
+  if entry_point == "cli":
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(report))
+    skill_path = tmp_path / "SKILL.md"
+    skill_path.write_text("original skill")
+    output_path = tmp_path / "output.md"
+    argv = [
+        "skill_evolution.py",
+        "--report",
+        str(report_path),
+        "--skill",
+        str(skill_path),
+        "--output",
+        str(output_path),
+    ]
+    if override is not None:
+      argv.extend(["--model", override])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(
+        skill_evolution, "_make_client", Mock(return_value=client)
+    )
+    # _main() configures logging for the whole process.
+    monkeypatch.setattr(skill_evolution, "logging", Mock())
+    skill_evolution._main()
+    assert output_path.read_text() == "original skill"
+  else:
+    kwargs = {} if override is None else {"model": override}
+    skill_evolution.evolve_skill(
+        report, "original skill", client=client, **kwargs
+    )
+
+  generate.assert_called_once()
+  assert generate.call_args.kwargs["model"] == expected
 
 
 def test_consolidation_retries_change_the_request_without_temperature():
