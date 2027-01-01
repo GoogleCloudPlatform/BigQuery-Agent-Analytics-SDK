@@ -28,11 +28,15 @@ DEMO_DIR = REPO_ROOT / "examples" / "combined_cuj_trace_search_demo"
 DEMO_TESTS_DIR = DEMO_DIR / "tests"
 
 
-def _run_demo_pytest_module(test_filename: str) -> None:
-  """Runs a demo test file in an isolated subprocess with clean PYTHONPATH."""
-  test_path = DEMO_TESTS_DIR / test_filename
-  if not test_path.exists():
-    pytest.skip(f"{test_filename} not present yet")
+# In one process the slice 1 suite takes 10 to 23 minutes on a CI runner. Its
+# tests are dealt out to this many pytest processes, which pytest-xdist can run
+# at the same time. More of them would not finish sooner: the longest test
+# alone is about a quarter of the suite.
+SLICE1_SHARDS = 8
+
+
+def _demo_pytest(*args: str) -> str:
+  """Runs pytest in an isolated subprocess with clean PYTHONPATH."""
   env = os.environ.copy()
   env["PYTHONDONTWRITEBYTECODE"] = "1"
   env["PYTHONSAFEPATH"] = "1"
@@ -44,7 +48,7 @@ def _run_demo_pytest_module(test_filename: str) -> None:
   env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
   proc = subprocess.run(
-      [sys.executable, "-m", "pytest", "--tb=short", "-q", str(test_path)],
+      [sys.executable, "-m", "pytest", "--tb=short", "-q", *args],
       cwd=str(REPO_ROOT),
       env=env,
       capture_output=True,
@@ -53,11 +57,34 @@ def _run_demo_pytest_module(test_filename: str) -> None:
   )
   assert (
       proc.returncode == 0
-  ), f"{test_filename} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+  ), f"{args} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+  return proc.stdout
 
 
-def test_slice1_trajectory_extractor_and_agent() -> None:
-  _run_demo_pytest_module("test_trajectory_extractor_and_agent.py")
+def _run_demo_pytest_module(
+    test_filename: str, shard: int = 0, shards: int = 1
+) -> None:
+  """Runs every `shards`-th test of a demo test file, from number `shard`."""
+  test_path = DEMO_TESTS_DIR / test_filename
+  if not test_path.exists():
+    pytest.skip(f"{test_filename} not present yet")
+  if shards == 1:
+    _demo_pytest(str(test_path))
+    return
+  collected = _demo_pytest("--collect-only", str(test_path))
+  test_ids = [line for line in collected.splitlines() if "::" in line]
+  # No test may be lost between pytest's list and the shards, and no shard may
+  # be empty: pytest without arguments runs this repository's whole suite.
+  assert f"\n{len(test_ids)} tests collected" in collected, collected
+  assert len(test_ids) >= shards
+  _demo_pytest(*test_ids[shard::shards])
+
+
+@pytest.mark.parametrize("shard", range(SLICE1_SHARDS))
+def test_slice1_trajectory_extractor_and_agent(shard: int) -> None:
+  _run_demo_pytest_module(
+      "test_trajectory_extractor_and_agent.py", shard, SLICE1_SHARDS
+  )
 
 
 def test_slice2_router_sql_and_patterns() -> None:
