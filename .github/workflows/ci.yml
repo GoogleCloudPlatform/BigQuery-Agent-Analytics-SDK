@@ -148,7 +148,14 @@ jobs:
       # one, so the few long tests do not hold up the rest. --durations lists
       # the slowest tests, which set how long this step takes.
       - name: Run tests
-        run: pytest --tb=short -q -n logical --dist worksteal --durations=25
+        id: parallel-tests
+        run: pytest --tb=short -q -n logical --dist worksteal --durations=25 -m "not serial"
+
+      # Run timing tests alone, also when a parallel test failed, so that one
+      # run reports every failure. Either step failing fails the job.
+      - name: Run timing tests serially
+        if: ${{ !cancelled() && (steps.parallel-tests.outcome == 'success' || steps.parallel-tests.outcome == 'failure') }}
+        run: pytest --tb=short -q -n 0 --durations=25 -m serial
 
   configurator-browser-smoke:
     name: Configurator browser smoke

@@ -1340,6 +1340,7 @@ class TestReferenceMatching:
     session.answer("0.5")
     assert _rules(session, reference_answer=reference) == ()
 
+  @pytest.mark.serial
   def test_reports_value_is_fast_on_long_lines(self):
     line = "x" * 100_000 + ":" * 20_000
     started = time.perf_counter()

@@ -1211,6 +1211,7 @@ class TestSecondPass:
     assert verify_quote("________", d) is None
     assert verify_quote("x = ________ + 1", d) is None  # one letter, one digit
 
+  @pytest.mark.serial
   @pytest.mark.parametrize(
       "text",
       [

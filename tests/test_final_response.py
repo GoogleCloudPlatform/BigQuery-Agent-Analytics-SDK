@@ -356,6 +356,7 @@ class TestTruncation:
     # The cut may as well have landed inside the text.
     assert _answers([_llm(clipped)]) == clipped[len("text: '") :]
 
+  @pytest.mark.serial
   def test_a_clipped_answer_parses_in_linear_time(self):
     table = ("text: '" + "| a " * 200_000)[:500_000] + "...[TRUNCATED]"
     started = time.perf_counter()
@@ -486,12 +487,14 @@ class TestPartShapes:
     )
     assert _answers([_llm(clipped)]) == clipped[len("text: '") :]
 
+  @pytest.mark.serial
   def test_a_quoted_cell_table_parses_in_linear_time(self):
     table = "text: '" + "| 'alpha' | 'beta' |\n" * 20_000 + "'"
     started = time.perf_counter()
     assert _answers([_llm(table)]) == table[len("text: '") : -1]
     assert time.perf_counter() - started < 1.0
 
+  @pytest.mark.serial
   def test_a_long_chain_parses_in_linear_time(self):
     chain = "text: '" + " | call: x" * 20_000
     started = time.perf_counter()

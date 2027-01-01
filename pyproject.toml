@@ -108,3 +108,6 @@ extend_skip_glob = ["dashboards/legacy_demo/*", "dashboards/web/node_modules/*",
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+markers = [
+  "serial: timing-sensitive test that CI runs alone after the parallel tests",
+]
