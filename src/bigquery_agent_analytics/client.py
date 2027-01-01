@@ -51,10 +51,12 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
+import decimal
 from enum import Enum
 import json
 import logging
 import math
+import numbers
 import re
 import time
 from typing import Any, Optional
@@ -3040,7 +3042,7 @@ class Client:
 
     return _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
 
@@ -3302,7 +3304,7 @@ class Client:
 
     report = _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
     if row_errors:
@@ -3412,7 +3414,7 @@ class Client:
 
     report = _build_report(
         evaluator_name=evaluator.name,
-        dataset=f"{self._table_ref} WHERE {where}",
+        dataset=f"{self.project_id}.{self.dataset_id}.{table} WHERE {where}",
         session_scores=session_scores,
     )
     if row_errors:
@@ -5272,11 +5274,22 @@ def _build_report(
   passed = sum(1 for s in session_scores if s.passed)
   failed = total - passed
 
-  # Aggregate scores
+  # Aggregate only finite numeric scores so non-finite values cannot
+  # poison aggregate_scores with NaN/inf.
   agg: dict[str, list[float]] = {}
   for ss in session_scores:
     for name, score in ss.scores.items():
-      agg.setdefault(name, []).append(score)
+      if isinstance(score, bool) or not isinstance(
+          score, (numbers.Real, decimal.Decimal)
+      ):
+        continue
+      try:
+        val = float(score)
+      except (OverflowError, ValueError):
+        continue
+      if not math.isfinite(val):
+        continue
+      agg.setdefault(name, []).append(val)
 
   aggregate = {
       name: sum(vals) / len(vals) for name, vals in agg.items() if vals
