@@ -1885,12 +1885,14 @@ class TestTraceReplayRunner:
           (0, "0"),
           ([], "[]"),
           (["sku-1", "sku-2"], '["sku-1","sku-2"]'),
+          ([-math.inf, math.nan], '["-Infinity",null]'),
+          (math.inf, "Infinity"),
       ],
   )
   async def test_replay_session_keeps_decoded_llm_answers(
       self, replay_runner, mock_evaluator, value, expected
   ):
-    """A decoded non-object LLM answer replays as its JSON text (#631)."""
+    """A decoded non-object LLM answer replays as its answer text (#631)."""
     event = TraceEvent.from_bigquery_row(
         {
             "event_type": "LLM_RESPONSE",

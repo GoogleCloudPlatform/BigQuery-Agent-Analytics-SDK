@@ -74,7 +74,7 @@ EVAL_MODEL_ID=gemini-3.8-flash
 ./scripts/quality_report.sh --report                # also generate markdown report
 ./scripts/quality_report.sh --no-eval               # browse Q&A only (no evaluation)
 ./scripts/quality_report.sh --persist               # persist results to BigQuery
-./scripts/quality_report.sh --model gemini-2.5-pro  # use a specific model
+./scripts/quality_report.sh --model gemini-3.5-flash # use a specific model
 ./scripts/quality_report.sh --env path/to/.env      # load a specific .env file
 
 # Add ground truth — the most important usage (see "Adding evals" below):
@@ -578,7 +578,9 @@ report, evolves the skill, and opens a PR against your agent repo — see
 - Python 3.11+
 - Vertex AI access via the `google-genai` client
 - `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` set (or pass `--project` /
-  `--location`), authenticated with ADC (`gcloud auth application-default login`)
+  `--location`), authenticated with ADC (`gcloud auth application-default login`).
+  Standard pay-as-you-go serves the default `gemini-3.8-flash` from `global`,
+  `us`, and `eu`, not `us-central1`
 
 ### How it works
 
@@ -618,7 +620,7 @@ python scripts/skill_evolution.py --report r.json --skill SKILL.md -o V1.md \
   --candidates 3 \               # best-of-N consolidation (default 3)
   --max-chars 4000 \             # compact a bloated skill to fit (default: no cap)
   --analyst-mode both \          # both | error-only | success-only (default: both)
-  --model gemini-2.5-pro \       # analyst + consolidator model (default)
+  --model gemini-3.8-flash \     # analyst + consolidator model (default)
   --project my-gcp-project --location global
 ```
 
@@ -799,7 +801,8 @@ WITH ranked AS (
     *,
     ROW_NUMBER() OVER (
       PARTITION BY identity_key
-      ORDER BY diagnosed_at DESC, created_at DESC, evidence_id DESC
+      ORDER BY COALESCE(session_time, failure_time) DESC, diagnosed_at DESC,
+        created_at DESC, evidence_id DESC
     ) AS evidence_rank
   FROM `my-project.agent_analytics.agent_issue_evidence`
 )
@@ -819,10 +822,15 @@ WHERE ranked.evidence_rank = 1
 ORDER BY identity_key
 ```
 
-Like `agent_issues_summary`, it uses each session's newest diagnosis. The group
-is blank for a session that is waiting or excluded, and for a failure whose
-issue was not created yet. With `bq query --use_legacy_sql=false --format=csv`,
-also set `--max_rows`, because it returns 100 rows by default.
+Like `agent_issues_summary`, it uses the diagnosis that saw the most of each
+session and, of those, the newest. A view that was created before the
+`session_time` column picks the newest until you drop it. An
+`agent_issue_evidence` table from before that column needs it added first: see
+"Tables from before `session_time`" in
+[failure_diagnosis.md](../docs/failure_diagnosis.md). The group is blank for
+a session that is waiting or excluded, and for a failure whose issue was not
+created yet. With `bq query --use_legacy_sql=false --format=csv`, also set
+`--max_rows`, because it returns 100 rows by default.
 
 For the person, copy the file and clear the `group` column, so that they don't
 see the SDK's groups.

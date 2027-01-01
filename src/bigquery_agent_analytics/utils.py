@@ -121,6 +121,39 @@ def _is_cut_off_at(text: str, start: int) -> bool:
   return False
 
 
+# Like the closing-fence scan in strip_markdown_fences, but a string may run
+# across lines, so a fence inside a multiline string isn't taken as the end.
+_MULTILINE_FENCE_BODY_RE = re.compile(
+    r'(?:"(?:\\.|[^"\\])*"|\\.|(?!```)[\s\S])*'
+)
+
+
+def _fence_body_with_multiline_strings(
+    text: str, stripped: str
+) -> Optional[str]:
+  """Returns the fenced JSON again when a fence inside a string cut it short.
+
+  strip_markdown_fences reads strings only within a line, so in a reply such
+  as '```json\n[{"note": "a\n```py\nx\n```\nb"}]\n```' it stops at the
+  fence inside the string and the JSON looks cut off. This scans the reply
+  again letting strings run across lines, and returns the longer body only
+  when it is one complete JSON value (raw control characters allowed).
+  Otherwise, as for a reply that really was cut off, it returns None.
+  """
+  text = text.strip()
+  if not text.startswith("```"):
+    return None
+  body = re.sub(r"^```[a-zA-Z0-9]*\s*\n?", "", text)
+  body = _MULTILINE_FENCE_BODY_RE.match(body).group().strip()
+  if len(body) <= len(stripped):
+    return None
+  try:
+    _, end = _LENIENT_DECODER.raw_decode(body)
+  except (ValueError, RecursionError):
+    return None
+  return body if end == len(body) else None
+
+
 def _is_cut_off_on_recheck(
     stripped: str,
     before_fence: Optional[str],
@@ -160,7 +193,7 @@ def _parse_json_from_text(text: str) -> Optional[Any]:
   try:
     return json.loads(stripped)
   except (json.JSONDecodeError, TypeError):
-    pass
+    stripped = _fence_body_with_multiline_strings(text, stripped) or stripped
   except (ValueError, RecursionError):
     # Decoding hit an integer longer than Python's digit limit or nesting
     # too deep to decode. The decoder raises these before it reaches the end,

@@ -151,6 +151,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
+  `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
+  function and its CLI. Both now use the deployed job's default. Standard
+  pay-as-you-go serves it from `global`, `us` and `eu`, so change a
+  `GOOGLE_CLOUD_LOCATION` of `us-central1` or pass `--location`. Explicit models
+  work as before.
+- **`SystemEvaluator` fails a session on a score it can't trust (#961)** — a
+  custom metric that returned `NaN` or `inf` was scored 1.0 and passed, `True`
+  and a numeric string such as `"0.9"` were read as scores, and `-inf` or
+  `False` passed at `threshold=0.0`. A score that is a boolean, a string,
+  `NaN` or infinite is now 0.0 and fails at any threshold. The pre-built
+  gates fail a boolean or `-inf` observation instead of passing it.
+  `context_cache_hit_rate` fails a session when a count it reads
+  (`input_tokens`, `cached_tokens` or `cache_telemetry_events`) is a boolean,
+  `NaN`, infinite or too large for a float, or when the ratio overflows;
+  several of these used to pass. Telemetry is still missing, not corrupt,
+  when `cache_telemetry_events` is `0` or `None`, or when it is absent and
+  `cached_tokens` is absent or `None` too; a summary that has a
+  `cached_tokens` value but no `cache_telemetry_events` key is still read as
+  having telemetry. `aggregate_scores` leaves non-finite scores out of an
+  average, where one `NaN` made the whole average `NaN`, and omits a metric
+  that has no finite score.
+- **`SystemEvaluator` checks thresholds and budgets when built (#961)** —
+  these were accepted and now raise `ValueError`, so `bq-agent-sdk evaluate`
+  exits 2 before any query: an `add_metric()` `threshold` outside `[0, 1]`,
+  or one that is a boolean or a string, and a `budget` that is not a finite
+  number; an `error_rate(max_error_rate=...)` outside `[0, 1]`, so
+  `--evaluator=error_rate --threshold=5` is rejected; a negative or
+  non-finite budget for `latency`, `ttft` or `cost_per_session`, or
+  `input_cost_per_1k` or `output_cost_per_1k` rate for `cost_per_session`;
+  and a `turn_count(max_turns=...)` or `token_efficiency(max_tokens=...)`
+  that is not a non-negative integer. That includes an integral float such as
+  `10.0` passed from Python; for these two the CLI still converts
+  `--threshold` to an integer.
+- **`report.dataset` names the table a `SystemEvaluator` read (#961)** —
+  `Client.evaluate(dataset="staging_events", evaluator=...)` with a
+  `SystemEvaluator` read `staging_events` but labelled the report with the
+  client's default table. `report.dataset` now names the table that was read.
+- **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
+  `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
+  values (leaving `end_time` unset) instead of aborting exports with
+  `OverflowError`, dropping valid rows on `NaN`, or emitting `end_time <
+  start_time`. `_required_string()` and `_optional_string()` reject booleans and
+  non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
+  malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
+  `error_message` or `parent_span_id` cells from marking healthy runs as errored
+  or corrupting parent links. `_row_watermark()` aligns missing/`None` (`""`),
+  `bool` (`"true"`/`"false"`), and non-finite `float`/`Decimal` (`"nan"`,
+  `"inf"`, `"-inf"`) cursor components with BigQuery
+  `COALESCE(CAST(... AS STRING), '')` output (finite floats and decimals keep
+  Python `str()`, and unsupported cursor types such as `BYTES`, `date`, or
+  `time` continue falling back to `""`), and saved watermarks stay monotonic so
+  skipped rows are not re-read or cause replays. `_path_value()` catches
+  `RecursionError`, `_load_watermark()` translates `RecursionError` to
+  `ValueError` and rejects boolean `version` values, and `_json_compatible()`
+  plus batch retry payload cloning run iteratively, encoding non-finite floats
+  in JSON payloads as strings (`"NaN"`, `"Infinity"`, `"-Infinity"`) and
+  skipping rows whose decoded payloads are nested deeper than 200 container
+  levels to avoid `RecursionError` in Python or downstream serializers. Non-UTC
+  timestamps near `datetime.min`/`datetime.max` that overflow
+  `.astimezone(timezone.utc)` return `None` in `_as_datetime()`, raise
+  `ValueError` in `ExportConfig`, and exit with a CLI parameter error.
+  `ExportConfig` now rejects boolean and non-integral integer limits, rejects
+  boolean/non-finite `requests_per_second` (also validated via CLI) and
+  `retry_backoff_seconds` (Python-API-only), storing both as validated `float`
+  values, rejects non-`datetime` `since`/`until` values such as ISO strings and `date`
+  objects, and normalizes naive/aware `since`/`until` datetimes to UTC before
+  comparison.
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
 - **The batch LLM judge says why a session was left unscored (#1201)** — On
   the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
   now gives the feedback "Invalid judge score for <criterion>: expected a
@@ -177,6 +254,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   criterion is now checked against its own threshold, so one that passed no
   longer gets a FAIL line next to the criterion that failed, and a failing
   one shows `threshold=...`.
+- **Structured answers with infinity or NaN are written as valid JSON (#631)**
+  — When the SDK writes a dict or list answer as text for `final_response`, a
+  bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
+  `null`, because strict JSON readers reject the bare constants. The same goes
+  for `replay_session()` when the whole content of an `LLM_RESPONSE` row is a
+  list. Loaded content keeps its numbers. When `final_response` picks a row's
+  `text_summary`, it still returns that text as it is.
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
@@ -184,8 +268,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the raw newline and decoding stopped there instead of at the cut.
   `_parse_json_from_text` now reads through raw control characters when
   checking whether an array was cut off, so these replies return `None` too.
-  A complete array with a raw newline is read as before. A fenced reply after
-  prose also no longer decodes each failed bracket twice.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
 - **`Client.evaluate` reads the most recent sessions (#55)** — with more
   sessions than `limit` (100 by default), the `SystemEvaluator` query and the
   `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an

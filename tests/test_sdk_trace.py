@@ -1098,6 +1098,63 @@ class TestSpan:
     output = json.loads(format_output(span), parse_constant=reject_constant)
     assert output["content"]["response"]["score"] is None
 
+  @pytest.mark.parametrize("dtype", ("float16", "float32", "float64"))
+  def test_final_response_writes_numpy_infinity_as_text(self, dtype):
+    np = pytest.importorskip("numpy")
+    scores = np.array([[np.inf, -np.inf], [np.nan, 1.5]], dtype=dtype)
+    self._assert_strict_response(
+        {"best": scores[0, 0], "scores": scores},
+        {
+            "best": "Infinity",
+            "scores": [["Infinity", "-Infinity"], [None, 1.5]],
+        },
+    )
+
+  def test_final_response_writes_native_non_finite_values(self):
+    self._assert_strict_response(
+        [("é NaN", math.inf, -math.inf, math.nan), {"finite": -0.0}],
+        [["é NaN", "Infinity", "-Infinity", None], {"finite": -0.0}],
+    )
+
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [(math.nan, "[null]"), (math.inf, '["Infinity"]')],
+  )
+  def test_final_response_writes_a_single_constant(self, value, expected):
+    assert self._final_response([value]) == expected
+
+  def test_final_response_rewrites_only_bare_constants(self):
+    assert self._final_response(
+        {1: "a", "1": 'NaN "Infinity\\', "x": math.inf}
+    ) == (r'{"1":"a","1":"NaN \"Infinity\\","x":"Infinity"}')
+
+  def test_loaded_answer_keeps_a_numeric_infinity(self):
+    span = Span.from_bigquery_row(
+        {"event_type": "AGENT_RESPONSE", "content": {"response": [math.inf]}}
+    )
+    assert span.content["response"] == [math.inf]
+
+  def test_span_summary_keeps_a_bare_infinity(self):
+    span = Span.from_bigquery_row(
+        {"event_type": "USER_MESSAGE_RECEIVED", "content": [math.inf]}
+    )
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    assert "[Infinity]" in format_output(trace, fmt="text")
+
+  def _final_response(self, value):
+    span = Span.from_bigquery_row(
+        {"event_type": "AGENT_RESPONSE", "content": {"response": value}}
+    )
+    trace = Trace(trace_id="trace", session_id="session", spans=[span])
+    return trace.final_response
+
+  def _assert_strict_response(self, value, expected):
+    def reject_constant(value):
+      raise ValueError(f"Unexpected JSON constant: {value}")
+
+    text = self._final_response(value)
+    assert json.loads(text, parse_constant=reject_constant) == expected
+
   def test_from_bigquery_row_normalizes_numpy_dict_keys(self):
     np = pytest.importorskip("numpy")
 

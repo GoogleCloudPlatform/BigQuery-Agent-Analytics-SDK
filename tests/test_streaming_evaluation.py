@@ -35,6 +35,8 @@ from bigquery_agent_analytics._streaming_evaluation import build_streaming_obser
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
 from bigquery_agent_analytics._streaming_evaluation import classify_trigger_kind
 from bigquery_agent_analytics._streaming_evaluation import compute_scan_start
+from bigquery_agent_analytics._streaming_evaluation import DEFAULT_INITIAL_LOOKBACK_MINUTES
+from bigquery_agent_analytics._streaming_evaluation import DEFAULT_OVERLAP_MINUTES
 from bigquery_agent_analytics._streaming_evaluation import parse_trigger_payload
 from bigquery_agent_analytics._streaming_evaluation import parse_trigger_row
 from bigquery_agent_analytics._streaming_evaluation import serialize_streaming_result_row
@@ -688,6 +690,31 @@ class TestHelpers:
         initial_lookback=timedelta(minutes=30),
     )
     assert scan_start == _NOW - timedelta(minutes=30)
+
+  def test_compute_scan_start_honors_zero_overlap(self):
+    checkpoint = _NOW - timedelta(minutes=5)
+    scan_start = compute_scan_start(
+        run_started_at=_NOW,
+        checkpoint_timestamp=checkpoint,
+        overlap=timedelta(0),
+    )
+    assert scan_start == checkpoint
+
+  def test_compute_scan_start_honors_zero_initial_lookback(self):
+    scan_start = compute_scan_start(
+        run_started_at=_NOW,
+        checkpoint_timestamp=None,
+        initial_lookback=timedelta(0),
+    )
+    assert scan_start == _NOW
+
+  def test_compute_scan_start_none_uses_defaults(self):
+    assert compute_scan_start(
+        run_started_at=_NOW, checkpoint_timestamp=_NOW
+    ) == _NOW - timedelta(minutes=DEFAULT_OVERLAP_MINUTES)
+    assert compute_scan_start(run_started_at=_NOW) == _NOW - timedelta(
+        minutes=DEFAULT_INITIAL_LOOKBACK_MINUTES
+    )
 
   def test_serialize_result_row_uses_session_scores(self):
     trigger = parse_trigger_payload(
