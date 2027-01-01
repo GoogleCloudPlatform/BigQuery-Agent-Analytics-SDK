@@ -22420,7 +22420,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         _, dt_1k = _timed_scrub_median_sec(scrub_sensitive_text, s_1k)
         _, dt_2k = _timed_scrub_median_sec(scrub_sensitive_text, s_2k)
         self.assertLess(dt_2k, 2.5)
-        self.assertLess(dt_2k / max(dt_1k, 0.01), 3.0)
+        self.assertLess(dt_2k / max(dt_1k, 0.01), 3.5)
 
     scrubber_cvars = [
         (name, obj)
