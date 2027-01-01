@@ -19,7 +19,8 @@ listing's README on grafana.com. grafana.com stores &, < and > as HTML escapes
 and then shows those escapes literally inside code spans, so the file avoids
 the three characters. These tests also pin the intro and its standard
 disclaimer and keep the constants, tested versions and query counts in step
-with the export.
+with the export. They also check the supported Grafana range and query counts
+in dashboards/grafana/README.md.
 """
 
 import copy
@@ -34,6 +35,16 @@ README_TEXT = (GALLERY_DIRECTORY / "GALLERY_README.md").read_text(
 )
 # Line breaks in the Markdown source don't matter for the checks below.
 README_WORDS = " ".join(README_TEXT.split())
+GRAFANA_README_LINES = (
+    (GALLERY_DIRECTORY.parent / "README.md")
+    .read_text(encoding="utf-8")
+    .splitlines()
+)
+GRAFANA_README_WORDS = " ".join(
+    word
+    for line in GRAFANA_README_LINES
+    for word in line.removeprefix("> ").replace("**", "").split()
+)
 GALLERY = json.loads(
     (GALLERY_DIRECTORY / "bqaa-dashboard.gallery.json").read_text(
         encoding="utf-8"
@@ -47,16 +58,20 @@ def _walk(panels):
     yield from _walk(panel.get("panels", []))
 
 
+def _enabled_bigquery_targets(panels):
+  for panel in _walk(panels):
+    for target in panel.get("targets", []):
+      if (
+          target.get("rawSql")
+          and not target.get("hide", False)
+          and target.get("datasource", panel.get("datasource", {})).get("type")
+          == "grafana-bigquery-datasource"
+      ):
+        yield panel, target
+
+
 def _count_panel_queries(panels):
-  return sum(
-      1
-      for panel in _walk(panels)
-      for target in panel.get("targets", [])
-      if target.get("rawSql")
-      and not target.get("hide", False)
-      and target.get("datasource", panel.get("datasource", {})).get("type")
-      == "grafana-bigquery-datasource"
-  )
+  return sum(1 for _ in _enabled_bigquery_targets(panels))
 
 
 def test_readme_avoids_characters_grafana_com_escapes():
@@ -127,8 +142,16 @@ def test_readme_pins_the_supported_grafana_range():
   pin = re.search(r'^PLUGIN_VERSION = "([^"]+)"', runner, re.M).group(1)
   # This guards the documented range and pin. Offline we cannot verify the
   # plugin's grafanaDependency.
-  assert pin == "3.3.1", "Recheck the listing README against grafanaDependency"
-  assert "- Grafana 11.6.11+, 12.0.10+, 12.1.7+ or 12.2.5+," in README_WORDS
+  assert pin == "3.3.1", "Recheck both READMEs against grafanaDependency"
+  versions = ["11.6.11+", "12.0.10+", "12.1.7+", "12.2.5+"]
+  assert (
+      f"- Grafana {', '.join(versions[:-1])} or {versions[-1]}," in README_WORDS
+  )
+  assert (
+      f"Grafana ≥ {versions[0].removesuffix('+')} (its"
+      f" `grafanaDependency` also accepts {'/'.join(versions[1:])})"
+      in GRAFANA_README_WORDS
+  )
 
 
 def test_readme_counts_the_dashboard_queries():
@@ -142,12 +165,15 @@ def test_readme_counts_the_dashboard_queries():
       f"has {panel_queries} panel queries and {len(dropdowns)} dropdown queries"
       in README_WORDS
   )
+  assert (
+      f"rerun all {panel_queries} panel queries and the {len(dropdowns)}"
+      " dropdown queries" in GRAFANA_README_WORDS
+  )
 
 
 def test_panel_query_count_includes_a_second_enabled_target():
   panels = copy.deepcopy(GALLERY["panels"])
-  panel = next(panel for panel in _walk(panels) if panel.get("targets"))
-  target = panel["targets"][0]
+  panel, target = next(_enabled_bigquery_targets(panels))
   original_count = _count_panel_queries(panels)
 
   panel["targets"].append({**target, "refId": "B"})

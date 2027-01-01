@@ -142,6 +142,15 @@ def _empty_reply_reason(response) -> str:
   return f"finish_reason={finish_reason}"
 
 
+class _FailedCallScore(float):
+  """The 0.0 that ``LLMAsJudge._judge_criterion`` returns when the call raises.
+
+  It fails the criterion at any threshold. A float subclass keeps the
+  method's two-value ``(score, feedback)`` result, which existing
+  wrappers of the method return.
+  """
+
+
 class LLMAsJudge:
   """Legacy criterion-based evaluator using the Gemini API per session.
 
@@ -247,7 +256,12 @@ class LLMAsJudge:
         final_response: Final agent response.
 
     Returns:
-        SessionScore with LLM-judged scores.
+        SessionScore with LLM-judged scores. A criterion whose reply has
+        no usable score (empty, unreadable or out of range) is left out
+        of ``scores`` and fails the session at any threshold, as on the
+        BigQuery judge paths. A judge call that raises (an API error, a
+        timeout, or ``google-genai`` not installed) is recorded as a
+        failed ``0.0`` score, and also fails at any threshold.
     """
     scores: dict[str, float] = {}
     feedback_parts: list[str] = []
@@ -259,10 +273,14 @@ class LLMAsJudge:
           trace_text,
           final_response,
       )
-      scores[criterion.name] = score
       if feedback:
         feedback_parts.append(f"{criterion.name}: {feedback}")
-      if score < criterion.threshold:
+      if score is None:
+        passed = False
+        continue
+      call_failed = isinstance(score, _FailedCallScore)
+      scores[criterion.name] = 0.0 if call_failed else score
+      if call_failed or score < criterion.threshold:
         passed = False
 
     return SessionScore(
@@ -277,8 +295,16 @@ class LLMAsJudge:
       criterion: _JudgeCriterion,
       trace_text: str,
       final_response: str,
-  ) -> tuple[float, str]:
-    """Evaluates one criterion via LLM call."""
+  ) -> tuple[Optional[float], str]:
+    """Evaluates one criterion via LLM call.
+
+    Returns ``(score, feedback)``, the same two values as before, so code
+    that wraps this method keeps working. The score is ``None`` when the
+    reply has no usable score, so the caller can tell it apart from a
+    real 0. When the call itself raises, the score is a
+    ``_FailedCallScore`` of ``0.0``, so the criterion fails at any
+    threshold.
+    """
     prompt = criterion.prompt_template.format(
         trace_text=trace_text,
         final_response=final_response or "No response.",
@@ -305,30 +331,39 @@ class LLMAsJudge:
             "LLM judge: the model returned no text (%s).",
             escape_log_text(reason),
         )
-        return 0.0, f"The judge model returned no text ({reason})."
+        return None, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
       if isinstance(result, dict) and criterion.score_key in result:
+        invalid = "Invalid judge score: expected a number from 0 to 10"
         value = result[criterion.score_key]
         if isinstance(value, bool):
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
-        raw = float(value)
+          return None, invalid
+        try:
+          raw = float(value)
+        except (TypeError, ValueError, OverflowError) as e:
+          # A score that isn't a number is a bad reply, not a failed call:
+          # leave the criterion unscored. The error quotes the reply, so
+          # escape it for the CLI's stderr as below.
+          logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
+          return None, str(e)
         if not math.isfinite(raw) or not 0 <= raw <= 10:
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
+          return None, invalid
         score = raw / 10.0  # Normalize 0-10 to 0-1
         justification = result.get("justification", "")
         return score, justification
 
-      return 0.0, text
+      return None, text
 
     except ImportError:
       logger.warning("google-genai not installed, skipping LLM judge.")
-      return 0.0, "google-genai not installed"
+      return _FailedCallScore(0.0), "google-genai not installed"
     except Exception as e:
       # The error can quote the judge's reply, and the CLI prints SDK
       # warnings to stderr, which a CI runner parses for commands.
-      logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
-      return 0.0, str(e)
+      message = str(e) or type(e).__name__
+      logger.warning("LLM judge failed: %s", escape_log_text(message))
+      return _FailedCallScore(0.0), message
 
   # ---- Pre-built evaluators ---- #
 
@@ -441,6 +476,7 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT
@@ -638,6 +674,7 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT

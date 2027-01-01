@@ -761,6 +761,95 @@ class TestParseJson:
     assert _parse_json_from_text(text) == {"score": 9}
 
   @pytest.mark.parametrize(
+      "text",
+      [
+          # A raw newline or tab inside a string is invalid JSON, so the
+          # strict decoder stops there, before the end of the text.
+          '[{"score": 9}, {"note": "line one\nline two',
+          '[{"score": 9}, {"note": "a\tb", "score":',
+          '[{"score": 9}, {"note": "a\nb", "passed": tru',
+          'Scores: [{"score": 9}, {"note": "x\ny"}, {"score":',
+          '```json\n[{"score": 9}, {"note": "a\nb", "score": 0.\n```',
+          'Here is my answer:\n```json\n[{"score": 9}, {"note": "a\nb",'
+          ' "score":\n```',
+      ],
+  )
+  def test_array_cut_off_after_a_raw_control_character_returns_none(self, text):
+    assert _parse_json_from_text(text) is None
+
+  def test_complete_array_with_a_raw_control_character(self):
+    # Not cut off, just invalid JSON, so the first object is still
+    # returned, as it was before.
+    text = 'Scores: [{"score": 9}, {"note": "a\nb"}]'
+    assert _parse_json_from_text(text) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  @pytest.mark.parametrize(
+      "rest",
+      [
+          # Cut off, then the same array closed.
+          '"big": {big}',
+          '"big": {big}}]',
+          '"deep": ' + "[" * 50_000,
+      ],
+  )
+  def test_raw_control_character_then_undecodable_value_returns_none(
+      self, prefix, suffix, rest
+  ):
+    # Reading through the raw newline reaches an integer past Python's digit
+    # limit or nesting too deep to decode. The array still can't be used, so
+    # the first object isn't returned on its own, as without the newline.
+    big = "9" * (sys.get_int_max_str_digits() + 1)
+    text = (
+        prefix
+        + '[{"score": 9}, {"note": "a\nb", '
+        + rest.replace("{big}", big)
+        + suffix
+    )
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("Scores: ", ""),
+          ("```json\n", "\n```"),
+          ("Here is my answer:\n```json\n", "\n```"),
+      ],
+  )
+  def test_every_cut_through_raw_control_characters_returns_none(
+      self, prefix, suffix
+  ):
+    array = (
+        '[{"score": 9}, {"note": "line one\nline two\tend",'
+        ' "score": 0.5, "why": "a\n\n", "ok": true}]'
+    )
+    cuts = [prefix + array[:end] + suffix for end in range(1, len(array))]
+    assert [c for c in cuts if _parse_json_from_text(c) is not None] == []
+
+  def test_fence_after_prose_does_not_decode_brackets_twice(self):
+    # An array that fails well before the closing fence would fail the same
+    # way without it, so it is decoded only once.
+    starts = []
+    real_raw_decode = json.JSONDecoder.raw_decode
+
+    def counting_raw_decode(decoder, s, idx=0):
+      starts.append(s[idx])
+      return real_raw_decode(decoder, s, idx)
+
+    text = 'Notes: [a [b [c\n```json\n{"score": 9}\n```'
+    with patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+      assert _parse_json_from_text(text) == {"score": 9}
+    assert starts.count("[") == 3
+    assert starts.count("{") == 1
+
+  @pytest.mark.parametrize(
       "prefix, suffix",
       [
           ("Scores: ", ""),
@@ -862,6 +951,23 @@ class TestAIGenerateJudgeBatchQuery:
   def test_legacy_template_uses_ml_generate_text(self):
     assert "ML.GENERATE_TEXT" in LLM_JUDGE_BATCH_QUERY
     assert "ml_generate_text_llm_result" in LLM_JUDGE_BATCH_QUERY
+
+
+class TestEvaluateOrdersSessionsBeforeLimit:
+  """``limit`` keeps the most recent sessions, the same ones on every run."""
+
+  @pytest.mark.parametrize(
+      "query",
+      [
+          SESSION_SUMMARY_QUERY,
+          AI_GENERATE_JUDGE_BATCH_QUERY,
+          LLM_JUDGE_BATCH_QUERY,
+      ],
+      ids=["session_summary", "ai_generate_judge", "ml_generate_text_judge"],
+  )
+  def test_latest_sessions_first_with_session_id_tiebreaker(self, query):
+    before_limit = query[: query.index("LIMIT @trace_limit")].rstrip()
+    assert before_limit.endswith("ORDER BY MAX(timestamp) DESC, session_id")
 
 
 class TestSessionSummaryQuery:
