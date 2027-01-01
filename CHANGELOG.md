@@ -161,6 +161,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session memory no longer answers a message with an earlier response** —
+  when the last user message of a past session had no response,
+  `BigQuerySessionMemory.get_recent_context()` paired it with the response to
+  an earlier message. `agent_response` is now `None` for that episode.
 - **`cost_per_session()` no longer reads a missing token count as $0 (#1014)** —
   a session whose model calls had no token counts got an estimated cost of $0,
   passed, and looked like the cheapest one. Its observed cost is now `None`.
