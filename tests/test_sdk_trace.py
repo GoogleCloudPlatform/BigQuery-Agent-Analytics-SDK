@@ -1116,6 +1116,13 @@ class TestSpan:
         [["é NaN", "Infinity", "-Infinity", None], {"finite": -0.0}],
     )
 
+  @pytest.mark.parametrize(
+      ("value", "expected"),
+      [(math.nan, "[null]"), (math.inf, '["Infinity"]')],
+  )
+  def test_final_response_writes_a_single_constant(self, value, expected):
+    assert self._final_response([value]) == expected
+
   def test_final_response_rewrites_only_bare_constants(self):
     assert self._final_response(
         {1: "a", "1": 'NaN "Infinity\\', "x": math.inf}
