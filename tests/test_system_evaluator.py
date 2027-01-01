@@ -799,6 +799,7 @@ class TestParseJson:
           '"big": {big}}]',
           '"deep": ' + "[" * 50_000,
       ],
+      ids=["big-cut", "big-closed", "deep-nesting"],
   )
   def test_raw_control_character_then_undecodable_value_returns_none(
       self, prefix, suffix, rest
@@ -806,13 +807,56 @@ class TestParseJson:
     # Reading through the raw newline reaches an integer past Python's digit
     # limit or nesting too deep to decode. The array still can't be used, so
     # the first object isn't returned on its own, as without the newline.
-    big = "9" * (sys.get_int_max_str_digits() + 1)
-    text = (
-        prefix
-        + '[{"score": 9}, {"note": "a\nb", '
-        + rest.replace("{big}", big)
-        + suffix
-    )
+    if "{big}" in rest:
+      rest = rest.replace("{big}", self._over_digit_limit())
+    text = prefix + '[{"score": 9}, {"note": "a\nb", ' + rest + suffix
+    assert _parse_json_from_text(text) is None
+
+  @pytest.mark.parametrize(
+      "note",
+      [
+          "a\n```py\nx\n```\nb",
+          "ends with a fence\n```",
+          'quotes \\"```\\" then a line\n',
+      ],
+      ids=["code-block", "fence-at-end", "escaped-quotes"],
+  )
+  @pytest.mark.parametrize(
+      "prefix, suffix",
+      [
+          ("```json\n", "\n```"),
+          ("```\n", "```"),
+          ("```json\n", "\n```\nNote:\n```py\nx\n```"),
+          ("```json\n", ""),
+      ],
+      ids=["fenced", "fenced-no-newline", "note-after", "no-closing-fence"],
+  )
+  def test_fence_inside_multiline_string_of_complete_fenced_array(
+      self, prefix, suffix, note
+  ):
+    # A fence inside a string that spans lines isn't the closing fence. The
+    # array is complete, so it is read as it is without the fences: invalid
+    # JSON because of the raw newline, so the first object is returned.
+    array = '[{"score": 9}, {"note": "' + note + '"}]'
+    assert _parse_json_from_text(array) == {"score": 9}
+    assert _parse_json_from_text(prefix + array + suffix) == {"score": 9}
+
+  @pytest.mark.parametrize(
+      "after",
+      [
+          'Hope "this" helps',
+          'See "x" and ```py\ncode\n```',
+          'See "x" and "```"\n```',
+      ],
+  )
+  def test_cut_off_fenced_array_then_prose_with_quotes_returns_none(
+      self, after
+  ):
+    # The reply is cut off inside a string, then the fence closes and prose
+    # with quotes follows. Letting strings run across lines would pair those
+    # quotes with the cut-off string, so the longer reading is used only
+    # when it is one complete JSON value.
+    text = '```json\n[{"score": 9}, {"note": "abc\n```\n' + after
     assert _parse_json_from_text(text) is None
 
   @pytest.mark.parametrize(

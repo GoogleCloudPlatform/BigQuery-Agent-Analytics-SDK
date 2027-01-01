@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check whether a fixed issue has stopped in production (#1006)** —
+  `issue_store.check_issue()` compares the checked sessions before a deployment
+  with those since, and answers `still_happening`, `not_enough_data` or
+  `stopped`. It shows both rates, how many sessions are needed at the earlier
+  rate, and the sessions that say nothing certain. An unfinished check, a
+  diagnosis that was not recorded or a changed judge never counts as good news.
+  It only reads. See `docs/failure_diagnosis.md`.
+  An `agent_issue_evidence` table made from `main` before this needs a new
+  column once: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS session_time TIMESTAMP`.
+  Its older rows belong to no check until their diagnoses are recorded again.
+  Existing `agent_issues_summary` and `agent_checked_sessions` views keep their
+  old order until you drop them. The next record makes them again.
+
 - **Every other issue before and after a fix (#1007)** —
   `issue_store.issues_after_fix()` compares the share of checked sessions that
   each issue of an agent affects in two equal periods around a deployment. The
@@ -43,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `agent_session_checks`: `passed`, `failed_clear`, `failed_unclear`,
   `excluded` or `not_finished`, with the time of the session and the versions
   of the check. The view `agent_checked_sessions` counts each session once, by
-  its newest result, so running the check again after a judge outage repairs
+  the check that saw the most of it and, of those, the newest, so running the
+  check again after a judge outage repairs
   the record. A failed session without a finished judge is `not_finished`,
   never `passed`. See `docs/failure_diagnosis.md`.
 
@@ -137,6 +151,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
+  `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
+  values (leaving `end_time` unset) instead of aborting exports with
+  `OverflowError`, dropping valid rows on `NaN`, or emitting `end_time <
+  start_time`. `_required_string()` and `_optional_string()` reject booleans and
+  non-finite `float`/`Decimal` scalars (including `Decimal("sNaN")`), preventing
+  malformed IDs from exporting as `"True"`/`"nan"` and preventing `NaN`
+  `error_message` or `parent_span_id` cells from marking healthy runs as errored
+  or corrupting parent links. `_row_watermark()` aligns missing/`None` (`""`),
+  `bool` (`"true"`/`"false"`), and non-finite `float`/`Decimal` (`"nan"`,
+  `"inf"`, `"-inf"`) cursor components with BigQuery
+  `COALESCE(CAST(... AS STRING), '')` output (finite floats and decimals keep
+  Python `str()`, and unsupported cursor types such as `BYTES`, `date`, or
+  `time` continue falling back to `""`), and saved watermarks stay monotonic so
+  skipped rows are not re-read or cause replays. `_path_value()` catches
+  `RecursionError`, `_load_watermark()` translates `RecursionError` to
+  `ValueError` and rejects boolean `version` values, and `_json_compatible()`
+  plus batch retry payload cloning run iteratively, encoding non-finite floats
+  in JSON payloads as strings (`"NaN"`, `"Infinity"`, `"-Infinity"`) and
+  skipping rows whose decoded payloads are nested deeper than 200 container
+  levels to avoid `RecursionError` in Python or downstream serializers. Non-UTC
+  timestamps near `datetime.min`/`datetime.max` that overflow
+  `.astimezone(timezone.utc)` return `None` in `_as_datetime()`, raise
+  `ValueError` in `ExportConfig`, and exit with a CLI parameter error.
+  `ExportConfig` now rejects boolean and non-integral integer limits, rejects
+  boolean/non-finite `requests_per_second` (also validated via CLI) and
+  `retry_backoff_seconds` (Python-API-only), storing both as validated `float`
+  values, rejects non-`datetime` `since`/`until` values such as ISO strings and `date`
+  objects, and normalizes naive/aware `since`/`until` datetimes to UTC before
+  comparison.
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
 - **The batch LLM judge says why a session was left unscored (#1201)** — On
   the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
   now gives the feedback "Invalid judge score for <criterion>: expected a
@@ -163,6 +216,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   criterion is now checked against its own threshold, so one that passed no
   longer gets a FAIL line next to the criterion that failed, and a failing
   one shows `threshold=...`.
+- **Structured answers with infinity or NaN are written as valid JSON (#631)**
+  — When the SDK writes a dict or list answer as text for `final_response`, a
+  bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
+  `null`, because strict JSON readers reject the bare constants. The same goes
+  for `replay_session()` when the whole content of an `LLM_RESPONSE` row is a
+  list. Loaded content keeps its numbers. When `final_response` picks a row's
+  `text_summary`, it still returns that text as it is.
+
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
@@ -170,8 +231,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the raw newline and decoding stopped there instead of at the cut.
   `_parse_json_from_text` now reads through raw control characters when
   checking whether an array was cut off, so these replies return `None` too.
-  A complete array with a raw newline is read as before. A fenced reply after
-  prose also no longer decodes each failed bracket twice.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
 - **`Client.evaluate` reads the most recent sessions (#55)** — with more
   sessions than `limit` (100 by default), the `SystemEvaluator` query and the
   `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an

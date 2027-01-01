@@ -262,3 +262,61 @@ def test_export_package_exposes_stable_public_surface() -> None:
   assert ExportStats.__name__ == "ExportStats"
   assert FieldMapping.__name__ == "FieldMapping"
   assert DroppedRow.__name__ == "DroppedRow"
+
+
+@pytest.mark.parametrize(
+    ("rps", "expected_messages"),
+    [
+        ("nan", ("Invalid value", "Error: requests_per_second")),
+        ("inf", ("Error: requests_per_second",)),
+        ("-inf", ("Invalid value",)),
+    ],
+)
+def test_langsmith_export_rejects_non_finite_requests_per_second(
+    rps: str, expected_messages: tuple[str, ...]
+) -> None:
+  with patch("bigquery_agent_analytics.export.export") as run_export:
+    result = runner.invoke(
+        app,
+        [
+            "export",
+            "langsmith",
+            "--source=project.dataset.events",
+            f"--requests-per-second={rps}",
+        ],
+    )
+
+  assert result.exit_code == 2
+  stderr = click.unstyle(result.stderr)
+  assert any(message in stderr for message in expected_messages), stderr
+  run_export.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["--since", "--until"])
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "0001-01-01T00:00:00+05:00",
+        "9999-12-31T23:59:59-05:00",
+    ],
+)
+def test_langsmith_export_rejects_utc_overflow_timestamps(
+    option: str, timestamp: str
+) -> None:
+  with patch("bigquery_agent_analytics.export.export") as run_export:
+    result = runner.invoke(
+        app,
+        [
+            "export",
+            "langsmith",
+            "--source=project.dataset.events",
+            f"{option}={timestamp}",
+        ],
+    )
+
+  assert result.exit_code == 2
+  stderr = click.unstyle(result.stderr)
+  assert "Invalid value" in stderr
+  assert option in stderr
+  assert "out of range for UTC conversion" in stderr
+  run_export.assert_not_called()
