@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from decimal import Decimal
 from decimal import InvalidOperation
+import io
 import json
 import re
 import string
@@ -53,20 +54,48 @@ _AMOUNT = re.compile(
     r"(?:[1-9][0-9]{0,2}(?:[,\n][0-9]{3})+(?![0-9])|[0-9]+)"
     r"(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
-_STRING_PREFIX = re.compile(r"(?:^|[\s([{,:=])(?:[rfbu]|[fb]r|r[bf])$")
-# Quotes that can open and close each other, as in “total” or „total“.
-_QUOTES = ('"“”„‟', "'‘’‚‛", "«»", "‹›")
-# Characters beside the opening and closing quotes of a complete string.
-_BEFORE_OPENING = re.compile(r"(?:^|[\s([{,:;=|<>+*/-])$")
+_QUOTE = re.compile("[\"'`“”„‟‘’‚‛«»‹›]")
+# The quotes that can close each opening quote, as in “total” or „total“.
+_CLOSING = {
+    '"': '"',
+    "'": "'",
+    "`": "`",
+    "“": "”",
+    "„": "“”",
+    "‘": "’",
+    "‚": "‘’",
+    "«": "»",
+    "‹": "›",
+}
+# Text beside the opening and closing quotes of a complete string. A string
+# prefix such as r or fr can come before the opening quote.
+_BEFORE_OPENING = re.compile(
+    r"(?:^|[\s([{,:;=|<>+*/-])(?:[bfru]|[bf]r|r[bf])?$"
+)
 _AFTER_OPENING = re.compile(r"[^\s,.:;!?)\]}|=<>+*-]|\.[0-9]")
 _AFTER_CLOSING = re.compile(r"[\s,.:;!?)\]}|\"']|$")
 _QUOTED_FRACTION = re.compile(
-    r"\.[0-9][0-9.,]*(?:e[+-]?[0-9]+)?(?: ?(?:%|[^\W\d_]+))?"
+    r"\.[0-9]+(?:,[0-9]{3})*(?:e[+-]?[0-9]+)?(?: ?(?:%|[^\W\d_]+))?"
 )
-_APOSTROPHE = re.compile(r"(?<=[^\W_])['’](?=[^\W\d_])")
+# A word that can also be the prefix of the next string, as in r".75".
+_SHORT_WORD = re.compile(r"(?<!\w)[a-z]{1,2}$")
+# An apostrophe in a contraction or after a single letter, as in didn't or
+# O'Brien. Any other quote can delimit a string, as in r'total' or IN'total'.
+_APOSTROPHE = re.compile(
+    r"(?<=[^\W\d_])(?<!\b[befnrtux])(?<!\b[bft]r)(?<!\br[bft])['’]"
+    r"(?:(?<=\b\w.)(?=[^\W\d_])|(?=(?:[dmst]|ll|re|ve)\b))"
+)
+# An apostrophe before a space cannot open a string, as in the users' files.
+_TRAILING_APOSTROPHE = re.compile(r"['’](?=\s)")
 # The digits of a fraction right before the next field, as in .75,100.
 _FRACTION_FIELD = re.compile(r"(?:^|[^0-9.])\.([1-9][0-9]{0,2})[,\n]\Z")
 _JOINED = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9-]|_")
+# An amount that does not continue an identifier, range, or date.
+_SEPARATE_AMOUNT = re.compile(
+    rf"(?<![a-z0-9_])(?<![0-9][-/:])(?:{_AMOUNT.pattern})"
+)
+# A cell after other words that the next cell can continue, as in "Total €5".
+_AMOUNT_IN_PROSE = re.compile(r"\s\S*[0-9]\Z")
 _DATE_OR_TIME = re.compile(
     # A comma can precede a time or separate digits in a ratio (1,000:1).
     r"(?<![0-9.:/-])(?!(?<=,)[0-9]{3}[:/-])"
@@ -233,8 +262,19 @@ def _literals(
     numbers.add(token)
     return float(token)
 
+  def parse_object(pairs: list[tuple[str, object]]) -> dict[str, list[object]]:
+    # Keep every value of a repeated key.
+    fields: dict[str, list[object]] = {}
+    for key, value in pairs:
+      fields.setdefault(key, []).append(value)
+    return fields
+
   try:
-    pending = [json.loads(text, parse_float=parse_float)]
+    pending = [
+        json.loads(
+            text, parse_float=parse_float, object_pairs_hook=parse_object
+        )
+    ]
   except (ValueError, RecursionError):
     if "\n" not in text:
       yield text, True
@@ -297,13 +337,21 @@ def _forms(value: str) -> set[str]:
   } - {""}
 
 
-def _unescaped(text: str) -> list[str]:
-  """Return the text and each layer of JSON escapes removed from it."""
+def _unescaped(text: str, *, quotes: bool = True) -> list[str]:
+  """Return the text and each layer of JSON escapes removed from it.
+
+  Without ``quotes``, an escaped quote keeps a backslash.
+  """
+
+  def decode(match: re.Match[str]) -> str:
+    plain = json.loads(f'"{match[0]}"')
+    return plain if quotes else _QUOTE.sub(r"\\\g<0>", plain)
+
   layers = [text]
   # A fragment can cut through an embedded JSON string. Decode each
   # layer up to the same nesting limit as complete JSON documents.
   while len(layers) <= _EMBEDDED_JSON_DEPTH + 1:
-    plain = _JSON_ESCAPES.sub(lambda m: json.loads(f'"{m[0]}"'), layers[-1])
+    plain = _JSON_ESCAPES.sub(decode, layers[-1])
     if plain == layers[-1]:
       break
     layers.append(plain)
@@ -314,15 +362,20 @@ def _candidate_forms(
     text: str, *, identifier: bool
 ) -> Iterator[tuple[str, bool]]:
   """Yield each form of the text and whether to read amounts from it."""
-  for literal, _ in _literals(text):
+  for literal, readable in _literals(text):
     # Read amounts after decoding. The n in "\\n.75" is not a label.
     *escaped, plain = _unescaped(literal)
     for layer in escaped:
       yield _normalized_quote(layer).casefold(), False
-    yield _normalized_quote(plain).casefold(), True
-    if not identifier:
-      for cell in {cell for row in _csv_rows(plain) for cell in row}:
-        yield cell, True
+    yield _normalized_quote(plain).casefold(), readable
+    if identifier or not readable:
+      continue
+    # An escaped quote can also be a character inside a longer string.
+    quoted = _unescaped(literal, quotes=False)[-1]
+    if quoted != plain:
+      yield _normalized_quote(quoted).casefold(), True
+    for cell in {cell for row in _csv_rows(plain) for cell in row}:
+      yield cell, True
 
 
 def _numbers(text: str) -> Iterator[Decimal]:
@@ -343,18 +396,14 @@ def _numbers(text: str) -> Iterator[Decimal]:
 def _is_quoted(text: str, start: int, end: int) -> bool:
   """Return whether the quotes sit where a string opens and closes."""
   return bool(
-      unicodedata.category(text[start]) != "Pf"
-      and (
-          _BEFORE_OPENING.search(text, max(0, start - 1), start)
-          or _STRING_PREFIX.search(text, max(0, start - 3), start)
-      )
+      _BEFORE_OPENING.search(text, max(0, start - 3), start)
       and _AFTER_OPENING.match(text, start + 1)
-      and not text[end - 1].isspace()
+      and not re.match(r"[\s\\]", text[end - 1])
       and _AFTER_CLOSING.match(text, end + 1)
   )
 
 
-def _quote_readings(text: str, family: str) -> dict[int, tuple[str, ...]]:
+def _quote_readings(text: str) -> dict[int, tuple[str, ...]]:
   """Map each quote with a clear role to the reading of a dot after it.
 
   A quote before .500 can close a label or open a fraction. An inch mark,
@@ -363,21 +412,35 @@ def _quote_readings(text: str, family: str) -> dict[int, tuple[str, ...]]:
   """
   readings: dict[int, tuple[str, ...]] = {}
   for cell in re.finditer(r"[^\n]+", text):
-    quotes = [i for i in range(*cell.span()) if text[i] in family]
-    pairs = list(zip(quotes[::2], quotes[1::2]))
-    if len(quotes) % 2 or not all(_is_quoted(text, *pair) for pair in pairs):
+    pairs = []
+    opened: list[int] = []
+    unclear: set[str] = set()
+    for quote in _QUOTE.finditer(text, *cell.span()):
+      end = quote.start()
+      if opened and quote[0] in _CLOSING.get(text[opened[-1]], ""):
+        pairs.append((opened.pop(), end))
+      elif not opened and _TRAILING_APOSTROPHE.match(text, end):
+        unclear.update("'‘‚’")
+      else:
+        opened.append(end)
+    if opened or not all(_is_quoted(text, *pair) for pair in pairs):
       continue
     for start, end in pairs:
-      content = text[start + 1 : end]
-      if _QUOTED_FRACTION.fullmatch(content):
+      if text[end] in unclear:
+        continue
+      first, last = text[start + 1], text[end - 1]
+      if _QUOTED_FRACTION.fullmatch(text, start + 1, end):
         readings[start] = (".",)
-      last = content[-1:] or " "
-      # The last quote in "pipe 6" or 'the users' can also be a mark inside
-      # a longer string, so the quotes after it are not clear.
-      if last.isnumeric() or ("'" in family and last.isalnum()):
-        break
+      # A quote in "pipe 6", 'the users', or 'em can also be a mark inside
+      # a longer string, so a later quote might close that string instead.
+      if (
+          last.isnumeric()
+          or (text[end] in "'’" and last.isalnum())
+          or (text[start] == "'" and first.isalnum())
+      ):
+        unclear.update(text[start] + _CLOSING[text[start]])
       # A string prefix such as r or fr can also introduce a fraction.
-      if _ends_label(last) and not _STRING_PREFIX.search(content[-3:]):
+      elif _ends_label(last) and not _SHORT_WORD.search(text, end - 2, end):
         readings[end] = ("",)
   return readings
 
@@ -398,12 +461,11 @@ def _decimal_prefixes(
     return ("",)
   prefix = text[start - 2] if start > 1 else " "
   category = unicodedata.category(prefix)
-  if prefix in "'\"`" or category in ("Pi", "Pf"):
-    family = next((q for q in _QUOTES if prefix in q), prefix)
-    if family not in quotes:
-      quotes[family] = _quote_readings(text, family)
+  if _QUOTE.match(prefix) or category in ("Pi", "Pf"):
+    if text not in quotes:
+      quotes[text] = _quote_readings(text)
     # Check both readings unless the quotes settle it.
-    return quotes[family].get(start - 2, (".", ""))
+    return quotes[text].get(start - 2, (".", ""))
   if _ends_label(prefix) or prefix in "._" or text.endswith(". . .", 0, start):
     return ("",)
   if category in ("Sc", "So") or (category == "Po" and prefix not in ".,:;"):
@@ -464,12 +526,21 @@ def _amounts(
       continue
     # The next cell of a row does not change how this one is read.
     prefixes = _decimal_prefixes(text, start, token.partition("\n")[0], quotes)
+    before = _FRACTION_FIELD.search(text, max(0, start - 6), start)
+    fraction = before[1] if private and before else ""
     if len(fields) > 1:
       if "" in prefixes:
         row = "\n" in token
+        # A word after 101,500 does not make it one amount, but 000 is not
+        # a field, so 5,000 never yields 5.
+        parts = re.split("\n" if row else r",(?!000)", token)
         if private and _JOINED.match(text, pos):
           # The last field may start a range, as in 1,500,100-200.
-          token = token[: -len(fields[-1]) - 1]
+          trim = len(fields[-1]) + 1
+          token = token[:-trim]
+          cell = parts.pop()[:-trim]
+          if "," in cell:
+            parts.append(cell)
         group = _group_spelling(token.replace("\n", ","))
         if "," in group and "\n" not in token:
           yield group, ""
@@ -477,12 +548,12 @@ def _amounts(
           # The dot can end a label, so 500,100 is evidence of this 500.
           group = ""
         if row or split:
-          # A word after 101,500 does not make it one amount, but 000
-          # is not a field, so 5,000 never yields 5.
-          for field in re.split("\n" if row else r",(?!000)", token):
+          for i, field in enumerate(parts):
             if "," not in field:
+              # In .75,500,600 the 500 reads as 75,500, as it does in .75,500.
+              first = fraction and i == 0 and len(field) == 3
               for number in _numbers(field):
-                yield number, group
+                yield number, f"{fraction},{field}" if first else group
             elif row:
               yield _group_spelling(field), ""
         if "." not in prefixes:
@@ -497,10 +568,9 @@ def _amounts(
       spelling = prefix + token
       if spelling.isdigit() and spelling.startswith("0") and len(spelling) > 1:
         continue
-      fraction = _FRACTION_FIELD.search(text, max(0, start - 6), start)
       group = ""
-      if private and fraction and len(token.partition(".")[0]) == 3:
-        group = f"{fraction[1]},{_group_spelling(token)}"
+      if fraction and len(token.partition(".")[0]) == 3:
+        group = f"{fraction},{_group_spelling(token)}"
       try:
         amount = Decimal(spelling)
         yield amount if amount.is_finite() else spelling, group
@@ -508,24 +578,44 @@ def _amounts(
         yield spelling, ""
 
 
+def _has_spaced_header(text: str) -> bool:
+  """Whether the first line can be a header or prose, as in Paris, France."""
+  return bool(re.match(r"[^\r\n]*[^\S\r\n]", text))
+
+
+def _join_prose(row: list[str]) -> list[str]:
+  """Rejoin an amount in prose, as in "Total €5,000" below Paris, France."""
+  cells = row[:1]
+  for cell in row[1:]:
+    if re.match(r"000(?![0-9A-Za-z_])", cell) and _AMOUNT_IN_PROSE.search(
+        cells[-1]
+    ):
+      cells[-1] += f",{cell}"
+    else:
+      cells.append(cell)
+  return cells
+
+
 def _csv_rows(text: str) -> list[list[str]]:
   """Return the cells of each row when the header identifies columns."""
-  lines = text.splitlines(keepends=True)
-  if len(lines) < 2 or "," not in text:
+  text = text.removeprefix("\ufeff")
+  if not re.search(r"[\r\n]", text) or "," not in text:
     return []
+  spaced = _has_spaced_header(text)
   try:
-    rows = csv.reader(lines)
+    # Other line separators, such as U+2028, belong to the cell.
+    rows = csv.reader(io.StringIO(text, newline=""), skipinitialspace=spaced)
     header = next(rows)
-    if len(header) < 2 or not all(key.isidentifier() for key in header):
+    if len(header) < 2 or not all(key.strip().isidentifier() for key in header):
       return []
-    return [
-        [
-            _normalized_quote(cell).casefold()
-            # Keep an irregular row together if the header cannot separate it.
-            for cell in (row if len(row) == len(header) else [",".join(row)])
-        ]
-        for row in rows
-    ]
+    table = []
+    for row in rows:
+      cells = _join_prose(row) if spaced else row
+      # Keep an irregular row together if the header cannot separate it.
+      if len(header) not in (len(row), len(cells)):
+        cells = [",".join(row)]
+      table.append([_normalized_quote(cell).casefold() for cell in cells])
+    return table
   except csv.Error:
     # Fall back to checking the complete text.
     return []
@@ -546,8 +636,10 @@ def _add_amounts(
     amounts: dict[Decimal | str, set[str]],
 ) -> None:
   """Add the private amounts in each CSV cell, or in the complete text."""
+  text = text.removeprefix("\ufeff")
   rows = _csv_rows(text)
-  if not rows:
+  spaced = _has_spaced_header(text)
+  if spaced or not rows:
     # "Paris, France" can be a header or prose, so read a row like
     # 101,500 below it as one amount and as two fields.
     names = re.split(r"[\r\n]", text)[0].split(",")
@@ -561,10 +653,13 @@ def _add_amounts(
     line = "\n".join(row)
     for value, group in _amounts(line, private=True, split=False):
       amounts.setdefault(value, set()).add(group)
+    if spaced:
+      # The complete text above covers the rest of the row.
+      continue
     # That row is not evidence of 1,500 mm, but it is of $1,500.
-    for match in _AMOUNT.finditer(line):
-      if "\n" in match[0]:
-        start, end = match.span()
+    for match in _SEPARATE_AMOUNT.finditer(line):
+      start, end = match.span()
+      if "\n" in match[0] and not _JOINED.match(line, end):
         while start and (
             line[start - 1] == "."
             or unicodedata.category(line[start - 1]) == "Sc"
@@ -651,7 +746,11 @@ def _withhold_repetitions(
           for part in {literal, *literal.splitlines()}:
             private.update(_forms(part))
           if readable:
-            _add_amounts(_unescaped(literal)[-1], private, numbers, amounts)
+            for plain in {
+                _unescaped(literal, quotes=quotes)[-1]
+                for quotes in (True, False)
+            }:
+              _add_amounts(plain, private, numbers, amounts)
   if not (users or private or incomplete):
     return
   grouped = {f",{n}," for n in amounts if isinstance(n, str) and "," in n}

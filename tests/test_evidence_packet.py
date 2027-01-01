@@ -685,6 +685,8 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ('low,summary\n$1,"500 mm; cap $500"', "Total 1,500"),
         ("low,high\n.5 to 1,500", "Total 1,500"),
         ("low,high\nरु.75,500", "Total 75,500"),
+        ("low,high\nरु.75,500", "Read 500,000 mm"),
+        ("day,rain,wind\n.75,500,600 mm", "Total 75,600"),
         ("day,rain\n.75,50", "Version 1.2.50"),
         ("low,high\n2026-11-15 $2,500 mm", "Due 2026-11-15 $2,500"),
         ("low,high\nMin $2,500 mm", "Observed $2,500 mm"),
@@ -730,6 +732,130 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("0.75", 'WHERE c LIKE \'%"%\' AND v = ".75"'),
         ("$500", 's.split(\'"\'); Field "key:".500'),
         ("$500", "Note \"missing ' token\" and 'key:'.500"),
+        # A quote after a letter or digit can also delimit a string.
+        ("Paid $500", "r'key:'.500'"),
+        ("Paid $500", "Field r'key:'.500'"),
+        ("Paid $500", "b'key:'.500 users'"),
+        ("Paid $500", "Value f'A+'.500' ok"),
+        ("Paid $500", "N'col='.500'"),
+        ("Paid $500", "Field br's='.500'"),
+        ("Paid $500", "Field rb's='.500'"),
+        ("Paid $500", "WHERE x IN'total:'.500'"),
+        ("Paid $500", "r’key:’.500’"),
+        ("r'key:'.500'", "Observed 500"),
+        ("0.75", "Check 'a(1)'.75'mm"),
+        ("0.75", "a='(1)'.75's"),
+        ("Check 'a(1)'.75'mm", "Expected 0.75"),
+        # An escaped quote does not end the string.
+        ("Paid $500", r"Field 'a\' key:'.500' ok"),
+        ("Paid $500", r'Field "a\" key:".500" ok'),
+        ("Paid $500", r"See `a\` key:`.500` ok"),
+        ("Paid $500", r'Field "a\u0022 key:".500" ok'),
+        ("Paid $500", r"Field '(a)\u0027 key:'.500' ok"),
+        ("Paid $500", r"See `a\u0060 key:`.500` ok"),
+        (r"Field 'a\' key:'.500' ok", "Observed 500"),
+        (r'Field "a\" key:".500" ok', "Observed 500"),
+        (r"See `a\` key:`.500` ok", "Observed 500"),
+        # Only matching quotes form a string, including nested ones.
+        ("Paid $500", 'log="„:key:“.500"'),
+        ("Paid $500", 'msg="Feld:„:key:“.500"'),
+        ("Paid $500", 'Quote “a" key:".500” ok'),
+        ("Paid $500", "Quote ‘a:' key:'.500’ ok"),
+        ('log="„:key:“.500"', "Observed 500"),
+        ('msg="Feld:„:key:“.500"', "Observed 500"),
+        ('Quote “a" key:".500” ok', "Observed 500"),
+        ("Quote ‘a:' key:'.500’ ok", "Observed 500"),
+        # A leading apostrophe or a cut string can shift the pairs.
+        ("Paid $500", "In the '80s, x=':key:'.500' wide"),
+        ("Paid $500", "In the ‘80s, x=’:key:’.500’ wide"),
+        ("Paid $500", """c LIKE ' "%' AND x=":key:".500,6" wide"""),
+        ("Paid $500", 'key:".500,6" wide'),
+        ("0.75", """c LIKE ' "%' AND x>r".75 "/2 OR d LIKE 'x"'"""),
+        ("0.75", """c LIKE ' "%' AND (x)".75 "/2 OR d LIKE 'x"'"""),
+        ("0.75", '"% AND x>n".75'),
+        ("0.75", '"% AND x>fr".75'),
+        ("$500", "Note '$5 users' report, key:'.500' ok"),
+        ("$500", "‚the users’ x=‘.500’ ok"),
+        ("$500", "a' key:'.500' ok"),
+        ("$500", "a’ key:‘.500’ ok"),
+        ("$500", """Say "a' x=":key:".500" ok"""),
+        ("$500", "„pipe 6” wide, len:“.500” ok"),
+        # The marks in these pairs can also be inches, feet or apostrophes.
+        ("0.5", "“pipe 6” and “label”.500"),
+        ("0.5", "„pipe 6“ and „label“.500"),
+        ("0.5", "«pipe 6» and «label».500"),
+        ("$500", "“pipe 6” wide, “.500” ok"),
+        ("$500", "“pipe 6” wide, „.500“ ok"),
+        ("$500", "„pipe 6“ wide, „.500“ ok"),
+        ("$500", "‹pipe 6› ‹.500›"),
+        ("$500", "‘the users’ total: ‘.500’"),
+        ("$500", "‚the users’ x=‚.500’ ok"),
+        ("$500", "the users' x=‚.500’ ok"),
+        ("$500", "‘80s’ x=‘.500’"),
+        ("75 mm", "Compare ‘a’ and ‘.75’"),
+        ("“pipe 6” and “label”.500", "Expected 0.5"),
+        ("‘the users’ total: ‘.500’", "Observed 500"),
+        # Any quote can be escaped.
+        ("$500", r"Field ‘a\u2019 key:‘.500’ ok"),
+        ("$500", r"Field “a\u201d key:“.500” ok"),
+        (r"Field ‘a\u2019 key:‘.500’ ok", "Observed 500"),
+        ("In the '80s, x=':key:'.500' wide", "Observed 500"),
+        ("""c LIKE ' "%' AND x=":key:".500,6" wide""", "Observed 500"),
+        ('key:".500,6" wide', "Observed 500"),
+        ("""c LIKE ' "%' AND x>r".75 "/2 OR d LIKE 'x"'""", "Expected 0.75"),
+        # A range leaves the groups before it in the same cell.
+        ('a,b\n1,"200,300,400-500"', "Paid 200,300"),
+        ('a,b\n1,"200,300,400-500"', "Paid 200,300,400"),
+        ('id,budget\n1,"500,000,000-600,000,000"', "Paid 500,000"),
+        ('id,budget\n1,"500,000,000-600,000,000"', "Paid 500,000,000"),
+        ('id,budget\n$1,"200,300,400-500"', "Total 1,200,300"),
+        ('a,b\n1,"100,000,200-300"', "Paid 100,000"),
+        ('a,b\n1,"100,000,200-300"', "Paid 100,000,200"),
+        *(
+            (f'id,budget\n1,"200,300,400{end}"', "Paid 200,300")
+            for end in ("/500", ":500", "_id", "a1")
+        ),
+        # A header with spaces can still separate a field from its 000.
+        ("order_id, amount\n101,000", "Order ID 101"),
+        ("order_id, amount\n101,000", "Total 101,000"),
+        ("store_id, delta\n42,000.50", "Store 42"),
+        ("store_id, delta\n42,000.50", "Delta 0.5"),
+        ("city, order_id, amount\nNew York,101,000", "Order ID 101"),
+        ("order_id , amount\n101,000", "Order ID 101"),
+        ('"order_id", "amount"\n101,000', "Order ID 101"),
+        ("$101", "order_id, amount\n101,000"),
+        # An amount in another cell does not change how the row is split.
+        ('order_id, amount, note\n101,000,"Total 5,000"', "Order ID 101"),
+        ("order_id, amount, note\n101,000,Total 5,000", "Order ID 101"),
+        ('store_id, delta, note\n42,000.50,"Paid $5,000"', "Store 42"),
+        ('store_id, delta, note\n42,000.50,"Paid $5,000"', "Delta 0.5"),
+        ('note, order_id, amount\n"Total 5,000",101,000', "Order ID 101"),
+        ('a, b, c, d\n101,000,"Total 1,500",000', "Order ID 101"),
+        ('a, b, c, d\n101,000,"Total 5,000",000', "Order ID 101"),
+        ('a, b, c, d\n"Paid $5,000",000,101,000', "Order ID 101"),
+        ('store_id, delta, note, code\n42,000.50,"x 1,2",000', "Store 42"),
+        ('store_id, delta, note, code\n42,000.50,"x 1,2",000', "Delta 0.5"),
+        ("item, code\nPart 5,000a", "Step 5 failed"),
+        # A quoted header or a byte order mark does not hide the columns.
+        ('"order_id", amount\n101,500.25', "Paid 500.250"),
+        ('"order_id", amount\n101,500.25', "Order ID 101"),
+        ('\ufeff"order_id", amount\n101,500.25', "Paid 500.250"),
+        ('\ufeff"order_id", amount\n101,500.25', "Order ID 101"),
+        ("\ufefforder_id,amount\n101,000", "Order ID 101"),
+        ("\ufeffstore_id, delta\n42,000.50", "Store 42"),
+        ("\ufeffstore_id, delta\n42,000.50", "Delta 0.5"),
+        ('say "hi"', '\ufeffnote,code\n"say ""hi""",1'),
+        (
+            'order_id,address,amount\n1,"Building A\u2028Suite 101",500.25',
+            "Paid 500.25",
+        ),
+        # A quote after a space or backslash does not join the cells.
+        ('item,length\nx, "5 pipe\ny,500', "Version 1.2.500"),
+        ('low,high\n\\"500\\",x', "Version 1.2.500"),
+        ("day,note\n1,foo\u2028Paid $5,000", "Total 5,000.00"),
+        # A repeated key does not replace the earlier value.
+        ("$500", '{"a": "500", "a": "0"}'),
+        ('{"a": "$500 mm", "a": "x"}', "Read 500.0"),
         # Each CSV cell has its own quotes and its own first number.
         ("item,length\nkey:'.500,100'", "Paid $500"),
         ("item,length\nkey:'.500,100'", "row 500,100 ok"),
@@ -871,6 +997,21 @@ def test_private_amount_after_punctuation(reference, quote):
         ('x>".05"', "Read 0.05", "Check 5 values"),
         (1234567, "Total 1234567", "Total 1,234,567"),
         ("75 mm", "Read 75.0 mm", "Didn't show '.75'"),
+        ("75 mm", "Read 75.0 mm", "Didn’t show ‘.75’"),
+        ("75 mm", "Read 75.0 mm", "O'Brien said '.75'"),
+        ("They're at '.75'", "Expected 0.75", "Check 75 rows"),
+        ("75 mm", "Read 75.0 mm", "Check „note“ vs „.75“"),
+        ("75 mm", "Read 75.0 mm", 'Check users\' score ".75"'),
+        ("75 mm", "Read 75.0 mm", 'Cut a 6\' pipe at ".75"'),
+        ("75 mm", "Read 75.0 mm", "Returned r'.75'"),
+        ("75000 mm", "Read 75e3 mm", 'Rate ".75e3" ok'),
+        ("75 mm", "Read 75.0 mm", """log='x=".75"'"""),
+        ("75 mm", "Read 75.0 mm", """The 'note' has ".75" in it"""),
+        # Amounts in JSON come from its values, not from the raw text.
+        ("75 mm", "Read 75.0 mm", r'{"a": "say \"hi\"", "b": ".75"}'),
+        ("75 mm", "Read 75.0 mm", r'{"msg": "\".75\""}'),
+        ("Paid 1,500", "Total 1,500", "[1,500]"),
+        ("0.50", "Expected .5", r'{"msg": "Feld \u201etotal\u201c.500"}'),
         ("0.50", "Expected .5", 'Field "कुल रु".500'),
         ("0.50", "Expected .5", 'कुल "रु".500'),
         ("0.50", "Expected .5", "Paid ₨.5,500 USD"),
@@ -885,11 +1026,44 @@ def test_private_amount_after_punctuation(reference, quote):
             "Read 500.0 mm",
             "Total 1,500 mm",
         ),
+        # Cells that continue an identifier, date, or range stay separate.
+        ("sku,code\nid_1,000 USD", "Code id_1,000 USD", "Total 1,000"),
+        ("sku,length\nid_12,000 mm", "Code id_12,000 mm", "Total 2,000"),
+        ("sku,length\nab1,000 mm", "Code ab1,000 mm", "Total 1,000"),
+        ("sku,range\nid_1,500-600", "Range id_1,500-600", "Total 1,500"),
+        ("low,range\n$1,000-600", "Range $1,000-600", "Paid $1,000"),
+        (
+            "date,length\n2026-11-15,000 mm",
+            "Due 2026-11-15,000 mm",
+            "Total 15,000",
+        ),
+        (
+            "date,range\n2026-11-15,500-600",
+            "Due 2026-11-15,500-600",
+            "Total 15,500",
+        ),
+        # Other line separators do not end a CSV row or a JSON record.
+        *(
+            (f"day,note\n1,foo{sep}Paid $5,000", "Total 5,000", "Read 5 files")
+            for sep in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        ),
+        (
+            '{"csv":"low,high\\n$1,500 mm","note":"wet\u2028day"}\n{"id":"A"}',
+            "Read 500.0 mm",
+            "Total 1,500 mm",
+        ),
         ('"day,rain\\n.75,500"', "Read 500.0", "Total 75,500"),
         ('"low,high\\n$1,500 mm"', "Read 500.0 mm", "Total 1,500 mm"),
         ("day,rain\n-.75,500", "Read 500.0", "Total 75,500"),
         ("day,rain\nRate .75,500", "Read 500.0", "Total 75,500"),
+        ("day,rain\n.75,500", "Observed 500", "Read 500,000 mm"),
+        ("day,rain,wind\n.75,500,600", "Observed 500", "Total 75,500"),
+        ("day,rain,wind\n.75,500,600 mm", "Total 500,600", "Total 75,500"),
+        ("Paris, France\n.75,500,600", "Observed 500", "Total 75,500"),
+        ("\ufeffParis, France\n.75,500,600", "Observed 500", "Total 75,500"),
         ("low, high\n$2,500,000", "Total 2,500,000", "Total 1,500,000"),
+        ("low, high\n75,100", "Read 75.0 mm", "Rate .75"),
+        ('a,b\n1,"500,000-600,000"', "Observed 1.0", "Observed 500"),
         ("75 mm", "Read 75.0 mm", '{"note": "", "rate": ".75"}'),
         ("75 mm", "Read 75.0 mm", """{"sql": "WHERE x = '.75'"}"""),
         ("0.50", "Expected .5", "Feld „total“.500"),
@@ -903,6 +1077,25 @@ def test_private_amount_after_punctuation(reference, quote):
         ("Paid 75,500", "Total 75,500", '{"csv": "day,rain\\n.75,500"}'),
         ("$75", "Paid 75.0", '{"note": "ok\\n.75"}'),
         ("Paris, France\nTotal €5,000.00", "Read 5,000 mm", "Step 5 failed"),
+        (
+            "\ufeffParis, France\nTotal €5,000.00",
+            "Read 5,000 mm",
+            "Step 5 failed",
+        ),
+        (
+            "order_id, amount, note\n101,000,Total 5,000",
+            "Read 5,000 mm",
+            "Step 5 failed",
+        ),
+        # The 000 before a range is not a field either.
+        (
+            "Paris, France\nRange 1,000-2,500",
+            "Range 1,000-2,500",
+            "Step 1 failed",
+        ),
+        ("Paris, France\n1,000-2,000", "Paid 1,000-2,000", "Step 1 failed"),
+        ("Paris, France\n1,500,000-2,000", "Paid 1,500,000", "Read 500.0 mm"),
+        ("Paris, France\n1,500,100-200", "Read 500.0 mm", "Check 100 rows"),
         (
             "Hello, world\nMeasured 5,000.00 mm",
             "Read 5,000 mm",
@@ -933,9 +1126,9 @@ def test_long_text_with_many_quotes_is_scanned_once(monkeypatch):
   scans = []
   readings = evidence_packet._quote_readings
 
-  def scan(text, family):
-    scans.append(family)
-    return readings(text, family)
+  def scan(text):
+    scans.append(text)
+    return readings(text)
 
   monkeypatch.setattr(evidence_packet, "_quote_readings", scan)
   steps = '".75",100 ' * 5000
