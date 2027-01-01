@@ -15,11 +15,15 @@
 """Tests for skill_evolution_job hooks + orchestrator (no GCP, no ADK)."""
 
 import asyncio
+import importlib.metadata
 import json
 import os
 import sys
 import textwrap
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
 import pytest
 
 _REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
@@ -502,3 +506,86 @@ def test_agent_default_model_is_not_retired():
       """
   )
   assert defaults["agent.MODEL_ID"] == _RETIREMENT_SAFE_MODEL
+
+
+def test_requirements_pin_patched_google_adk_and_compatible_genai():
+  req_path = os.path.join(_JOB_DIR, "requirements.txt")
+  reqs = {}
+  with open(req_path, encoding="utf-8") as f:
+    for raw_line in f:
+      line = raw_line.split("#", 1)[0].strip()
+      if not line:
+        continue
+      req = Requirement(line)
+      name = canonicalize_name(req.name)
+      assert name not in reqs, f"duplicate requirement for {name}"
+      reqs[name] = req.specifier
+
+  assert "google-adk" in reqs
+  assert "google-genai" in reqs
+  adk_spec = reqs["google-adk"]
+  genai_spec = reqs["google-genai"]
+
+  for excluded in (
+      "1.32.0",
+      "1.40.0",
+      "2.0.0",
+      "2.4.9",
+      "2.12.0",
+      "2.17.0",
+      "3.0.0",
+  ):
+    assert Version(excluded) not in adk_spec, excluded
+  assert Version("2.17.1") in adk_spec
+
+  for excluded in ("1.73.0", "1.99.0", "2.9.0", "2.33.0", "4.0.0"):
+    assert Version(excluded) not in genai_spec, excluded
+  for included in ("2.34.0", "3.12.0"):
+    assert Version(included) in genai_spec, included
+
+  try:
+    installed_adk = Version(importlib.metadata.version("google-adk"))
+  except importlib.metadata.PackageNotFoundError:
+    return
+  if installed_adk not in adk_spec:
+    return
+
+  installed_genai = Version(importlib.metadata.version("google-genai"))
+  assert installed_genai in genai_spec
+  for raw_dep in importlib.metadata.requires("google-adk") or ():
+    dep = Requirement(raw_dep)
+    if dep.marker is not None and not dep.marker.evaluate({"extra": ""}):
+      continue
+    if canonicalize_name(dep.name) == "google-genai":
+      assert installed_genai in dep.specifier, (
+          f"installed google-genai {installed_genai} does not satisfy"
+          f" google-adk requirement {dep}"
+      )
+
+
+def test_agent_app_and_runner_construct_with_installed_adk():
+  pytest.importorskip("google.adk")
+  probe = """
+      import asyncio, json
+      from google.adk.runners import Runner
+      from google.adk.sessions.in_memory_session_service import (
+          InMemorySessionService,
+      )
+      from skill_evolution_job import agent
+
+      runner = Runner(
+          app=agent.app,
+          session_service=InMemorySessionService(),
+          auto_create_session=True,
+      )
+      tools = asyncio.run(agent.root_agent.canonical_tools())
+      print(json.dumps({
+          "app_name": runner.app_name,
+          "raw_count": len(agent.root_agent.tools),
+          "tool_names": [t.name for t in tools],
+      }))
+      """
+  info = _defaults_in_clean_env(probe)
+  assert info["app_name"] == "skill_evolution_agent"
+  assert info["raw_count"] == len(info["tool_names"]) > 0
+  assert all(info["tool_names"])
