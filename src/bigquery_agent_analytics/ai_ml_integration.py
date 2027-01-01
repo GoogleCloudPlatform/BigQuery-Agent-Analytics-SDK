@@ -1771,6 +1771,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       )
     GROUP BY session_id
     HAVING LENGTH(trace_text) > 10
+    ORDER BY MAX(timestamp) DESC, session_id
     LIMIT @limit
   ),
   session_traces AS (
