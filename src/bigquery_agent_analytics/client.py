@@ -92,6 +92,10 @@ from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
+from .evaluators import _JUDGE_CREDENTIAL_EVENTS
+from .evaluators import _JUDGE_CUT_MARKER
+from .evaluators import _JUDGE_MAX_JSON_CHARS
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
 from .evaluators import _parse_json_from_text
 from .evaluators import _render_ai_generate_judge_query as render_ai_generate_judge_query
@@ -131,7 +135,6 @@ from .system_evaluator import SystemEvaluator
 from .trace import _is_unaddressable_label_key
 from .trace import _jsonpath_member_segment
 from .trace import _row_event_type
-from .trace import _unwrap_text_field
 from .trace import AmbiguousSessionError
 from .trace import ResolvedTraceSelector
 from .trace import Span
@@ -845,18 +848,47 @@ class ErrorHistoryResult:
 def _judge_event_text(span: Span) -> str:
   """One span's text in the Gemini API judge's transcript.
 
-  Reads the content the way the BigQuery judges' SQL does, so a tool event
-  keeps its arguments and result. ``Span.summary`` is for display: it is
+  The same rule as ``evaluators._JUDGE_EVENT_TEXT_SQL``, so a tool event keeps
+  its arguments, result and error. ``Span.summary`` is for display: it is
   empty for a tool event and cuts everything at 120 characters. It is only
-  the fallback, for content that has none of the fields below.
+  the fallback, for content that has none of the fields the SQL reads.
   """
+  content = dict(span.content) if isinstance(span.content, Mapping) else {}
+  tool = _trace_content_text({"tool": content.get("tool")})
+  if span.event_type in _JUDGE_CREDENTIAL_EVENTS:
+    return tool
+
+  response = content.get("response")
+  text = _trace_content_text({"text_summary": content.get("text_summary")})
+  if not text and isinstance(response, (Mapping, list)):
+    text = _judge_json(response)
+  elif not text:
+    text = _trace_content_text({"response": response})
+  if not text:
+    text = _trace_content_text({"artifacts": content.get("artifacts")})
+  if not text and tool:
+    text = _judge_json(content)
+  if not text and not span.error_message:
+    summary = span.summary
+    text = summary if isinstance(summary, str) else ""
   if span.error_message:
-    return span.error_message
-  content = span.content if isinstance(span.content, Mapping) else {}
-  text = _trace_content_text({**content, "tool": None})
-  if not text and content.get("tool") is not None:
-    text = json.dumps(content, ensure_ascii=False, default=str)
-  return _unwrap_text_field(text) or span.summary
+    text = f"{text} error: {span.error_message}"
+  return text.lstrip()
+
+
+def _judge_json(value: Any) -> str:
+  """*value* as the compact JSON BigQuery writes, cut to the judge's limit."""
+  text = json.dumps(
+      value,
+      ensure_ascii=False,
+      separators=(",", ":"),
+      default=lambda v: dict(v) if isinstance(v, Mapping) else str(v),
+  )
+  return _judge_cut(text, _JUDGE_MAX_JSON_CHARS)
+
+
+def _judge_cut(text: str, limit: int) -> str:
+  return text if len(text) <= limit else text[:limit] + _JUDGE_CUT_MARKER
 
 
 def _judge_score(value: Any) -> Optional[float]:
@@ -3465,7 +3497,7 @@ class Client:
       trace_lines = []
       for span in trace.spans:
         trace_lines.append(f"{span.event_type}: {_judge_event_text(span)}")
-      trace_text = "\n".join(trace_lines)
+      trace_text = _judge_cut("\n".join(trace_lines), _JUDGE_MAX_TRACE_CHARS)
       final = trace.final_response or ""
 
       return await evaluator.evaluate_session(

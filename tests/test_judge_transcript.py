@@ -28,6 +28,7 @@ from datetime import timezone
 import json
 import re
 import sqlite3
+from types import MappingProxyType
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,49 +41,159 @@ from bigquery_agent_analytics.trace import Trace
 
 _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _QUESTION = "What does order 1042 cost, and when will it arrive? " * 4
-_EVENTS = [
-    ("USER_MESSAGE_RECEIVED", {"text_summary": _QUESTION}),
-    ("LLM_RESPONSE", {"response": "call: get_order"}),
-    ("TOOL_STARTING", {"tool": "get_order", "args": {"order_id": 1042}}),
-    (
-        "TOOL_COMPLETED",
-        {"tool": "get_order", "result": {"total": "$87.50", "eta": "May 3"}},
-    ),
-    (
-        "A2A_INTERACTION",
-        {"artifacts": [{"parts": [{"kind": "text", "text": "Ships today."}]}]},
-    ),
-    ("LLM_RESPONSE", {"response": "It costs $87.50 and arrives May 3."}),
-    ("INVOCATION_COMPLETED", None),
-]
-_LINES = [
-    f"USER_MESSAGE_RECEIVED: {_QUESTION}",
-    "LLM_RESPONSE: call: get_order",
-    'TOOL_STARTING: {"tool": "get_order", "args": {"order_id": 1042}}',
-    (
-        'TOOL_COMPLETED: {"tool": "get_order", "result": {"total": "$87.50",'
-        ' "eta": "May 3"}}'
-    ),
-    "A2A_INTERACTION: Ships today.",
-    "LLM_RESPONSE: It costs $87.50 and arrives May 3.",
-    "INVOCATION_COMPLETED: ",
-]
+_LONG = "x" * 9000
 
 
-def _json_value(document, path):
-  """JSON_VALUE: the scalar at *path* as text, else NULL."""
+def _cut(text, limit=8000):
+  return text[:limit] + " ... [truncated]"
+
+
+# (event type, content, error message) and the transcript line for it.
+_CASES = [
+    (
+        ("USER_MESSAGE_RECEIVED", {"text_summary": _QUESTION}, None),
+        f"USER_MESSAGE_RECEIVED: {_QUESTION}",
+    ),
+    (
+        ("LLM_RESPONSE", {"response": "call: get_order"}, None),
+        "LLM_RESPONSE: call: get_order",
+    ),
+    (
+        ("TOOL_STARTING", {"tool": "get_order", "args": {"id": 1042}}, None),
+        'TOOL_STARTING: {"tool":"get_order","args":{"id":1042}}',
+    ),
+    (
+        (
+            "TOOL_COMPLETED",
+            {"tool": "get_order", "result": {"total": "$87.50"}},
+            None,
+        ),
+        'TOOL_COMPLETED: {"tool":"get_order","result":{"total":"$87.50"}}',
+    ),
+    (
+        (
+            "A2A_INTERACTION",
+            {"artifacts": [{"parts": [{"kind": "text", "text": "Ships."}]}]},
+            None,
+        ),
+        "A2A_INTERACTION: Ships.",
+    ),
+    # The ADK plugin's format for a turn with text and a tool call.
+    (
+        (
+            "LLM_RESPONSE",
+            {"response": "text: 'Let me check.' | call: get_order"},
+            None,
+        ),
+        "LLM_RESPONSE: text: 'Let me check.' | call: get_order",
+    ),
+    (("INVOCATION_COMPLETED", None, None), "INVOCATION_COMPLETED: "),
+    # An error keeps the call that failed.
+    (
+        (
+            "TOOL_ERROR",
+            {"tool": "get_order", "args": {"id": 7}},
+            "Order not found",
+        ),
+        (
+            'TOOL_ERROR: {"tool":"get_order","args":{"id":7}}'
+            " error: Order not found"
+        ),
+    ),
+    (("LLM_ERROR", None, "Quota exceeded"), "LLM_ERROR: error: Quota exceeded"),
+    # A final answer given through a tool is an object or an array.
+    (
+        ("AGENT_RESPONSE", {"response": {"total": "$87.50"}}, None),
+        'AGENT_RESPONSE: {"total":"$87.50"}',
+    ),
+    (
+        ("AGENT_RESPONSE", {"response": list(range(130))}, None),
+        "AGENT_RESPONSE: "
+        + json.dumps(list(range(130)), separators=(",", ":")),
+    ),
+    # An empty text field does not hide the tool event.
+    (
+        ("TOOL_COMPLETED", {"text_summary": "", "tool": "ping"}, None),
+        'TOOL_COMPLETED: {"text_summary":"","tool":"ping"}',
+    ),
+    # Credentials never reach the judge.
+    (
+        (
+            "HITL_CREDENTIAL_REQUEST",
+            {"tool": "login", "args": {"client_secret": "s3cret"}},
+            None,
+        ),
+        "HITL_CREDENTIAL_REQUEST: login",
+    ),
+    (
+        (
+            "HITL_CREDENTIAL_REQUEST_COMPLETED",
+            {"tool": "login", "result": {"auth_code": "s3cret"}},
+            "s3cret",
+        ),
+        "HITL_CREDENTIAL_REQUEST_COMPLETED: login",
+    ),
+    # A large tool result is cut.
+    (
+        ("TOOL_COMPLETED", {"tool": "search", "result": _LONG}, None),
+        "TOOL_COMPLETED: " + _cut(f'{{"tool":"search","result":"{_LONG}"}}'),
+    ),
+]
+_EVENTS = [event for event, _ in _CASES]
+_LINES = [line for _, line in _CASES]
+
+
+def _json_query(document, path):
+  """JSON_QUERY: the value at *path* as JSON text, else NULL."""
   value = json.loads(document) if document is not None else None
   for key, index in re.findall(r"\.(\w+)|\[(\d+)\]", path):
     try:
       value = value[key] if key else value[int(index)]
     except (KeyError, IndexError, TypeError):
       return None
+  return json.dumps(value, separators=(",", ":"))
+
+
+def _json_value(document, path):
+  """JSON_VALUE: the scalar at *path* as text, else NULL."""
+  text = _json_query(document, path)
+  value = json.loads(text) if text is not None else None
   if value is None or isinstance(value, (dict, list)):
     return None
   return value if isinstance(value, str) else json.dumps(value)
 
 
-@pytest.mark.parametrize(
+def _json_type(document):
+  if document is None:
+    return None
+  value = json.loads(document)
+  return {dict: "object", list: "array"}.get(type(value), "other")
+
+
+def _to_json_string(document):
+  if document is None:
+    return None
+  return json.dumps(json.loads(document), separators=(",", ":"))
+
+
+def _concat(*parts):
+  return None if None in parts else "".join(parts)
+
+
+@pytest.fixture
+def connection():
+  """SQLite with the BigQuery functions that the judge queries call."""
+  db = sqlite3.connect(":memory:")
+  db.create_function("JSON_QUERY", 2, _json_query)
+  db.create_function("JSON_VALUE", 2, _json_value)
+  db.create_function("JSON_TYPE", 1, _json_type)
+  db.create_function("TO_JSON_STRING", 1, _to_json_string)
+  db.create_function("CONCAT", -1, _concat)
+  yield db
+  db.close()
+
+
+_TEMPLATES = pytest.mark.parametrize(
     "template",
     [
         evaluators._AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE,
@@ -90,26 +201,45 @@ def _json_value(document, path):
     ],
     ids=["ai_generate", "ml_generate_text"],
 )
-def test_bigquery_judge_transcript_keeps_tool_arguments_and_results(template):
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_lines(connection, template):
   line_sql = re.search(
       r"STRING_AGG\((.*?),\s*'\\n' ORDER BY timestamp", template, re.DOTALL
   )[1]
-  connection = sqlite3.connect(":memory:")
-  connection.create_function("JSON_VALUE", 2, _json_value)
-  connection.create_function("TO_JSON_STRING", 1, lambda document: document)
-  connection.create_function("CONCAT", -1, lambda *parts: "".join(parts))
-  connection.execute("CREATE TABLE agent_events (event_type, content)")
+  connection.execute(
+      "CREATE TABLE agent_events (event_type, content, error_message)"
+  )
   connection.executemany(
-      "INSERT INTO agent_events VALUES (?, ?)",
+      "INSERT INTO agent_events VALUES (?, ?, ?)",
       [
-          (event_type, json.dumps(content) if content is not None else None)
-          for event_type, content in _EVENTS
+          (event_type, None if content is None else json.dumps(content), error)
+          for event_type, content, error in _EVENTS
       ],
   )
   rows = connection.execute(
       f"SELECT {line_sql} FROM agent_events ORDER BY rowid"
   )
   assert [line for (line,) in rows] == _LINES
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_has_a_total_limit(connection, template):
+  cut_sql = re.search(
+      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)", template, re.DOTALL
+  )[1]
+  connection.execute(
+      "CREATE TABLE full_traces (session_id, trace_text, final_response)"
+  )
+  connection.executemany(
+      "INSERT INTO full_traces VALUES (?, ?, ?)",
+      [("long", "y" * 200_001, "a"), ("short", "y" * 200_000, "b")],
+  )
+  assert connection.execute(cut_sql).fetchall() == [
+      ("long", _cut("y" * 200_001, 200_000), "a"),
+      ("short", "y" * 200_000, "b"),
+  ]
 
 
 def _api_transcript(events):
@@ -143,11 +273,19 @@ def _api_transcript(events):
   return seen[0]
 
 
-def test_api_judge_transcript_matches_the_bigquery_judges():
-  events = [(event_type, content, None) for event_type, content in _EVENTS]
-  assert _api_transcript(events) == "\n".join(_LINES)
+@pytest.mark.parametrize("event, line", _CASES)
+def test_api_judge_transcript_matches_the_bigquery_judges(event, line):
+  assert _api_transcript([event]) == line
 
 
-def test_api_judge_transcript_keeps_error_messages():
-  events = [("TOOL_ERROR", {"tool": "get_order"}, "Order not found")]
-  assert _api_transcript(events) == "TOOL_ERROR: Order not found"
+def test_api_judge_transcript_has_a_total_limit():
+  events = [("USER_MESSAGE_RECEIVED", {"text_summary": "y" * 300_000}, None)]
+  transcript = _api_transcript(events)
+  assert transcript == _cut("USER_MESSAGE_RECEIVED: " + "y" * 300_000, 200_000)
+
+
+def test_api_judge_transcript_reads_any_mapping():
+  content = MappingProxyType({"tool": "t", "args": MappingProxyType({"a": 1})})
+  assert _api_transcript([("TOOL_STARTING", content, None)]) == (
+      'TOOL_STARTING: {"tool":"t","args":{"a":1}}'
+  )
