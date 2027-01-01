@@ -304,6 +304,8 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
             message_times[session_id] = message_time
       elif event_type in ("LLM_RESPONSE", "AGENT_COMPLETED"):
         response = row.get("response") or row.get("content_summary")
+        if not response or episodes[session_id].agent_response:
+          continue
         # Rows come newest first, so a response older than the chosen message
         # answers an earlier turn. One without a timestamp may do so too.
         message_time = message_times.get(session_id)
@@ -311,8 +313,7 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
           response_time = _as_utc(row.get("timestamp"))
           if response_time is None or response_time < message_time:
             continue
-        if response and not episodes[session_id].agent_response:
-          episodes[session_id].agent_response = response
+        episodes[session_id].agent_response = response
 
     return list(episodes.values())
 

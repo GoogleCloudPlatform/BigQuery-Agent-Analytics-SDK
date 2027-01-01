@@ -278,6 +278,24 @@ class TestBigQuerySessionMemory:
 
     assert episodes == {"tied": ("Price of 1042?", "78 USD")}
 
+  @pytest.mark.asyncio
+  async def test_earlier_message_does_not_replace_the_message_time(
+      self, session_memory, mock_client
+  ):
+    """Responses are compared with the chosen message, not an earlier one."""
+    episodes = await self._episodes(
+        session_memory,
+        mock_client,
+        [
+            # Equal timestamps, so the message is read before its response.
+            ("s", "USER_MESSAGE_RECEIVED", "Price of 1042?", 0),
+            ("s", "AGENT_COMPLETED", "78 USD", 0),
+            ("s", "USER_MESSAGE_RECEIVED", "Cancel order 1042", 4),
+        ],
+    )
+
+    assert episodes == {"s": ("Cancel order 1042", None)}
+
   @staticmethod
   def _row(session_id, event_type, text, **timestamp):
     """A row with the text in content_summary, and no timestamp by default."""
