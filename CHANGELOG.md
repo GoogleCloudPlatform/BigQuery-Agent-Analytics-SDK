@@ -280,6 +280,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which runs one query per criterion, could miss a criterion for a session and
   fail it. All three now take the newest sessions first, with `session_id` as
   the tiebreaker, as `list_traces` and `evaluate_categorical` do.
+- **Drift detection, question grouping and `BatchEvaluator` read the most
+  recent rows** — `Client.drift_detection`, the semantic grouping in
+  `Client.deep_analysis` and `BatchEvaluator.evaluate_recent_sessions` also had
+  a `LIMIT` without an `ORDER BY`, so BigQuery was free to return any of the
+  matching questions or sessions. They now take the newest first, with
+  `session_id` as the tiebreaker. The `AI.EMBED` drift query picks those
+  questions in a subquery and embeds only them. `BigFramesEvaluator` and
+  `Client.insights` already took the newest sessions and now use the same
+  tiebreaker. In the `frequently_asked` and `frequently_unanswered` modes of
+  `Client.deep_analysis`, questions with the same count are now ordered by
+  their text, so the same ones make the `top_k` cut on every run.
 - **`LLMAsJudge` sees what the agent's tools returned** — through
   `Client.evaluate`, the judge's transcript showed a tool call as an empty
   line (`TOOL_COMPLETED: `), so the hallucination and correctness judges could

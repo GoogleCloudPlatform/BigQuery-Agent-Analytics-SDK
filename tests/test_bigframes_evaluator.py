@@ -560,7 +560,7 @@ class TestBigFramesEvaluatorEvaluate:
 
     query = mock_bpd.read_gbq.call_args.args[0]
     assert "INTERVAL 3 DAY" in query
-    assert "ORDER BY MAX(timestamp) DESC" in query
+    assert "ORDER BY MAX(timestamp) DESC, session_id" in query
     assert "LIMIT 12" in query
     assert "$.text_summary" in query
     assert "$.response" in query
@@ -1060,7 +1060,7 @@ class TestBigFramesEvaluatorFacets:
     query = mock_bpd.read_gbq.call_args.args[0]
     assert "customer/order 1\\'s" in query
     assert "INTERVAL 7 DAY" in query
-    assert "ORDER BY MAX(timestamp) DESC" in query
+    assert "ORDER BY MAX(timestamp) DESC, session_id" in query
     assert "LIMIT" not in query
 
   @pytest.mark.parametrize(
