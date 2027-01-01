@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -1671,3 +1673,85 @@ class TestBatchLoadStaging:
     assert status.insert_status == "inserted"
     assert status.rows_inserted == 2
     assert status.insert_error is None
+
+
+class TestTablesTogether:
+  """Separate tables are written at the same time, each in its own order."""
+
+  _TABLES = ["p.d.alpha_table", "p.d.beta_table", "p.d.alpha_beta_edges"]
+
+  def _client(self, fail="nothing"):
+    """Waits until all three tables have started; the first ends last."""
+    client = _mock_bq_client()
+    client.steps = {table: [] for table in self._TABLES}
+    everyone = threading.Barrier(len(self._TABLES), timeout=5)
+
+    def step(name, text):
+      (table,) = [t for t in self._TABLES if t in text]
+      if not client.steps[table]:
+        everyone.wait()
+        time.sleep(0.05 * (2 - self._TABLES.index(table)))
+      client.steps[table].append(name)
+      if fail == f"{name} {table}":
+        raise RuntimeError("denied")
+
+    def query(sql, job_config=None):
+      step(sql.split()[0], sql)
+      return MagicMock()
+
+    def load(rows, staging_ref, job_config=None):
+      step("LOAD", staging_ref)
+      return MagicMock(output_rows=len(rows))
+
+    client.query.side_effect = query
+    client.load_table_from_json.side_effect = load
+    client.insert_rows_json.side_effect = lambda ref, rows: step("STREAM", ref)
+    client.get_table.return_value.schema = []
+    return client
+
+  def _materializer(self, **kwargs):
+    return OntologyMaterializer(
+        project_id="p", dataset_id="d", spec=_simple_spec(), **kwargs
+    )
+
+  @pytest.mark.parametrize(
+      "write_mode, steps",
+      [
+          ("batch_load", ["LOAD", "DELETE", "INSERT"]),
+          ("streaming", ["DELETE", "STREAM"]),
+      ],
+  )
+  def test_one_failed_table_leaves_the_others_alone(self, write_mode, steps):
+    failed = "p.d.beta_table"
+    client = self._client(fail=f"{steps[-1]} {failed}")
+    mat = self._materializer(bq_client=client, write_mode=write_mode)
+
+    result = mat.materialize_with_status(
+        TestMaterialize()._make_graph(), ["sess1"]
+    )
+
+    assert client.steps == {table: steps for table in self._TABLES}
+    assert list(result.table_statuses) == self._TABLES
+    assert [
+        (status.table_ref, status.insert_status, status.insert_error)
+        for status in result.table_statuses.values()
+    ] == [
+        ("p.d.alpha_table", "inserted", None),
+        ("p.d.beta_table", "insert_failed", "denied"),
+        ("p.d.alpha_beta_edges", "inserted", None),
+    ]
+    assert result.row_counts == {"Alpha": 1, "AlphaToBeta": 1}
+
+  def test_create_tables_makes_one_client_and_keeps_the_order(self):
+    client = self._client(fail="CREATE p.d.beta_table")
+    with patch(
+        "bigquery_agent_analytics.ontology_materializer.make_bq_client",
+        side_effect=lambda *_, **__: time.sleep(0.05) or client,
+    ) as make_client:
+      created = self._materializer().create_tables()
+
+    make_client.assert_called_once()
+    assert list(created.items()) == [
+        ("Alpha", "p.d.alpha_table"),
+        ("AlphaToBeta", "p.d.alpha_beta_edges"),
+    ]

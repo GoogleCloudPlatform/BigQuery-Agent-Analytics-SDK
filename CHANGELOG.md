@@ -136,6 +136,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`materialize-window` and `ontology-build` write the graph tables
+  together** — each table takes a load, a delete and an insert, and the next
+  table waited for all of them. Up to eight tables now run at a time. The jobs,
+  their order on each table and the results are the same.
+
 - **Vector-search numeric arguments are validated strictly (#898)** —
   `search(since_days=0)`, which previously omitted the recency filter, now
   raises `ValueError`, as do float or string values for `top_k` and
