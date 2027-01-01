@@ -208,13 +208,32 @@ def test_last_chunk_without_usage_keeps_the_counts():
   assert _observed(rows, "has_error", _total("has_error"))
 
 
+@pytest.mark.parametrize(
+    "counts, expected",
+    [
+        ({}, 0),
+        ({"input_tokens": 7}, 7),
+        ({"output_tokens": 5}, 5),
+        ({"input_tokens": 7, "output_tokens": 5}, 12),
+        # A chunk without counts must not hide a corrupt one.
+        ({"input_tokens": -7}, -7),
+    ],
+)
+def test_total_tokens_ignores_a_chunk_without_counts(counts, expected):
+  rows = [
+      _row(1, "LLM_RESPONSE", attributes=counts),
+      _row(2, "LLM_RESPONSE"),
+  ]
+  assert _observed(rows, "total_tokens", _total("total_tokens")) == expected
+
+
 @pytest.mark.parametrize("partial", [(1000, None), (500, 300)])
 def test_cache_hit_rate_of_a_streamed_call(partial):
   def chunk(prompt, cached):
     usage = {"prompt_token_count": prompt, "cached_content_token_count": cached}
     return _row(2, "LLM_RESPONSE", attributes={"usage_metadata": usage})
 
-  rows = [chunk(1000, 800), chunk(*partial)]
+  rows = [chunk(*partial), chunk(1000, 800)]
   evaluator = SystemEvaluator.context_cache_hit_rate()
   assert _observed(rows, "context_cache_hit_rate", evaluator) == 0.8
   key = "cache_telemetry_events"

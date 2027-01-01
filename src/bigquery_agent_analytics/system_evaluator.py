@@ -1068,15 +1068,16 @@ WITH events AS (
       CAST(JSON_VALUE(
         content, '$.usage.total'
       ) AS INT64),
-      COALESCE(
-        CAST(JSON_VALUE(
-          attributes, '$.input_tokens'
-        ) AS INT64), 0
-      ) + COALESCE(
+      CAST(JSON_VALUE(
+        attributes, '$.input_tokens'
+      ) AS INT64) + COALESCE(
         CAST(JSON_VALUE(
           attributes, '$.output_tokens'
         ) AS INT64), 0
-      )
+      ),
+      CAST(JSON_VALUE(
+        attributes, '$.output_tokens'
+      ) AS INT64)
     ) AS total_tokens
   FROM `{project}.{dataset}.{table}`
   WHERE {where}
@@ -1125,7 +1126,7 @@ SELECT
   SUM(output_tokens) AS output_tokens,
   SUM(COALESCE(cached_tokens, 0)) AS cached_tokens,
   COUNTIF(has_cache_telemetry) AS cache_telemetry_events,
-  SUM(total_tokens) AS total_tokens
+  SUM(COALESCE(total_tokens, 0)) AS total_tokens
 FROM calls
 GROUP BY session_id
 ORDER BY MAX(timestamp) DESC, session_id
