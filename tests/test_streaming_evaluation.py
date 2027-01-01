@@ -1231,14 +1231,16 @@ class TestDeployAssets:
 
     for sql in (file_sql, streaming_worker._TRIGGER_SCAN_QUERY):
       connection = sqlite3.connect(":memory:")
-      connection.execute("""CREATE TABLE trigger_rows (
+      connection.execute(
+          """CREATE TABLE trigger_rows (
             row_id INTEGER PRIMARY KEY,
             status TEXT,
             error_message TEXT,
             event_type TEXT,
             timestamp INTEGER,
             session_id TEXT
-          )""")
+          )"""
+      )
       connection.executemany(
           "INSERT INTO trigger_rows VALUES (?, ?, ?, ?, 1, 'session')",
           rows,
