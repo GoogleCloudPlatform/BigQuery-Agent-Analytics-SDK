@@ -14,6 +14,8 @@
 
 """Tests for the SDK evaluators module."""
 
+from decimal import Decimal
+from fractions import Fraction
 import json
 import sys
 from unittest.mock import AsyncMock
@@ -1377,6 +1379,27 @@ class TestCodeEvaluatorAlias:
     assert isinstance(evaluator, CodeEvaluator)
 
 
+_INTEGER_GATES = pytest.mark.parametrize(
+    "factory,budget_arg,summary_key,metric",
+    [
+        pytest.param(
+            SystemEvaluator.turn_count,
+            "max_turns",
+            "turn_count",
+            "turn_count",
+            id="turn_count",
+        ),
+        pytest.param(
+            SystemEvaluator.token_efficiency,
+            "max_tokens",
+            "total_tokens",
+            "token_efficiency",
+            id="token_efficiency",
+        ),
+    ],
+)
+
+
 class TestSystemEvaluatorHardening:
   """Regression tests for issue #961 (non-finite scores, validation, telemetry)."""
 
@@ -1450,7 +1473,16 @@ class TestSystemEvaluatorHardening:
 
   @pytest.mark.parametrize(
       "bad_int",
-      [-1, 1.5, float("nan"), float("inf"), True, False, "10"],
+      [
+          -1,
+          1.5,
+          float("nan"),
+          float("inf"),
+          True,
+          False,
+          "10",
+          pytest.param(10**400, id="10**400"),
+      ],
   )
   def test_prebuilt_integer_budgets_reject_invalid(self, bad_int):
     with pytest.raises(ValueError, match="max_turns"):
@@ -1536,6 +1568,68 @@ class TestSystemEvaluatorHardening:
     assert cost.passed is False
     assert cost.details["metric_cost"]["observed"] is None
 
+  @_INTEGER_GATES
+  @pytest.mark.parametrize(
+      "budget,observed,expected_pass",
+      [
+          pytest.param(2**53, 2**53 + 1, False, id="int-one-over"),
+          pytest.param(2**53 + 3, 2**53 + 3, True, id="int-at-budget"),
+          pytest.param(
+              10, Decimal("10.0000000000000001"), False, id="decimal-just-over"
+          ),
+          pytest.param(10, Decimal("10"), True, id="decimal-at-budget"),
+          pytest.param(
+              2**53, Fraction(2**53 + 1), False, id="fraction-one-over"
+          ),
+          pytest.param(10, None, True, id="none-counts-as-zero"),
+      ],
+  )
+  def test_prebuilt_integer_gates_compare_the_count_exactly(
+      self,
+      factory,
+      budget_arg,
+      summary_key,
+      metric,
+      budget,
+      observed,
+      expected_pass,
+  ):
+    """A count a float can't hold exactly is not rounded onto the budget."""
+    score = factory(**{budget_arg: budget}).evaluate_session(
+        {"session_id": "s1", summary_key: observed}
+    )
+    assert score.scores[metric] == (1.0 if expected_pass else 0.0)
+    assert score.passed is expected_pass
+    detail = score.details[f"metric_{metric}"]
+    assert detail["observed"] == observed
+    assert detail["budget"] == budget
+
+  @_INTEGER_GATES
+  @pytest.mark.parametrize(
+      "bad_obs",
+      [
+          pytest.param(10**400, id="10**400"),
+          pytest.param(Decimal("1e400"), id="Decimal-1e400"),
+          pytest.param(Decimal("sNaN"), id="Decimal-sNaN"),
+          pytest.param(Decimal("NaN"), id="Decimal-NaN"),
+          pytest.param(Decimal("-Infinity"), id="Decimal-neg-Infinity"),
+          pytest.param(float("nan"), id="nan"),
+          pytest.param(float("-inf"), id="-inf"),
+          pytest.param(True, id="True"),
+          pytest.param(False, id="False"),
+          pytest.param("5", id="str"),
+      ],
+  )
+  def test_prebuilt_integer_gates_fail_closed_before_comparing(
+      self, factory, budget_arg, summary_key, metric, bad_obs
+  ):
+    """A count that is not a usable number fails, whatever it compares as."""
+    score = factory(**{budget_arg: 10}).evaluate_session(
+        {"session_id": "s1", summary_key: bad_obs}
+    )
+    assert score.scores[metric] == 0.0
+    assert score.passed is False
+
   @pytest.mark.parametrize(
       "summary",
       [
@@ -1569,6 +1663,53 @@ class TestSystemEvaluatorHardening:
               "cached_tokens": float("inf"),
               "cache_telemetry_events": 1,
           },
+          {
+              "session_id": "s1",
+              "input_tokens": 10**400,
+              "cached_tokens": 0,
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": 10**400,
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": 10**400,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": True,
+              "cached_tokens": 0,
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": Decimal("sNaN"),
+              "cached_tokens": 0,
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": Decimal("sNaN"),
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": Decimal("Infinity"),
+              "cache_telemetry_events": 1,
+          },
+          {
+              "session_id": "s1",
+              "input_tokens": 1000,
+              "cached_tokens": Decimal("1e400"),
+              "cache_telemetry_events": 1,
+          },
       ],
   )
   def test_context_cache_hit_rate_fails_closed_on_non_finite_telemetry(
@@ -1586,6 +1727,83 @@ class TestSystemEvaluatorHardening:
       assert isinstance(detail["input_tokens"], int)
       assert isinstance(detail["cache_telemetry_events"], int)
 
+  @pytest.mark.parametrize(
+      "bad_events",
+      [
+          pytest.param(float("inf"), id="inf"),
+          pytest.param(float("-inf"), id="-inf"),
+          pytest.param(float("nan"), id="nan"),
+          pytest.param(True, id="True"),
+          pytest.param(False, id="False"),
+          pytest.param(Decimal("Infinity"), id="Decimal-Infinity"),
+          pytest.param(Decimal("-Infinity"), id="Decimal-neg-Infinity"),
+          pytest.param(Decimal("NaN"), id="Decimal-NaN"),
+          pytest.param(Decimal("sNaN"), id="Decimal-sNaN"),
+          pytest.param(Decimal("1e400"), id="Decimal-1e400"),
+          pytest.param(10**400, id="10**400"),
+          pytest.param("inf", id="str-inf"),
+          pytest.param("nan", id="str-nan"),
+      ],
+  )
+  @pytest.mark.parametrize("cached_tokens", [0, 950])
+  def test_context_cache_hit_rate_fails_closed_on_corrupt_telemetry_events(
+      self, bad_events, cached_tokens
+  ):
+    summary = {
+        "session_id": "s1",
+        "input_tokens": 1000,
+        "cached_tokens": cached_tokens,
+        "cache_telemetry_events": bad_events,
+    }
+    for min_rate in (0.5, 0.0):
+      for fail_on_missing in (False, True):
+        ev = SystemEvaluator.context_cache_hit_rate(
+            min_hit_rate=min_rate,
+            fail_on_missing_telemetry=fail_on_missing,
+        )
+        score = ev.evaluate_session(summary)
+        assert score.scores["context_cache_hit_rate"] == 0.0
+        assert score.passed is False
+        detail = score.details["metric_context_cache_hit_rate"]
+        assert detail["passed"] is False
+        assert detail["observed"] is None
+        assert detail["cache_state"] == "cold_start"
+        assert detail["cache_telemetry_events"] == 0
+        assert detail["cached_tokens"] == cached_tokens
+        assert detail["input_tokens"] == 1000
+
+  @pytest.mark.parametrize(
+      "missing",
+      [
+          {"cached_tokens": 0, "cache_telemetry_events": 0},
+          {"cached_tokens": 0, "cache_telemetry_events": None},
+          {"cached_tokens": None, "cache_telemetry_events": None},
+          {"cached_tokens": None},
+          {},
+      ],
+  )
+  def test_context_cache_hit_rate_keeps_missing_telemetry_events_as_missing(
+      self, missing
+  ):
+    """An event count of 0 or ``None`` is missing telemetry, not corrupt.
+
+    So is an absent one when ``cached_tokens`` is absent or ``None``.
+    """
+    summary = {"session_id": "s1", "input_tokens": 1000, **missing}
+    for fail_on_missing in (False, True):
+      ev = SystemEvaluator.context_cache_hit_rate(
+          min_hit_rate=0.5,
+          fail_on_missing_telemetry=fail_on_missing,
+      )
+      score = ev.evaluate_session(summary)
+      expected = 0.0 if fail_on_missing else 1.0
+      assert score.scores["context_cache_hit_rate"] == expected
+      assert score.passed is (not fail_on_missing)
+      detail = score.details["metric_context_cache_hit_rate"]
+      assert detail["observed"] is None
+      assert detail["cache_state"] == "no_cache_telemetry"
+      assert detail["cache_telemetry_events"] == 0
+
   def test_context_cache_hit_rate_nan_telemetry_events_keeps_details(self):
     ev = SystemEvaluator.context_cache_hit_rate(min_hit_rate=0.5)
     score = ev.evaluate_session(
@@ -1596,6 +1814,53 @@ class TestSystemEvaluatorHardening:
             "cache_telemetry_events": float("nan"),
         }
     )
+    assert score.scores["context_cache_hit_rate"] == 0.0
+    assert score.passed is False
     detail = score.details["metric_context_cache_hit_rate"]
+    assert detail["observed"] is None
+    assert detail["cached_tokens"] == 950
+    assert detail["input_tokens"] == 1000
     assert detail["cache_telemetry_events"] == 0
-    assert detail["cache_state"] == "no_cache_telemetry"
+    assert detail["cache_state"] == "cold_start"
+
+  @pytest.mark.parametrize("with_event_count", [True, False])
+  def test_context_cache_hit_rate_overflowing_ratio_is_not_missing_telemetry(
+      self, with_event_count
+  ):
+    """Finite counts whose ratio overflows are corrupt, not missing."""
+    summary = {
+        "session_id": "s1",
+        "input_tokens": 1e-308,
+        "cached_tokens": 1e308,
+    }
+    if with_event_count:
+      summary["cache_telemetry_events"] = 1
+    for min_rate in (0.5, 0.0):
+      ev = SystemEvaluator.context_cache_hit_rate(min_hit_rate=min_rate)
+      score = ev.evaluate_session(summary)
+      assert score.scores["context_cache_hit_rate"] == 0.0
+      assert score.passed is False
+      detail = score.details["metric_context_cache_hit_rate"]
+      assert detail["observed"] is None
+      assert detail["cache_state"] == "cold_start"
+
+  @pytest.mark.parametrize(
+      "cache_fields",
+      [
+          {"cached_tokens": 0, "cache_telemetry_events": float("inf")},
+          {"cached_tokens": 0, "cache_telemetry_events": True},
+          {"cached_tokens": float("nan"), "cache_telemetry_events": 1},
+      ],
+  )
+  def test_context_cache_hit_rate_without_llm_input_ignores_cache_fields(
+      self, cache_fields
+  ):
+    """Cache fields are only read for a session that has LLM input."""
+    ev = SystemEvaluator.context_cache_hit_rate(min_hit_rate=0.5)
+    score = ev.evaluate_session(
+        {"session_id": "s1", "input_tokens": 0, **cache_fields}
+    )
+    assert score.scores["context_cache_hit_rate"] == 1.0
+    assert score.passed is True
+    detail = score.details["metric_context_cache_hit_rate"]
+    assert detail["cache_state"] == "no_llm_input"

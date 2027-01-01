@@ -852,6 +852,82 @@ class TestAIGenerateJudge:
     }.issubset(names)
     assert "judge_prompt" not in names
 
+  def test_ai_generate_judge_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset names the judged table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "trace_text": "USER: hi",
+                "final_response": "hello",
+                "score": 8,
+                "justification": "ok",
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    evaluator = LLMAsJudge.correctness(threshold=0.5)
+
+    report = client._ai_generate_judge(
+        evaluator,
+        evaluator._criteria[0],
+        "staging_events",
+        "TRUE",
+        [],
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.total_sessions == 1
+    assert report.dataset == "proj.ds.staging_events WHERE TRUE"
+
+  def test_bqml_judge_stamps_custom_dataset_table(self):
+    """Issue #961: report.dataset names the judged table, not _table_ref."""
+    mock_bq = _mock_bq_client()
+    mock_job = MagicMock()
+    mock_job.result.return_value = [
+        _make_mock_row(
+            {
+                "session_id": "s1",
+                "trace_text": "USER: hi",
+                "final_response": "hello",
+                "evaluation": '{"correctness": 8, "justification": "ok"}',
+            }
+        ),
+    ]
+    mock_bq.query.return_value = mock_job
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="agent_events",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    evaluator = LLMAsJudge.correctness(threshold=0.5)
+
+    report = client._bqml_judge(
+        evaluator,
+        evaluator._criteria[0],
+        "staging_events",
+        "TRUE",
+        [],
+        text_model="proj.ds.judge_model",
+    )
+
+    sql = mock_bq.query.call_args[0][0]
+    assert "`proj.ds.staging_events`" in sql
+    assert report.total_sessions == 1
+    assert report.dataset == "proj.ds.staging_events WHERE TRUE"
+
   def test_ai_generate_success_sets_execution_mode(self):
     """When AI.GENERATE succeeds, report.details says so explicitly."""
     mock_bq = _mock_bq_client()

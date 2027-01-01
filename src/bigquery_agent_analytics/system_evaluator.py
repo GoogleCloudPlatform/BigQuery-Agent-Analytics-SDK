@@ -88,7 +88,11 @@ class EvaluationReport(BaseModel):
   failed_sessions: int = Field(default=0)
   aggregate_scores: dict[str, float] = Field(
       default_factory=dict,
-      description="Average scores across all sessions.",
+      description=(
+          "Average score per metric across sessions. Non-finite scores"
+          " are left out of the average, and a metric with no finite"
+          " score is omitted."
+      ),
   )
   details: dict[str, Any] = Field(
       default_factory=dict,
@@ -269,6 +273,9 @@ def _validate_non_negative_int(value: Any, name: str) -> int:
   num = int(value)
   if num < 0:
     raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+  # add_metric() needs a budget that fits in a float. Reject an oversized
+  # integer here so the error names the caller's argument.
+  _validate_finite_number(num, name)
   return num
 
 
@@ -291,6 +298,19 @@ def _finite_observed_number(value: Any) -> Optional[float]:
   except (OverflowError, ValueError):
     return None
   return num if math.isfinite(num) else None
+
+
+def _within_integer_budget(value: Any, budget: int) -> bool:
+  """Returns whether a session summary count is usable and within *budget*.
+
+  ``_finite_observed_number`` decides whether the count is usable. The
+  count is then compared as given rather than as a float, so a count a
+  float cannot hold exactly, such as ``2**53 + 1`` or a ``Decimal`` with
+  more digits than a float keeps, is not rounded onto the budget.
+  """
+  if _finite_observed_number(value) is None:
+    return False
+  return (0 if value is None else value) <= budget
 
 
 class SystemEvaluator:
@@ -526,10 +546,8 @@ class SystemEvaluator:
     max_turns_val = _validate_non_negative_int(max_turns, "max_turns")
 
     def _score(s: dict[str, Any]) -> float:
-      observed = _finite_observed_number(s.get("turn_count"))
-      if observed is None:
-        return 0.0
-      return 1.0 if observed <= max_turns_val else 0.0
+      within = _within_integer_budget(s.get("turn_count"), max_turns_val)
+      return 1.0 if within else 0.0
 
     evaluator = SystemEvaluator(name="turn_count_evaluator")
     evaluator.add_metric(
@@ -605,10 +623,8 @@ class SystemEvaluator:
     max_tokens_val = _validate_non_negative_int(max_tokens, "max_tokens")
 
     def _score(s: dict[str, Any]) -> float:
-      observed = _finite_observed_number(s.get("total_tokens"))
-      if observed is None:
-        return 0.0
-      return 1.0 if observed <= max_tokens_val else 0.0
+      within = _within_integer_budget(s.get("total_tokens"), max_tokens_val)
+      return 1.0 if within else 0.0
 
     evaluator = SystemEvaluator(name="token_efficiency_evaluator")
     evaluator.add_metric(
@@ -724,6 +740,17 @@ class SystemEvaluator:
     cache hit so older plugin data does not become a false failure by
     default.
 
+    A count that is a boolean, ``NaN``, infinite, or too large for a
+    float is corrupt, not ``0``: the session fails with score ``0.0``,
+    also at ``min_hit_rate=0.0``, and so does one whose ratio
+    overflows. ``cached_tokens`` and ``cache_telemetry_events`` are only
+    read for a session with input tokens, and ``cached_tokens`` only
+    when cache telemetry is present. Cache telemetry is missing, not
+    corrupt, when ``cache_telemetry_events`` is ``0`` or ``None``, or
+    when that key is absent and ``cached_tokens`` is absent or ``None``.
+    A legacy summary that has ``cached_tokens`` but no
+    ``cache_telemetry_events`` key is read as having telemetry.
+
     Args:
         min_hit_rate: Minimum acceptable cached-token fraction.
         fail_on_missing_telemetry: If ``True``, sessions with input
@@ -755,9 +782,15 @@ class SystemEvaluator:
         return False
       if isinstance(value, bool):
         return True
+      if isinstance(value, decimal.Decimal) and not value.is_finite():
+        # float() raises ValueError for a signaling NaN, which would
+        # otherwise read as a non-numeric value below.
+        return True
       try:
         return not math.isfinite(float(value))
-      except (OverflowError, TypeError, ValueError):
+      except OverflowError:
+        return True
+      except (TypeError, ValueError):
         return False
 
     def _number(value: Any, default: float = 0.0) -> float:
@@ -781,6 +814,8 @@ class SystemEvaluator:
       input_tokens = _number(raw_input)
       if input_tokens <= 0:
         return 1.0
+      if _is_invalid_token_value(s.get("cache_telemetry_events")):
+        return None
       if not _has_cache_telemetry(s):
         return None
       raw_cached = s.get("cached_tokens")
@@ -799,6 +834,13 @@ class SystemEvaluator:
       input_tokens = _number(raw_input)
       if input_tokens <= 0:
         return 1.0
+      # A corrupt event count is not missing telemetry: check it before
+      # the missing-telemetry branch can pass the session.
+      raw_events = s.get("cache_telemetry_events")
+      if _is_invalid_token_value(raw_events):
+        raise ValueError(
+            f"Invalid cache_telemetry_events value: {raw_events!r}"
+        )
       if not _has_cache_telemetry(s):
         return 0.0 if fail_on_missing_telemetry else 1.0
       raw_cached = s.get("cached_tokens")
@@ -812,14 +854,19 @@ class SystemEvaluator:
     def _details(s: dict[str, Any]) -> dict[str, Any]:
       raw_input = s.get("input_tokens")
       raw_cached = s.get("cached_tokens")
+      raw_events = s.get("cache_telemetry_events")
       invalid_input = _is_invalid_token_value(raw_input)
-      invalid_cached = _is_invalid_token_value(raw_cached)
+      invalid_events = _is_invalid_token_value(raw_events)
       input_tokens = _number(raw_input)
       cached_tokens = _number(raw_cached)
-      telemetry_events = int(_number(s.get("cache_telemetry_events")))
+      telemetry_events = int(_number(raw_events))
       rate = _rate(s)
+      # Corrupt telemetry is reported as "cold_start", never as missing:
+      # an invalid count, or cache telemetry with no usable rate (an
+      # invalid cached_tokens or an overflowing ratio).
       if invalid_input or (
-          input_tokens > 0 and _has_cache_telemetry(s) and invalid_cached
+          input_tokens > 0
+          and (invalid_events or (_has_cache_telemetry(s) and rate is None))
       ):
         cache_state = "cold_start"
       elif input_tokens <= 0:
