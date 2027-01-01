@@ -245,9 +245,8 @@ mixed corpus under one supposedly immutable version. The claim `UPDATE`
 always mutates the pre-existing sentinel, so at most one of the two
 transactions commits; BigQuery cancels the other with a "concurrent update"
 error, which `materialize()` reports as `ValueError` (nothing written).
-Re-running that importer then reports `unchanged` or the fingerprint error as
-usual. The same claim also serializes replace/re-import publishes into the
-dataset.
+Re-run the import after this error. The same claim also serializes
+replace/re-import publishes into the dataset.
 
 The manifest check runs both before staging (so an unchanged source is a
 cheap no-op) and again inside the transaction, after the claim. An importer
