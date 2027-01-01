@@ -86,6 +86,15 @@ def _llm_text(response, task: str) -> Optional[str]:
   return reply_text(response, task, _LLM_MAX_OUTPUT_TOKENS, logger)
 
 
+def _as_utc(timestamp: Optional[datetime]) -> Optional[datetime]:
+  """Makes a timestamp comparable: a naive one is UTC, a missing one None."""
+  if timestamp is None or timestamp != timestamp:  # None, NaN, NaT
+    return None
+  if timestamp.utcoffset() is None:
+    return timestamp.replace(tzinfo=timezone.utc)
+  return timestamp
+
+
 @dataclass
 class Episode:
   """Represents a past interaction episode from trace data."""
@@ -290,14 +299,18 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
         content = row.get("content_summary") or ""
         if content and not episodes[session_id].user_message:
           episodes[session_id].user_message = content
-          message_times[session_id] = row.get("timestamp")
+          message_time = _as_utc(row.get("timestamp"))
+          if message_time is not None:
+            message_times[session_id] = message_time
       elif event_type in ("LLM_RESPONSE", "AGENT_COMPLETED"):
         response = row.get("response") or row.get("content_summary")
         # Rows come newest first, so a response older than the chosen message
-        # answers an earlier turn.
+        # answers an earlier turn. One without a timestamp may do so too.
         message_time = message_times.get(session_id)
-        if message_time and row.get("timestamp") < message_time:
-          continue
+        if message_time is not None:
+          response_time = _as_utc(row.get("timestamp"))
+          if response_time is None or response_time < message_time:
+            continue
         if response and not episodes[session_id].agent_response:
           episodes[session_id].agent_response = response
 
@@ -729,12 +742,8 @@ class ContextManager:
   @staticmethod
   def _recency_key(memory: Episode) -> float:
     """Sort key by age: a missing timestamp is oldest, a naive one is UTC."""
-    timestamp = memory.timestamp
-    if timestamp is None or timestamp != timestamp:  # None, NaN, NaT
-      return -math.inf
-    if timestamp.utcoffset() is None:
-      timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return timestamp.timestamp()
+    timestamp = _as_utc(memory.timestamp)
+    return -math.inf if timestamp is None else timestamp.timestamp()
 
   async def summarize_old_context(
       self,
