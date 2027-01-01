@@ -458,12 +458,16 @@ _JUDGE_MAX_JSON_CHARS = 8000
 _JUDGE_MAX_TRACE_CHARS = 200_000
 _JUDGE_CUT_MARKER = " ... [truncated]"
 
-# These events can hold tokens or authorization codes, so the judge only gets
-# the name of the tool that asked.
+# A request for credentials can hold tokens or authorization codes, so the judge
+# only gets the name of the tool that asked. ADK also logs the request as a
+# TOOL_PAUSED row with the same content, which the pause kind and ADK's own tool
+# name identify.
 _JUDGE_CREDENTIAL_EVENTS = (
     "HITL_CREDENTIAL_REQUEST",
     "HITL_CREDENTIAL_REQUEST_COMPLETED",
 )
+_JUDGE_CREDENTIAL_PAUSE_KIND = "hitl_credential"
+_JUDGE_CREDENTIAL_TOOL = "adk_request_credential"
 
 
 def _judge_cut_sql(expression: str, limit: int) -> str:
@@ -482,6 +486,9 @@ def _judge_cut_sql(expression: str, limit: int) -> str:
 _JUDGE_EVENT_TEXT_SQL = f"""\
 CASE
           WHEN event_type IN {_JUDGE_CREDENTIAL_EVENTS}
+            OR JSON_VALUE(attributes, '$.adk.pause_kind')
+              = '{_JUDGE_CREDENTIAL_PAUSE_KIND}'
+            OR JSON_VALUE(content, '$.tool') = '{_JUDGE_CREDENTIAL_TOOL}'
             THEN COALESCE(JSON_VALUE(content, '$.tool'), '')
           ELSE LTRIM(CONCAT(
             COALESCE(
@@ -497,7 +504,7 @@ CASE
               END,
               NULLIF(JSON_VALUE(content, '$.artifacts[0].parts[0].text'), ''),
               CASE
-                WHEN JSON_VALUE(content, '$.tool') IS NOT NULL
+                WHEN NULLIF(JSON_VALUE(content, '$.tool'), '') IS NOT NULL
                   THEN {_judge_cut_sql(
                       "TO_JSON_STRING(content)", _JUDGE_MAX_JSON_CHARS
                   )}

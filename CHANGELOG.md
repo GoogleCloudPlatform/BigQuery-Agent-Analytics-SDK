@@ -215,9 +215,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name, arguments and result as JSON, and error messages. The Gemini API
   fallback follows the same rule; it used to cut every message at 120
   characters. One event's JSON is cut at 8,000 characters and the transcript at
-  200,000. Credential requests (`HITL_CREDENTIAL_REQUEST` and its completion)
-  show only the tool's name. Judge prompts get longer, so token use rises with
-  the size of the tool results.
+  200,000. Credential requests, including the `TOOL_PAUSED` row that ADK logs
+  with each one, show only the tool's name. Judge prompts get longer, so token
+  use rises with the size of the tool results.
 - **A context graph rebuild clears decisions a session no longer has, and keeps
   a kept span's candidates unique (#1242, #1201)** — when the decision
   extraction read rows for a session but they now give no decisions (every
