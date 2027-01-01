@@ -68,6 +68,7 @@ import math
 import numbers
 from typing import Any, Optional
 
+from google.api_core.exceptions import BadRequest
 from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
@@ -82,6 +83,7 @@ from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
 from .evaluators import _judge_cut_sql
+from .evaluators import _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
 from .evaluators import _JUDGE_EVENT_TEXT_SQL
 from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _whole_int
@@ -1865,6 +1867,23 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         self._warned_unlabeled_client = True
     return self._client
 
+  def _has_attributes(self, client: bigquery.Client) -> bool:
+    """Whether the events table has the ``attributes`` column.
+
+    The ADK plugin leaves it out of a table that it creates with
+    ``payload_column_denylist=["attributes"]``. A dry run returns the schema
+    without reading data, also for a wildcard ``table_id``. The filter is for
+    tables that only accept queries with one on the partition column.
+    """
+    job = client.query(
+        f"SELECT * FROM `{self.project_id}.{self.dataset_id}.{self.table_id}`"
+        " WHERE timestamp > CURRENT_TIMESTAMP()",
+        job_config=with_sdk_labels(
+            bigquery.QueryJobConfig(dry_run=True), feature="ai-ml"
+        ),
+    )
+    return any(column.name == "attributes" for column in job.schema)
+
   async def evaluate_recent_sessions(
       self,
       days: int = 1,
@@ -1906,13 +1925,19 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           table=self.table_id,
           endpoint=_escape_sql_quoted(endpoint),
       )
-      query_job = await loop.run_in_executor(
-          None,
-          lambda: client.query(query, job_config=job_config),
-      )
-      results = await loop.run_in_executor(
-          None, lambda: list(query_job.result())
-      )
+
+      def run(sql: str) -> list[Any]:
+        return list(client.query(sql, job_config=job_config).result())
+
+      try:
+        results = await loop.run_in_executor(None, run, query)
+      except BadRequest:
+        if await loop.run_in_executor(None, self._has_attributes, client):
+          raise
+        query = query.replace(
+            _JUDGE_EVENT_TEXT_SQL, _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
+        )
+        results = await loop.run_in_executor(None, run, query)
 
       evaluations = []
       for row in results:

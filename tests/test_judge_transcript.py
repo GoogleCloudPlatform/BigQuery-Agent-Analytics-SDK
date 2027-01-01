@@ -29,8 +29,11 @@ import json
 import re
 import sqlite3
 from types import MappingProxyType
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from google.api_core.exceptions import BadRequest
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics import evaluators
@@ -278,7 +281,9 @@ _TEMPLATES = pytest.mark.parametrize(
 )
 
 
-def _transcript_lines(connection, template, events, where="TRUE"):
+def _transcript_lines(
+    connection, template, events, where="TRUE", has_attributes=True
+):
   """The lines that *template* writes for the *events* that match *where*."""
   line_sql = re.search(
       r"STRING_AGG\((.*?),\s*'\\n' ORDER BY timestamp", template, re.DOTALL
@@ -299,6 +304,8 @@ def _transcript_lines(connection, template, events, where="TRUE"):
           for event_type, content, error, attributes in events
       ],
   )
+  if not has_attributes:
+    connection.execute("ALTER TABLE agent_events DROP COLUMN attributes")
   rows = connection.execute(
       f"SELECT {line_sql} FROM agent_events WHERE {where} ORDER BY rowid"
   )
@@ -389,6 +396,73 @@ def test_batch_evaluator_skips_events_without_a_session(connection, event_type):
   evaluator = BatchEvaluator("proj", "ds", client=client)
   results = asyncio.run(evaluator.evaluate_recent_sessions())
   assert [result.session_id for result in results] == ["s1"]
+
+
+def _events_table_client(columns):
+  """A client that rejects a query for a column that the table lacks."""
+
+  def query(sql, job_config):
+    if job_config.dry_run:
+      return SimpleNamespace(
+          schema=[bigquery.SchemaField(name, "STRING") for name in columns]
+      )
+    if "attributes" not in columns and re.search(r"\battributes\b", sql):
+      raise BadRequest("Unrecognized name: attributes at [8:28]")
+    scores = {"task_completion": 9, "efficiency": 8, "tool_usage": 7}
+    return MagicMock(result=lambda: [{"session_id": "s1", **scores}])
+
+  client = MagicMock(location="US")
+  client.query.side_effect = query
+  return client
+
+
+_COLUMNS = ["timestamp", "session_id", "event_type", "content", "error_message"]
+
+
+@pytest.mark.parametrize("has_attributes", [True, False])
+def test_batch_evaluator_reads_a_table_with_or_without_attributes(
+    connection, has_attributes
+):
+  client = _events_table_client(
+      _COLUMNS + ["attributes"] if has_attributes else _COLUMNS
+  )
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+  # Without the column any tool event could be a credential request.
+  expected = [
+      f"{event_type}: {content['tool']}"
+      if event_type.startswith("TOOL_") and not has_attributes
+      else line
+      for (event_type, content, _, _), line in zip(_EVENTS, _LINES)
+  ]
+  query = client.query.call_args.args[0]
+  lines = _transcript_lines(
+      connection, query, _EVENTS, has_attributes=has_attributes
+  )
+  assert lines == expected
+  assert "s3cret" not in "".join(lines)
+
+
+def test_batch_evaluator_does_not_retry_another_bad_request():
+  client = _events_table_client(_COLUMNS + ["attributes"])
+  answer = client.query.side_effect
+
+  def query(sql, job_config):
+    if not job_config.dry_run:
+      raise BadRequest("Invalid endpoint")
+    return answer(sql, job_config)
+
+  client.query.side_effect = query
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  assert asyncio.run(evaluator.evaluate_recent_sessions()) == []
+  evaluations = [
+      call.args[0]
+      for call in client.query.call_args_list
+      if not call.kwargs["job_config"].dry_run
+  ]
+  assert len(evaluations) == 1
 
 
 def _total_limit_sql(query):

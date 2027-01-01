@@ -334,7 +334,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credential requests, and also reads `LLM_RESPONSE`, `AGENT_RESPONSE`,
   `A2A_INTERACTION` and `TOOL_ERROR` rows. Its prompts get longer too. Events
   without a session ID are left out: one of them made the whole batch return
-  no scores.
+  no scores. On an events table without the `attributes` column
+  (`payload_column_denylist=["attributes"]`), a credential request can't be
+  told from other tool events, so they all show only the tool's name.
 - **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
   `bq-agent-sdk distribution` in the `frequently_asked` and
   `frequently_unanswered` modes added up only the `top_k` questions they

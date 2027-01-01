@@ -470,6 +470,15 @@ _JUDGE_CREDENTIAL_EVENTS = (
 )
 _JUDGE_CREDENTIAL_PAUSE_KIND = "hitl_credential"
 _JUDGE_CREDENTIAL_TOOL = "adk_request_credential"
+_JUDGE_CREDENTIAL_PAUSE_SQL = f"""\
+JSON_VALUE(attributes, '$.adk.pause_kind')
+              = '{_JUDGE_CREDENTIAL_PAUSE_KIND}'"""
+_JUDGE_TOOL_EVENTS = (
+    "TOOL_STARTING",
+    "TOOL_COMPLETED",
+    "TOOL_ERROR",
+    "TOOL_PAUSED",
+)
 
 
 def _judge_cut_sql(expression: str, limit: int) -> str:
@@ -488,8 +497,7 @@ def _judge_cut_sql(expression: str, limit: int) -> str:
 _JUDGE_EVENT_TEXT_SQL = f"""\
 CASE
           WHEN event_type IN {_JUDGE_CREDENTIAL_EVENTS}
-            OR JSON_VALUE(attributes, '$.adk.pause_kind')
-              = '{_JUDGE_CREDENTIAL_PAUSE_KIND}'
+            OR {_JUDGE_CREDENTIAL_PAUSE_SQL}
             OR JSON_VALUE(content, '$.tool') = '{_JUDGE_CREDENTIAL_TOOL}'
             THEN COALESCE(JSON_VALUE(content, '$.tool'), '')
           ELSE LTRIM(CONCAT(
@@ -516,6 +524,13 @@ CASE
             COALESCE(CONCAT(' error: ', NULLIF(error_message, '')), '')
           ), ' ')
         END"""
+
+# The same text for an events table without the ``attributes`` column. The pause
+# kind is unknown there, so any tool event could be a credential request and
+# shows only the tool's name.
+_JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL = _JUDGE_EVENT_TEXT_SQL.replace(
+    _JUDGE_CREDENTIAL_PAUSE_SQL, f"event_type IN {_JUDGE_TOOL_EVENTS}"
+)
 
 # The sessions that the judge scores, with each transcript cut to its limit.
 _JUDGE_SESSION_TRACES_SQL = (
