@@ -28,15 +28,22 @@ from datetime import timezone
 import json
 import re
 import sqlite3
+import threading
 from types import MappingProxyType
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import Forbidden
+from google.api_core.exceptions import ServiceUnavailable
+from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 import pytest
 
+from bigquery_agent_analytics import ai_ml_integration
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
+from bigquery_agent_analytics._telemetry import with_sdk_labels
 from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.client import _judge_event_text
 from bigquery_agent_analytics.client import Client
@@ -398,16 +405,27 @@ def test_batch_evaluator_skips_events_without_a_session(connection, event_type):
   assert [result.session_id for result in results] == ["s1"]
 
 
-def _events_table_client(columns):
-  """A client that rejects a query for a column that the table lacks."""
+def _events_table_client(columns, denied=()):
+  """A client that checks a query, or a dry run, against the table's columns.
+
+  It rejects one for ``attributes`` if the table lacks it, and one that reads a
+  *denied* column, as BigQuery does for a policy tag the caller has no access
+  to. Column names are case-insensitive.
+  """
+  names = {name.lower() for name in columns}
 
   def query(sql, job_config):
+    read = {name.lower() for name in re.findall(r"\w+", sql)}
+    if "SELECT *" in sql:
+      read |= names
+    if "attributes" in read - names:
+      raise BadRequest("Unrecognized name: attributes at [8:28]")
+    for name in read.intersection(denied):
+      raise Forbidden(f"Access Denied: no permission on column {name}")
     if job_config.dry_run:
       return SimpleNamespace(
           schema=[bigquery.SchemaField(name, "STRING") for name in columns]
       )
-    if "attributes" not in columns and re.search(r"\battributes\b", sql):
-      raise BadRequest("Unrecognized name: attributes at [8:28]")
     scores = {"task_completion": 9, "efficiency": 8, "tool_usage": 7}
     return MagicMock(result=lambda: [{"session_id": "s1", **scores}])
 
@@ -445,24 +463,141 @@ def test_batch_evaluator_reads_a_table_with_or_without_attributes(
   assert "s3cret" not in "".join(lines)
 
 
-def test_batch_evaluator_does_not_retry_another_bad_request():
-  client = _events_table_client(_COLUMNS + ["attributes"])
-  answer = client.query.side_effect
+def _run_rejected_evaluation(client, dry_run):
+  """Runs a batch whose query BigQuery rejects, and returns its query count.
+
+  *dry_run* answers the query that checks for the ``attributes`` column.
+  """
 
   def query(sql, job_config):
     if not job_config.dry_run:
       raise BadRequest("Invalid endpoint")
-    return answer(sql, job_config)
+    return dry_run(sql, job_config)
 
   client.query.side_effect = query
   evaluator = BatchEvaluator("proj", "ds", client=client)
   assert asyncio.run(evaluator.evaluate_recent_sessions()) == []
-  evaluations = [
-      call.args[0]
+  return sum(
+      not call.kwargs["job_config"].dry_run
       for call in client.query.call_args_list
-      if not call.kwargs["job_config"].dry_run
-  ]
-  assert len(evaluations) == 1
+  )
+
+
+@pytest.mark.parametrize("name", ["attributes", "ATTRIBUTES"])
+def test_batch_evaluator_does_not_retry_another_bad_request(caplog, name):
+  client = _events_table_client(_COLUMNS + [name])
+  assert _run_rejected_evaluation(client, client.query.side_effect) == 1
+  assert "Batch evaluation failed: 400 Invalid endpoint" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        [SimpleNamespace(schema=None)],
+        Forbidden("Access Denied"),
+        ServiceUnavailable("Try again"),
+        BadRequest("Unrecognized name: timestamp at [1:62]"),
+        BadRequest("Unrecognized name: attributes_extra at [1:8]"),
+        BadRequest("Unrecognized name: my_attributes at [1:8]"),
+    ],
+    ids=repr,
+)
+def test_batch_evaluator_reports_the_error_of_its_own_query(caplog, answer):
+  # What the dry run answers must not replace the error the user has to see.
+  dry_run = MagicMock(side_effect=answer)
+  assert _run_rejected_evaluation(MagicMock(location="US"), dry_run) == 1
+  dry_run.assert_called_once()
+  assert "Batch evaluation failed: 400 Invalid endpoint" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "POST https://bigquery.googleapis.com/bigquery/v2/projects/proj/jobs:"
+        " Unrecognized name: attributes at [1:8]",
+        "Unrecognized name: attributes; Did you mean attribute? at [1:8]",
+        "Unrecognized name: `attributes` at [1:8]",
+        "Unrecognized name: ATTRIBUTES at [1:8]",
+    ],
+)
+def test_batch_evaluator_recognizes_the_missing_column_error(message):
+  client = _events_table_client(_COLUMNS)
+  answer = client.query.side_effect
+
+  def query(sql, job_config):
+    if job_config.dry_run:
+      raise BadRequest(message)
+    return answer(sql, job_config)
+
+  client.query.side_effect = query
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
+@pytest.mark.parametrize("denied", ["user_id", "content_parts"])
+def test_batch_evaluator_needs_no_access_to_columns_it_does_not_read(denied):
+  client = _events_table_client(_COLUMNS + [denied], denied=[denied])
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
+def test_batch_evaluator_checks_for_attributes_with_a_labeled_dry_run():
+  client = _events_table_client(_COLUMNS)
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  _, dry_run, _ = client.query.call_args_list
+  # Without the filter, a table that requires one would reject the dry run.
+  assert dry_run.args[0] == (
+      "SELECT attributes FROM `proj.ds.agent_events`"
+      " WHERE timestamp > CURRENT_TIMESTAMP()"
+  )
+  job_config = dry_run.kwargs["job_config"]
+  assert job_config.dry_run
+  assert job_config.labels["sdk_feature"] == "ai-ml"
+
+
+def test_batch_evaluator_labels_every_query_before_it_changes_threads(
+    monkeypatch,
+):
+  threads = []
+
+  def label(job_config, **labels):
+    threads.append(threading.current_thread())
+    return with_sdk_labels(job_config, **labels)
+
+  monkeypatch.setattr(ai_ml_integration, "with_sdk_labels", label)
+  client = _events_table_client(_COLUMNS)
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  assert threads == [threading.current_thread()] * 3
+
+
+def test_batch_evaluator_gives_each_query_its_own_job_config(
+    caplog, monkeypatch
+):
+  table = _events_table_client(_COLUMNS)
+  job_configs = []
+
+  def query(self, sql, job_config):
+    job_configs.append(job_config)
+    return table.query(sql, job_config=job_config)
+
+  monkeypatch.setattr(bigquery.Client, "query", query)
+  client = LabeledBigQueryClient(
+      project="proj", credentials=AnonymousCredentials(), location="US"
+  )
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions(days=3, limit=7))
+  assert [result.session_id for result in results] == ["s1"]
+  # The client adds its labels to the config, and warns if it finds them there.
+  assert "reserved SDK label keys" not in caplog.text
+  first, _, second = job_configs
+  assert first is not second
+  assert first.to_api_repr() == second.to_api_repr()
+  parameters = {p.name: p.value for p in second.query_parameters}
+  assert parameters == {"days": 3, "limit": 7}
 
 
 def _total_limit_sql(query):

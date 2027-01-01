@@ -66,6 +66,7 @@ import json
 import logging
 import math
 import numbers
+import re
 from typing import Any, Optional
 
 from google.api_core.exceptions import BadRequest
@@ -1867,22 +1868,40 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         self._warned_unlabeled_client = True
     return self._client
 
-  def _has_attributes(self, client: bigquery.Client) -> bool:
+  def _has_attributes(
+      self, client: bigquery.Client, job_config: bigquery.QueryJobConfig
+  ) -> bool:
     """Whether the events table has the ``attributes`` column.
 
     The ADK plugin leaves it out of a table that it creates with
-    ``payload_column_denylist=["attributes"]``. A dry run returns the schema
-    without reading data, also for a wildcard ``table_id``. The filter is for
-    tables that only accept queries with one on the partition column.
+    ``payload_column_denylist=["attributes"]``. A dry run checks that without
+    reading data, also for a wildcard ``table_id``. It selects no other column,
+    because the caller may not be allowed to read all of them. The filter is
+    for tables that only accept queries with one on the partition column.
+
+    If the dry run fails for another reason, the column counts as present, so
+    that the caller reports the error it already has.
+
+    Args:
+        client: BigQuery client to run the query with.
+        job_config: Labeled dry-run config, built in the caller's thread.
     """
-    job = client.query(
-        f"SELECT * FROM `{self.project_id}.{self.dataset_id}.{self.table_id}`"
-        " WHERE timestamp > CURRENT_TIMESTAMP()",
-        job_config=with_sdk_labels(
-            bigquery.QueryJobConfig(dry_run=True), feature="ai-ml"
-        ),
-    )
-    return any(column.name == "attributes" for column in job.schema)
+    try:
+      client.query(
+          "SELECT attributes FROM"
+          f" `{self.project_id}.{self.dataset_id}.{self.table_id}`"
+          " WHERE timestamp > CURRENT_TIMESTAMP()",
+          job_config=job_config,
+      )
+    except BadRequest as e:
+      return not re.search(
+          r"Unrecognized name:\s*(?:`attributes`|attributes\b)",
+          str(e),
+          re.IGNORECASE,
+      )
+    except Exception:
+      return True
+    return True
 
   async def evaluate_recent_sessions(
       self,
@@ -1898,15 +1917,20 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of BatchEvaluationResult objects.
     """
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("days", "INT64", days),
-            bigquery.ScalarQueryParameter("limit", "INT64", limit),
-        ]
-    )
-    job_config = with_sdk_labels(
-        job_config, feature="ai-ml", ai_function="ai-generate"
-    )
+
+    def make_job_config() -> bigquery.QueryJobConfig:
+      # LabeledBigQueryClient writes its labels to the config it is given and
+      # warns if they are already there, so each query needs its own.
+      return with_sdk_labels(
+          bigquery.QueryJobConfig(
+              query_parameters=[
+                  bigquery.ScalarQueryParameter("days", "INT64", days),
+                  bigquery.ScalarQueryParameter("limit", "INT64", limit),
+              ]
+          ),
+          feature="ai-ml",
+          ai_function="ai-generate",
+      )
 
     loop = asyncio.get_event_loop()
     try:
@@ -1926,18 +1950,27 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           endpoint=_escape_sql_quoted(endpoint),
       )
 
-      def run(sql: str) -> list[Any]:
+      def run(sql: str, job_config: bigquery.QueryJobConfig) -> list[Any]:
         return list(client.query(sql, job_config=job_config).result())
 
       try:
-        results = await loop.run_in_executor(None, run, query)
+        results = await loop.run_in_executor(
+            None, run, query, make_job_config()
+        )
       except BadRequest:
-        if await loop.run_in_executor(None, self._has_attributes, client):
+        dry_run_config = with_sdk_labels(
+            bigquery.QueryJobConfig(dry_run=True), feature="ai-ml"
+        )
+        if await loop.run_in_executor(
+            None, self._has_attributes, client, dry_run_config
+        ):
           raise
         query = query.replace(
             _JUDGE_EVENT_TEXT_SQL, _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
         )
-        results = await loop.run_in_executor(None, run, query)
+        results = await loop.run_in_executor(
+            None, run, query, make_job_config()
+        )
 
       evaluations = []
       for row in results:
