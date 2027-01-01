@@ -55,6 +55,11 @@ _VIEW_COLUMNS = [
     "total_ms",
     "time_to_first_token_ms",
 ]
+# The only event types on which the view shows a tool name, a pause kind, or
+# a model name.
+_TOOL_EVENTS = ("TOOL_STARTING", "TOOL_COMPLETED", "TOOL_PAUSED", "TOOL_ERROR")
+_PAUSE_EVENTS = ("TOOL_PAUSED", "TOOL_COMPLETED")
+_LLM_EVENTS = ("LLM_REQUEST", "LLM_RESPONSE", "LLM_ERROR")
 _QUESTIONS = {q["id"]: q for q in _ASSET["questions"]}
 _WINDOW = {k: _ASSET["fixture"][k] for k in ("start_time", "end_time")}
 _EVENTS = [
@@ -307,6 +312,35 @@ def test_view_exposes_only_the_allowed_columns():
   assert list(_view_rows()[0]) == _VIEW_COLUMNS
 
 
+def test_view_statement_has_the_expected_structure():
+  # bq query "$(cat ...)" can interpret a leading SQL comment as a flag.
+  assert not _VIEW_SQL.startswith("--")
+  statement = re.sub(r"\A/\*.*?\*/\n", "", _VIEW_HEADER, flags=re.DOTALL)
+  first, *columns, last = statement.split("\n")
+  # The view goes in its own dataset, so that it can be shared without the
+  # raw table.
+  assert first == (
+      "CREATE OR REPLACE VIEW"
+      " `{{PROJECT}}.{{VIEW_DATASET}}.curated_events_v1` ("
+  )
+  assert last == ")"
+  # Every column has a description, and a comma unless it is the last one.
+  assert len(columns) == len(_VIEW_COLUMNS)
+  commas = [","] * (len(_VIEW_COLUMNS) - 1) + [""]
+  for line, name, comma in zip(columns, _VIEW_COLUMNS, commas):
+    assert re.fullmatch(
+        rf'  {name} OPTIONS \(description = "[^"]+"\){comma}', line
+    )
+  assert _VIEW_QUERY.startswith("SELECT\n")
+  assert _VIEW_QUERY.endswith("\nFROM `{{PROJECT}}.{{DATASET}}.{{TABLE}}`\n")
+  assert set(re.findall(r"\{\{(\w+)\}\}", _VIEW_SQL)) == {
+      "PROJECT",
+      "VIEW_DATASET",
+      "DATASET",
+      "TABLE",
+  }
+
+
 @pytest.mark.parametrize(
     "event_type",
     [
@@ -314,7 +348,9 @@ def test_view_exposes_only_the_allowed_columns():
         "LLM_REQUEST",
         "LLM_RESPONSE",
         "LLM_ERROR",
+        "TOOL_STARTING",
         "TOOL_COMPLETED",
+        "TOOL_PAUSED",
         "TOOL_ERROR",
         "CUSTOM_EVENT",
         None,
@@ -324,10 +360,13 @@ def test_view_does_not_leak_private_values(event_type):
   secret = "PRIVATE"
   content = {k: secret for k in ("text", "prompt", "response", "args")}
   content["usage"] = {k: secret for k in ("prompt", "completion", "total")}
-  attributes = {"custom_tags": secret, "input_tokens": secret}
-  if event_type not in ("TOOL_COMPLETED", "TOOL_ERROR"):
+  adk = {"function_call_id": secret}
+  attributes = {"custom_tags": secret, "input_tokens": secret, "adk": adk}
+  if event_type not in _TOOL_EVENTS:
     content["tool"] = secret
-  if event_type not in ("LLM_REQUEST", "LLM_RESPONSE", "LLM_ERROR"):
+  if event_type not in _PAUSE_EVENTS:
+    adk["pause_kind"] = secret
+  if event_type not in _LLM_EVENTS:
     attributes.update(model=secret, model_version=secret)
   event = {
       "timestamp": "2026-01-01T00:00:00Z",
@@ -350,6 +389,53 @@ def test_view_does_not_leak_private_values(event_type):
   assert secret not in json.dumps(row)
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    [*_TOOL_EVENTS, *_LLM_EVENTS, "USER_MESSAGE_RECEIVED", None],
+)
+def test_view_shows_names_only_on_their_event_types(event_type):
+  event = {
+      "timestamp": "2026-01-01T00:00:00Z",
+      "event_type": event_type,
+      "content": {"tool": " search "},
+      "attributes": {
+          "adk": {"pause_kind": " tool "},
+          "model": " m ",
+          "model_version": " v ",
+      },
+  }
+  (row,) = _view_rows([event])
+  assert row["tool"] == ("search" if event_type in _TOOL_EVENTS else None)
+  assert row["pause_kind"] == ("tool" if event_type in _PAUSE_EVENTS else None)
+  assert row["model"] == ("m" if event_type in _LLM_EVENTS else None)
+  assert row["model_version"] == ("v" if event_type in _LLM_EVENTS else None)
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_view_shows_blank_names_as_null(blank):
+  names = ("tool", "pause_kind", "model", "model_version")
+  event = {
+      "timestamp": "2026-01-01T00:00:00Z",
+      "content": {"tool": blank},
+      "attributes": {
+          "adk": {"pause_kind": blank},
+          "model": blank,
+          "model_version": blank,
+      },
+  }
+  for event_type in ("TOOL_PAUSED", "LLM_RESPONSE"):
+    (row,) = _view_rows([{**event, "event_type": event_type}])
+    assert {row[name] for name in names} == {None}
+
+
+@pytest.mark.parametrize(
+    "logged,shown", [(" planner ", "planner"), ("", None), (" ", None)]
+)
+def test_view_trims_agent_names(logged, shown):
+  (row,) = _view_rows([_response(agent=logged)])
+  assert row["agent"] == shown
+
+
 def test_view_error_flag_matches_the_sdk():
   assert f"  {ERROR_SQL_PREDICATE} AS is_error,\n" in _VIEW_QUERY
 
@@ -362,11 +448,22 @@ def test_view_keys_are_hashes_or_null():
   def sha256(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
-  assert keys(session_id=" s ") == (sha256("s"), sha256("t|a"))
+  # Each ID is hashed before the two are joined.
+  call_key = sha256(sha256("t") + ":" + sha256("a"))
+  assert keys(session_id=" s ") == (sha256("s"), call_key)
   for missing in (None, "", " "):
     assert keys(session_id=missing)[0] is None
   assert keys(trace_id="")[1] is None
   assert keys(span="")[1] is None
+  for missing in (None, " "):
+    assert keys(trace_id=missing)[1] is None
+    assert keys(span=missing)[1] is None
+  assert keys(trace_id=" t ", span=" a ")[1] == call_key
+  # IDs that would join to the same text must still get different keys.
+  for separator in ("|", ":"):
+    left = keys(trace_id=f"a{separator}b", span="c")[1]
+    right = keys(trace_id="a", span=f"b{separator}c")[1]
+    assert left != right
 
 
 def test_view_reads_every_token_count_format():
@@ -440,6 +537,28 @@ def test_stream_that_fails_partway_is_not_a_successful_call(name, failure):
   assert _rows(name, events=[chunk, {**_response(), **failure}]) == []
 
 
+def test_streamed_call_uses_its_first_token_time_and_its_full_elapsed_time():
+  chunks = [
+      _response(latency_ms={"total_ms": 40, "time_to_first_token_ms": 22}),
+      _response(latency_ms={"total_ms": 90, "time_to_first_token_ms": 70}),
+  ]
+  assert _rows("time_to_first_token", events=chunks)[0]["p50_ms"] == 22
+  assert _rows("llm_latency_by_model", events=chunks)[0]["p50_ms"] == 90
+
+
+def test_request_latency_is_ignored():
+  latency = {"total_ms": 999, "time_to_first_token_ms": 1}
+  request = {**_response(latency_ms=latency), "event_type": "LLM_REQUEST"}
+  (view_row,) = _view_rows([request])
+  # The view keeps total_ms on every row, because tool events need it too.
+  assert view_row["total_ms"] == 999
+  assert view_row["time_to_first_token_ms"] is None
+  latency = {"total_ms": 44, "time_to_first_token_ms": 22}
+  events = [request, _response(latency_ms=latency)]
+  assert _rows("llm_latency_by_model", events=events)[0]["p50_ms"] == 44
+  assert _rows("time_to_first_token", events=events)[0]["p50_ms"] == 22
+
+
 @pytest.mark.parametrize(
     "usage", [{"prompt_token_count": 7}, {"candidates_token_count": 7}]
 )
@@ -491,8 +610,33 @@ def test_tool_name_is_taken_from_any_row_of_the_call():
     assert _rows(name, events=events[:1])[0]["tool"] == "(unknown)"
 
 
+@pytest.mark.parametrize("blank", ["", " "])
+def test_blank_names_are_reported_as_unknown(blank):
+  attributes = {"model": blank, "model_version": blank}
+  call = _response(agent=blank, attributes=attributes, content={"tool": blank})
+  for name in (
+      "llm_latency_by_model",
+      "time_to_first_token",
+      "tokens_by_model",
+  ):
+    assert [r["model"] for r in _rows(name, events=[call])] == ["(unknown)"]
+  rows = _rows("top_token_agents", events=[call])
+  assert [r["agent"] for r in rows] == ["(unknown)"]
+  call["event_type"] = "TOOL_ERROR"
+  for name in ("top_error_tools", "tool_failure_rate", "slowest_tools"):
+    assert [r["tool"] for r in _rows(name, events=[call])] == ["(unknown)"]
+
+
 @pytest.mark.parametrize(
-    "ids", [{"trace_id": None}, {"trace_id": ""}, {"span_id": ""}]
+    "ids",
+    [
+        {"trace_id": None},
+        {"trace_id": ""},
+        {"span_id": ""},
+        {"trace_id": " "},
+        {"span_id": " "},
+        {"trace_id": " ", "span_id": " "},
+    ],
 )
 def test_rows_without_a_call_key_are_not_counted_as_calls(ids):
   events = [{**_response(), **ids}]
@@ -502,6 +646,21 @@ def test_rows_without_a_call_key_are_not_counted_as_calls(ids):
   events = [{**events[0], "event_type": "TOOL_COMPLETED"}]
   for name in ("tool_failure_rate", "slowest_tools"):
     assert _rows(name, events=events) == []
+
+
+def test_padded_ids_belong_to_the_same_call():
+  events = [_response(), _response(trace_id=" t ", span=" a ")]
+  rows = _rows("tokens_by_model", events=events)
+  assert [row["calls"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("separator", ["|", ":"])
+def test_calls_whose_ids_join_to_the_same_text_stay_separate(separator):
+  healthy = _response(trace_id=f"a{separator}b", span="c")
+  failed = _response(trace_id="a", span=f"b{separator}c")
+  failed["event_type"] = "LLM_ERROR"
+  rows = _rows("llm_latency_by_model", events=[healthy, failed])
+  assert [row["successful_calls"] for row in rows] == [1]
 
 
 @pytest.mark.parametrize(

@@ -32,8 +32,8 @@ error text, and raw session, trace, and span IDs. It returns these instead:
 | Column | Meaning |
 | --- | --- |
 | `is_error` | `BOOL` that matches `ERROR_SQL_PREDICATE` in the SDK |
-| `call_key` | Hash of `trace_id` and `span_id`, NULL if either is missing |
-| `session_key` | Hash of `session_id`, NULL if it is missing |
+| `call_key` | Hash of `trace_id` and `span_id`, NULL if either is missing or blank |
+| `session_key` | Hash of `session_id`, NULL if it is missing or blank |
 
 - **The view alone does not protect the raw table.** People who can read
   `agent_events` can still query it. Give them access to the view only, for
