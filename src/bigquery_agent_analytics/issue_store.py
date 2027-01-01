@@ -172,7 +172,6 @@ MARKED_NOT_AN_ISSUE = "not_an_issue"
 NOT_STOPPED = "not_stopped"
 CLOSED_BEFORE = "closed_before"
 NO_NEW_FAILURE = "no_new_failure"
-STOPPED_SINCE = "stopped_since"
 
 # Enough sessions means that, at the earlier rate, so many in a row without
 # the issue have a chance below this one. A frequent issue still needs
@@ -1538,10 +1537,11 @@ class IssueUpdate:
   Attributes:
     check: the check itself.
     status: the status before this call.
-    action: ``close``, ``reopen`` or ``none``.
+    action: ``close``, ``reopen`` or ``none``. An issue that is already
+      ``resolved`` is closed again if it failed since and this fix stopped it.
     reason: for ``none``, why: ``not_an_issue``, ``not_stopped``,
-      ``closed_before``, ``no_new_failure`` or ``stopped_since``. For the
-      others, the text that is stored with the event.
+      ``closed_before`` or ``no_new_failure``. For the others, the text that
+      is stored with the event.
     applied: whether an event was written. False for a preview.
   """
 
@@ -1557,10 +1557,16 @@ class IssueUpdate:
       first = f"Nothing to do: the issue is {self.status} ({self.reason})"
     else:
       new = ISSUE_RESOLVED if self.action == ACTION_CLOSE else ISSUE_OPEN
-      first = (
-          f"{'Changed' if self.applied else 'Would change'} the status from"
-          f" {self.status} to {new}"
-      )
+      if new == self.status:
+        first = (
+            f"{'Kept' if self.applied else 'Would keep'} the status {new}, now"
+            f" closed by deployment {self.check.fix.deployment!r}"
+        )
+      else:
+        first = (
+            f"{'Changed' if self.applied else 'Would change'} the status from"
+            f" {self.status} to {new}"
+        )
     if self.action == ACTION_REOPEN:
       # The check is of the fix that was asked for, and need not say why.
       first = f"{first}\n{self.reason}"
@@ -2182,13 +2188,13 @@ def update_issue_from_check(
   * **Close:** the issue is ``open`` or ``in_progress`` and the answer is
     ``stopped``. The event is ``resolved`` by ``production_check``, and its
     reason holds the check's numbers.
-  * **Reopen:** the issue is ``resolved`` and has a newer failure, and the
-    answer is not ``stopped``. The event is ``open``. If a check closed it, newer means since the deployment of the fix
+  * **Reopen:** the issue is ``resolved`` and has a newer failure. The event is
+    ``open``. If a check closed it, newer means since the deployment of the fix
     which that check looked at. Otherwise it means after ``decided_at``. The
     time that the session failed counts, not when that was recorded.
-
-  If the answer is ``stopped``, every newer failure is from before this fix, so
-  the issue stays ``resolved`` and nothing is written.
+  * **Close again:** the issue is ``resolved`` and has a newer failure, but this
+    fix was deployed later and the answer is ``stopped``. The event is
+    ``resolved`` as above, so from now on newer means since this deployment.
 
   A check of one deployment closes an issue once. If the issue was opened again
   since, by a failure or by a person, it takes a new fix or a person to close
@@ -2239,10 +2245,15 @@ def update_issue_from_check(
       since = current["decided_at"] + timedelta(microseconds=1)
       closed = "the issue was resolved"
     failed = _failed_since(client, issue_id, since)
-    if failed and check.answer == ANSWER_STOPPED:
-      # They all failed before this fix. Opening the issue would only leave it
-      # for the next call to close.
-      reason = STOPPED_SINCE
+    if (
+        failed
+        and check.answer == ANSWER_STOPPED
+        and check.fix.deployed_at > since
+        and not current["closed_before"]
+    ):
+      # They all failed before this fix. Without an event they would reopen the
+      # issue as soon as the answer is no longer ``stopped``.
+      action = ACTION_CLOSE
     elif failed:
       action = ACTION_REOPEN
       reason = f"Sessions that failed with the issue since {closed}: {failed}"
@@ -2252,6 +2263,7 @@ def update_issue_from_check(
     reason = CLOSED_BEFORE
   else:
     action = ACTION_CLOSE
+  if action == ACTION_CLOSE:
     reason = (
         f"{check.summary()}\nCompared with the sessions since"
         f" {_utc(check.baseline_start)}"

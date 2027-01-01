@@ -701,14 +701,14 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
 | `action` | When | Event |
 | --- | --- | --- |
 | `close` | the issue is `open` or `in_progress`, and the answer is `stopped` | `resolved`, decided by `production_check`, with the `deployment` and, in `reason`, the numbers of the check |
-| `reopen` | the issue is `resolved` and has a newer failure, and the answer is not `stopped` | `open` |
+| `close` | the issue is `resolved` and has a newer failure, but only from before this fix, and the answer is `stopped` | the same, so the issue stays `resolved`, now by this fix |
+| `reopen` | the issue is `resolved` and has a newer failure, and the row above doesn't apply | `open` |
 | `none` | `reason` says why | none |
 
 | `reason` of `none` | Meaning |
 | --- | --- |
 | `not_stopped` | the answer is `still_happening` or `not_enough_data`; see `check` |
 | `no_new_failure` | the issue is resolved, and nothing newer failed |
-| `stopped_since` | the issue is resolved and failed again, but only before the fix that is checked here |
 | `closed_before` | a check of this deployment closed the issue once, and it was opened again since |
 | `not_an_issue` | a person said so, and that is never changed here |
 
@@ -723,9 +723,11 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
 - **The answer is about the fix that you name.** The issue can reopen for a
   failure from before that fix, so `check.answer` can be `not_enough_data`.
   `summary()` then says since when the sessions are counted. If the answer is
-  `stopped`, the issue stays resolved, and `reopened_count` doesn't count the
-  failures in between. To have them counted, run this before the next fix is
-  deployed.
+  `stopped` and the fix is newer, it becomes the one that closed the issue:
+  from then on only a failure since its deployment is a newer one, and
+  `resolved_by` is `production_check`, also if a person had closed it.
+  `reopened_count` doesn't count the failures in between. To have them counted,
+  run this before the next fix is deployed.
 - **One deployment closes an issue once.** If it was opened again since, by a
   failure or by a person, the same check doesn't overrule that. Record the next
   fix and check that one, or let a person decide.
@@ -747,6 +749,10 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
   WHERE status = 'resolved'
   GROUP BY resolved_by
   ```
+
+  This covers the issues that are closed now. One that is open again is not in
+  it, and `resolved_by` is who closed the issue last, not whose closing failed.
+  `agent_issue_events` has every change.
 
 - **What it does not do.** It runs when you call it, for one issue. It sends no
   alert, and closes nothing in another tracker.

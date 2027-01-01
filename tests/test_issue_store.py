@@ -5490,6 +5490,7 @@ def _statuses(bq):
 
 
 CLOSED = ("resolved", "production_check", "april")
+MAY = DEPLOYED + timedelta(days=5)
 
 
 class TestUpdateIssueAcceptanceCriteria:
@@ -5712,10 +5713,10 @@ class TestUpdateIssue:
     _record(client, _run_of("more", 3, kind, after=True))
     assert _update(client, april).action == "none"
 
-  @pytest.mark.parametrize("closer", ["person", "april"])
-  def test_a_later_fix_stopped_it(self, bq, client, april, closer):
+  @pytest.fixture(params=["person", "april"])
+  def stopped_by_may(self, request, bq, client, april):
     """It failed after it was closed, and a newer fix stopped it since."""
-    if closer == "person":
+    if request.param == "person":
       _record(client, _baseline())
       set_issue_status(
           client,
@@ -5729,24 +5730,119 @@ class TestUpdateIssue:
       _stopped(client)
       _update(client, april)
       _fails(client, "back")
-    second = DEPLOYED + timedelta(days=5)
-    _fix(client, april, deployment="may", deployed_at=second)
-    written = _statuses(bq)
+    _fix(client, april, deployment="may", deployed_at=MAY)
     # Too few sessions yet, so nothing says that it stopped.
     early = update_issue_from_check(client, april, "may")
     assert (early.check.answer, early.action) == ("not_enough_data", "reopen")
-    _record(client, [_check(f"l{i}", ended=second + HOUR) for i in range(80)])
-    for _ in range(2):
-      found = _update(client, april, "may")
-      assert found.check.answer == "stopped"
-      assert (found.status, found.action) == ("resolved", "none")
-      assert (found.reason, found.applied) == ("stopped_since", False)
+    _record(client, [_check(f"l{i}", ended=MAY + HOUR) for i in range(80)])
+    return april
+
+  def test_a_later_fix_stopped_it(self, bq, client, stopped_by_may):
+    written = _statuses(bq)
+    planned = update_issue_from_check(client, stopped_by_may, "may")
+    assert planned.summary().startswith(
+        "Would keep the status resolved, now closed by deployment 'may'\n"
+        "stopped\n"
+    )
+    found = _update(client, stopped_by_may, "may")
+    assert (found.status, found.action, found.applied) == (
+        "resolved",
+        "close",
+        True,
+    )
+    assert found.summary().startswith("Kept the status resolved, now closed")
+    assert "Compared with the sessions since" in found.reason
+    again = _update(client, stopped_by_may, "may")
+    assert (again.action, again.reason) == ("none", "no_new_failure")
+    written += [("resolved", "production_check", "may")]
     assert _statuses(bq) == written
-    # A failure since the second fix opens it, once.
-    _fails(client, "again", failed_at=second + timedelta(hours=2))
-    assert _update(client, april, "may").action == "reopen"
-    assert _update(client, april, "may").action == "none"
-    assert len(_statuses(bq)) == len(written) + 1
+    (row,) = _summary(bq)
+    assert (row["status"], row["resolved_by"], row["reopened_count"]) == (
+        "resolved",
+        "production_check",
+        0,
+    )
+    # A failure since the second fix opens it, once, and is counted from there.
+    _fails(client, "again", failed_at=MAY + timedelta(hours=2))
+    found = _update(client, stopped_by_may, "may")
+    assert found.action == "reopen"
+    assert found.reason.endswith("since deployment 'may': 1")
+    assert _update(client, stopped_by_may, "may").action == "none"
+    assert _statuses(bq) == written + [("open", None, None)]
+
+  @pytest.mark.parametrize(
+      "later", ["not_finished", "no_diagnosis", "new_rules", "june"]
+  )
+  def test_what_failed_before_a_later_fix_stays_closed(
+      self, bq, client, stopped_by_may, later
+  ):
+    """Also when the answer is no longer ``stopped``."""
+    _update(client, stopped_by_may, "may")
+    written = _statuses(bq)
+    ended = MAY + 2 * HOUR
+    deployment = "may"
+    if later == "not_finished":
+      _record(client, [_check("x", "not_finished", ended=ended)])
+    elif later == "no_diagnosis":
+      sessions = [_check("x", "failed_clear", ended=ended)]
+      _record(client, sessions, diagnose=False)
+    elif later == "new_rules":
+      _record(client, [_check("x", ended=ended, rules_version="new")])
+    else:
+      deployment = "june"
+      june = MAY + timedelta(days=5)
+      _fix(client, stopped_by_may, deployment=deployment, deployed_at=june)
+    found = _update(client, stopped_by_may, deployment)
+    assert found.check.answer == "not_enough_data"
+    assert (found.action, found.reason) == ("none", "no_new_failure")
+    assert _statuses(bq) == written
+
+  def test_a_later_fix_that_was_overruled(self, bq, client, april):
+    """It closed the issue before, so it can't keep it closed either."""
+    _stopped(client)
+    _fix(client, april, deployment="may", deployed_at=MAY)
+    _record(client, [_check(f"l{i}", ended=MAY + HOUR) for i in range(80)])
+    assert _update(client, april, "may").action == "close"
+    set_issue_status(client, april, "open", reason="Seen it again.")
+    assert _update(client, april).action == "close"
+    _fails(client, "late", failed_at=DEPLOYED + timedelta(days=2))
+    found = _update(client, april, "may")
+    assert found.check.answer == "stopped"
+    assert found.action == "reopen"
+    assert found.reason.endswith("since deployment 'april': 1")
+    found = _update(client, april, "may")
+    assert (found.action, found.reason) == ("none", "closed_before")
+    assert _status(bq) == "open"
+
+  def test_a_failure_stored_during_the_check(self, bq, client, april):
+    """The check didn't see it, and it is not from before the fix."""
+    _stopped(client)
+    _update(client, april)
+    _fix(client, april, deployment="same", deployed_at=DEPLOYED)
+    counted = []
+
+    def fail_first(sql):
+      if "@baseline_start" in sql:
+        counted.append(sql)
+        if len(counted) == 2:
+          bq.before = lambda sql: None
+          _fails(client, "back")
+
+    bq.before = fail_first
+    found = _update(client, april, "same")
+    assert len(counted) == 2
+    assert (found.check.answer, found.action) == ("stopped", "reopen")
+
+  def test_only_a_closed_issue_has_a_closer(self, bq, client, april):
+    set_issue_status(
+        client, april, "resolved", reason="Gone.", decided_by="person"
+    )
+    bq.db.execute(
+        "UPDATE `test-project.analytics.agent_issue_events`"
+        " SET status = 'open' WHERE event_type = 'status'"
+    )
+    (row,) = _summary(bq)
+    assert (row["status"], row["resolved_by"]) == ("open", None)
 
   def test_other_issues_are_left_alone(self, client, april):
     other = create_issue(client, SEARCH)
