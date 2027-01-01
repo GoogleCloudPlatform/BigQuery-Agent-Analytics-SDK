@@ -75,6 +75,7 @@ from .categorical_evaluator import _build_evaluation_inputs_parameter
 from .categorical_evaluator import _CategoricalEvaluationInput
 from .categorical_evaluator import _normalize_categorical_evaluation_inputs
 from .categorical_evaluator import _spans_to_categorical_transcript
+from .categorical_evaluator import _trace_content_text
 from .categorical_evaluator import _validated_context_mapping
 from .categorical_evaluator import build_ai_classify_query
 from .categorical_evaluator import build_ai_generate_query
@@ -93,6 +94,12 @@ from .categorical_evaluator import parse_categorical_row
 from .categorical_evaluator import parse_classify_row
 from .evaluators import _AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE as AI_GENERATE_JUDGE_BATCH_QUERY
 from .evaluators import _escape_sql_quoted
+from .evaluators import _JUDGE_CREDENTIAL_EVENTS
+from .evaluators import _JUDGE_CREDENTIAL_PAUSE_KIND
+from .evaluators import _JUDGE_CREDENTIAL_TOOL
+from .evaluators import _JUDGE_CUT_MARKER
+from .evaluators import _JUDGE_MAX_JSON_CHARS
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _LEGACY_LLM_JUDGE_BATCH_QUERY as LLM_JUDGE_BATCH_QUERY
 from .evaluators import _parse_json_from_text
 from .evaluators import _render_ai_generate_judge_query as render_ai_generate_judge_query
@@ -840,6 +847,78 @@ class ErrorHistoryResult:
   max_bytes_billed: int
   summary: str
   error: Optional[str] = None
+
+
+def _judge_event_text(span: Span) -> str:
+  """One span's text in the Gemini API judge's transcript.
+
+  The same rule as ``evaluators._JUDGE_EVENT_TEXT_SQL``, so a tool event keeps
+  its arguments, result and error. ``Span.summary`` is for display: it is
+  empty for a tool event and cuts everything at 120 characters. It is only
+  the fallback, for content that has none of the fields the SQL reads.
+  """
+  content = _plain_json(span.content)
+  content = content if isinstance(content, dict) else {}
+  tool = _trace_content_text({"tool": content.get("tool")})
+  if _is_judge_credential_event(span, tool):
+    return tool
+
+  response = content.get("response")
+  text = _trace_content_text({"text_summary": content.get("text_summary")})
+  if not text and isinstance(response, (dict, list)):
+    text = _judge_json(response)
+  elif not text:
+    text = _trace_content_text({"response": response})
+  if not text:
+    text = _trace_content_text({"artifacts": content.get("artifacts")})
+  if not text and tool:
+    text = _judge_json(content)
+  if not text and not span.error_message:
+    summary = span.summary
+    text = summary if isinstance(summary, str) else ""
+  if span.error_message:
+    text = f"{text} error: {span.error_message}"
+  # Only spaces, as the SQL's two-argument LTRIM does.
+  return text.lstrip(" ")
+
+
+def _is_judge_credential_event(span: Span, tool: str) -> bool:
+  """Whether *span* can hold credentials, by the same rule as the SQL."""
+  attributes = _plain_json(span.attributes)
+  adk = attributes.get("adk") if isinstance(attributes, dict) else None
+  pause_kind = adk.get("pause_kind") if isinstance(adk, dict) else None
+  return (
+      _judge_event_type(span) in _JUDGE_CREDENTIAL_EVENTS
+      or pause_kind == _JUDGE_CREDENTIAL_PAUSE_KIND
+      or tool == _JUDGE_CREDENTIAL_TOOL
+  )
+
+
+def _judge_event_type(span: Span) -> Any:
+  """The event type's text, also for a span made with an ``EventType``."""
+  event_type = span.event_type
+  return event_type.value if isinstance(event_type, Enum) else event_type
+
+
+def _plain_json(value: Any) -> Any:
+  """*value* with every mapping in it as a ``dict``."""
+  if isinstance(value, Mapping):
+    return {key: _plain_json(item) for key, item in value.items()}
+  if isinstance(value, (list, tuple)):
+    return [_plain_json(item) for item in value]
+  return value
+
+
+def _judge_json(value: Any) -> str:
+  """*value* as the compact JSON BigQuery writes, cut to the judge's limit."""
+  text = json.dumps(
+      value, ensure_ascii=False, separators=(",", ":"), default=str
+  )
+  return _judge_cut(text, _JUDGE_MAX_JSON_CHARS)
+
+
+def _judge_cut(text: str, limit: int) -> str:
+  return text if len(text) <= limit else text[:limit] + _JUDGE_CUT_MARKER
 
 
 def _judge_score(value: Any) -> Optional[float]:
@@ -3482,8 +3561,10 @@ class Client:
     async def evaluate_trace(trace):
       trace_lines = []
       for span in trace.spans:
-        trace_lines.append(f"{span.event_type}: {span.summary}")
-      trace_text = "\n".join(trace_lines)
+        trace_lines.append(
+            f"{_judge_event_type(span)}: {_judge_event_text(span)}"
+        )
+      trace_text = _judge_cut("\n".join(trace_lines), _JUDGE_MAX_TRACE_CHARS)
       final = trace.final_response or ""
 
       return await evaluator.evaluate_session(

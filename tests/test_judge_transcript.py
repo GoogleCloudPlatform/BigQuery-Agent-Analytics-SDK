@@ -1,0 +1,424 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The LLM judge's transcript keeps what the agent's tools were given and said.
+
+The rows below have the shapes the ADK plugin writes. The BigQuery judges
+build one transcript line per event in SQL, so these tests run that
+expression in SQLite with the BigQuery functions it calls registered as
+Python functions. The Gemini API judge builds its lines in Python.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
+import json
+import re
+import sqlite3
+from types import MappingProxyType
+from unittest.mock import MagicMock
+
+import pytest
+
+from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics.client import _judge_event_text
+from bigquery_agent_analytics.client import Client
+from bigquery_agent_analytics.system_evaluator import SessionScore
+from bigquery_agent_analytics.trace import EventType
+from bigquery_agent_analytics.trace import Span
+from bigquery_agent_analytics.trace import Trace
+
+_T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_QUESTION = "What does order 1042 cost, and when will it arrive? " * 4
+_LONG = "x" * 9000
+
+
+def _cut(text, limit=8000):
+  return text[:limit] + " ... [truncated]"
+
+
+# (event type, content, error message) and the transcript line for it.
+_CASES = [
+    (
+        ("USER_MESSAGE_RECEIVED", {"text_summary": _QUESTION}, None),
+        f"USER_MESSAGE_RECEIVED: {_QUESTION}",
+    ),
+    (
+        ("LLM_RESPONSE", {"response": "call: get_order"}, None),
+        "LLM_RESPONSE: call: get_order",
+    ),
+    (
+        ("TOOL_STARTING", {"tool": "get_order", "args": {"id": 1042}}, None),
+        'TOOL_STARTING: {"tool":"get_order","args":{"id":1042}}',
+    ),
+    (
+        (
+            "TOOL_COMPLETED",
+            {"tool": "get_order", "result": {"total": "$87.50"}},
+            None,
+        ),
+        'TOOL_COMPLETED: {"tool":"get_order","result":{"total":"$87.50"}}',
+    ),
+    (
+        (
+            "A2A_INTERACTION",
+            {"artifacts": [{"parts": [{"kind": "text", "text": "Ships."}]}]},
+            None,
+        ),
+        "A2A_INTERACTION: Ships.",
+    ),
+    # The ADK plugin's format for a turn with text and a tool call.
+    (
+        (
+            "LLM_RESPONSE",
+            {"response": "text: 'Let me check.' | call: get_order"},
+            None,
+        ),
+        "LLM_RESPONSE: text: 'Let me check.' | call: get_order",
+    ),
+    (("INVOCATION_COMPLETED", None, None), "INVOCATION_COMPLETED: "),
+    # An error keeps the call that failed.
+    (
+        (
+            "TOOL_ERROR",
+            {"tool": "get_order", "args": {"id": 7}},
+            "Order not found",
+        ),
+        (
+            'TOOL_ERROR: {"tool":"get_order","args":{"id":7}}'
+            " error: Order not found"
+        ),
+    ),
+    (("LLM_ERROR", None, "Quota exceeded"), "LLM_ERROR: error: Quota exceeded"),
+    # A final answer given through a tool is an object or an array.
+    (
+        ("AGENT_RESPONSE", {"response": {"total": "$87.50"}}, None),
+        'AGENT_RESPONSE: {"total":"$87.50"}',
+    ),
+    (
+        ("AGENT_RESPONSE", {"response": list(range(130))}, None),
+        "AGENT_RESPONSE: "
+        + json.dumps(list(range(130)), separators=(",", ":")),
+    ),
+    # An empty text field does not hide the tool event.
+    (
+        ("TOOL_COMPLETED", {"text_summary": "", "tool": "ping"}, None),
+        'TOOL_COMPLETED: {"text_summary":"","tool":"ping"}',
+    ),
+    # Credentials never reach the judge.
+    (
+        (
+            "HITL_CREDENTIAL_REQUEST",
+            {"tool": "login", "args": {"client_secret": "s3cret"}},
+            None,
+        ),
+        "HITL_CREDENTIAL_REQUEST: login",
+    ),
+    (
+        (
+            "HITL_CREDENTIAL_REQUEST_COMPLETED",
+            {"tool": "login", "result": {"auth_code": "s3cret"}},
+            "s3cret",
+        ),
+        "HITL_CREDENTIAL_REQUEST_COMPLETED: login",
+    ),
+    (
+        ("HITL_CREDENTIAL_REQUEST", {"args": {"client_secret": "s"}}, None),
+        "HITL_CREDENTIAL_REQUEST: ",
+    ),
+    # ADK logs the same request again as a paused tool, then its result.
+    (
+        (
+            "TOOL_PAUSED",
+            {
+                "tool": "adk_request_credential",
+                "args": {"authConfig": {"rawAuthCredential": "s3cret"}},
+            },
+            None,
+        ),
+        "TOOL_PAUSED: adk_request_credential",
+    ),
+    (
+        (
+            "TOOL_COMPLETED",
+            {"tool": "adk_request_credential", "result": {"code": "s3cret"}},
+            "s3cret",
+        ),
+        "TOOL_COMPLETED: adk_request_credential",
+    ),
+    (
+        (
+            "TOOL_PAUSED",
+            {"tool": "login", "args": {"client_secret": "s3cret"}},
+            None,
+            {"adk": {"pause_kind": "hitl_credential"}},
+        ),
+        "TOOL_PAUSED: login",
+    ),
+    # Any other pause keeps its arguments.
+    (
+        (
+            "TOOL_PAUSED",
+            {"tool": "approve", "args": {"amount": 5}},
+            None,
+            {"adk": {"pause_kind": "hitl_confirmation"}},
+        ),
+        'TOOL_PAUSED: {"tool":"approve","args":{"amount":5}}',
+    ),
+    # Empty fields, and text that is not ASCII or starts with a newline.
+    (("TOOL_COMPLETED", {"tool": "", "result": 1}, None), "TOOL_COMPLETED: "),
+    (("LLM_RESPONSE", {"response": ""}, ""), "LLM_RESPONSE: "),
+    (
+        ("LLM_RESPONSE", {"response": "\n  Hi"}, None),
+        "LLM_RESPONSE: \n  Hi",
+    ),
+    (
+        ("TOOL_COMPLETED", {"tool": "t", "result": "café"}, None),
+        'TOOL_COMPLETED: {"tool":"t","result":"café"}',
+    ),
+    # A large tool result or structured answer is cut, one at the limit is not.
+    (
+        ("TOOL_COMPLETED", {"tool": "search", "result": _LONG}, None),
+        "TOOL_COMPLETED: " + _cut(f'{{"tool":"search","result":"{_LONG}"}}'),
+    ),
+    (
+        ("AGENT_RESPONSE", {"response": [_LONG]}, None),
+        "AGENT_RESPONSE: " + _cut(f'["{_LONG}"]'),
+    ),
+    (
+        ("AGENT_RESPONSE", {"response": ["x" * 7996]}, None),
+        'AGENT_RESPONSE: ["' + "x" * 7996 + '"]',
+    ),
+]
+# An event without a fourth item has no attributes.
+_EVENTS = [(*event, None)[:4] for event, _ in _CASES]
+_LINES = [line for _, line in _CASES]
+
+
+def _json_query(document, path):
+  """JSON_QUERY: the value at *path* as JSON text, else NULL."""
+  value = json.loads(document) if document is not None else None
+  for key, index in re.findall(r"\.(\w+)|\[(\d+)\]", path):
+    try:
+      value = value[key] if key else value[int(index)]
+    except (KeyError, IndexError, TypeError):
+      return None
+  return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_value(document, path):
+  """JSON_VALUE: the scalar at *path* as text, else NULL."""
+  text = _json_query(document, path)
+  value = json.loads(text) if text is not None else None
+  if value is None or isinstance(value, (dict, list)):
+    return None
+  return value if isinstance(value, str) else json.dumps(value)
+
+
+def _json_type(document):
+  if document is None:
+    return None
+  value = json.loads(document)
+  return {dict: "object", list: "array"}.get(type(value), "other")
+
+
+def _to_json_string(document):
+  if document is None:
+    return None
+  return json.dumps(
+      json.loads(document), ensure_ascii=False, separators=(",", ":")
+  )
+
+
+def _ltrim(value, characters=None):
+  """LTRIM: without *characters* it removes all whitespace, unlike SQLite's."""
+  return None if value is None else value.lstrip(characters)
+
+
+def _concat(*parts):
+  return None if None in parts else "".join(parts)
+
+
+@pytest.fixture
+def connection():
+  """SQLite with the BigQuery functions that the judge queries call."""
+  db = sqlite3.connect(":memory:")
+  db.create_function("JSON_QUERY", 2, _json_query)
+  db.create_function("JSON_VALUE", 2, _json_value)
+  db.create_function("JSON_TYPE", 1, _json_type)
+  db.create_function("TO_JSON_STRING", 1, _to_json_string)
+  db.create_function("CONCAT", -1, _concat)
+  db.create_function("LTRIM", 1, _ltrim)
+  db.create_function("LTRIM", 2, _ltrim)
+  yield db
+  db.close()
+
+
+_TEMPLATES = pytest.mark.parametrize(
+    "template",
+    [
+        evaluators._AI_GENERATE_JUDGE_BATCH_QUERY_TEMPLATE,
+        evaluators._LEGACY_LLM_JUDGE_BATCH_QUERY,
+    ],
+    ids=["ai_generate", "ml_generate_text"],
+)
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_lines(connection, template):
+  line_sql = re.search(
+      r"STRING_AGG\((.*?),\s*'\\n' ORDER BY timestamp", template, re.DOTALL
+  )[1]
+  connection.execute(
+      "CREATE TABLE agent_events"
+      " (event_type, content, error_message, attributes)"
+  )
+  connection.executemany(
+      "INSERT INTO agent_events VALUES (?, ?, ?, ?)",
+      [
+          (
+              event_type,
+              None if content is None else json.dumps(content),
+              error,
+              None if attributes is None else json.dumps(attributes),
+          )
+          for event_type, content, error, attributes in _EVENTS
+      ],
+  )
+  rows = connection.execute(
+      f"SELECT {line_sql} FROM agent_events ORDER BY rowid"
+  )
+  assert [line for (line,) in rows] == _LINES
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_has_a_total_limit(connection, template):
+  cut_sql = re.search(
+      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)", template, re.DOTALL
+  )[1]
+  connection.execute(
+      "CREATE TABLE full_traces (session_id, trace_text, final_response)"
+  )
+  connection.executemany(
+      "INSERT INTO full_traces VALUES (?, ?, ?)",
+      [("long", "y" * 200_001, "a"), ("short", "y" * 200_000, "b")],
+  )
+  assert connection.execute(cut_sql).fetchall() == [
+      ("long", _cut("y" * 200_001, 200_000), "a"),
+      ("short", "y" * 200_000, "b"),
+  ]
+
+
+def _api_transcript(events):
+  """The transcript the Gemini API judge gets for *events*."""
+  spans = [
+      Span(
+          event_type=event_type,
+          agent="orders",
+          timestamp=_T0 + timedelta(seconds=n),
+          content=content,
+          error_message=error_message,
+          attributes=attributes or {},
+      )
+      for n, (event_type, content, error_message, attributes) in enumerate(
+          events
+      )
+  ]
+  seen = []
+
+  class _Judge:
+
+    async def evaluate_session(self, trace_text, final_response):
+      seen.append(trace_text)
+      return SessionScore(session_id="", scores={}, passed=True)
+
+  client = Client(
+      project_id="proj",
+      dataset_id="ds",
+      verify_schema=False,
+      bq_client=MagicMock(),
+  )
+  trace = Trace(trace_id="t1", session_id="s1", spans=spans)
+  asyncio.run(client._run_api_judge(_Judge(), [trace]))
+  return seen[0]
+
+
+@pytest.mark.parametrize("event, line", list(zip(_EVENTS, _LINES)))
+def test_api_judge_transcript_matches_the_bigquery_judges(event, line):
+  assert _api_transcript([event]) == line
+
+
+def test_api_judge_transcript_has_one_line_per_event():
+  events, lines = _EVENTS[:5], _LINES[:5]
+  assert _api_transcript(events) == "\n".join(lines)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_api_judge_transcript_has_a_total_limit(extra):
+  text = "y" * (200_000 - len("LLM_RESPONSE: ") + extra)
+  full = f"LLM_RESPONSE: {text}"
+  transcript = _api_transcript(
+      [("LLM_RESPONSE", {"response": text}, None, None)]
+  )
+  assert transcript == (_cut(full, 200_000) if extra else full)
+
+
+def test_api_judge_transcript_reads_any_mapping():
+  args = MappingProxyType({"a": MappingProxyType({"b": 1})})
+  content = MappingProxyType({"tool": "t", "args": args})
+  part = MappingProxyType({"text": "Ships."})
+  artifacts = (MappingProxyType({"parts": (part,)}),)
+  assert (
+      _api_transcript(
+          [
+              ("TOOL_STARTING", content, None, None),
+              ("A2A_INTERACTION", {"artifacts": artifacts}, None, None),
+          ]
+      )
+      == 'TOOL_STARTING: {"tool":"t","args":{"a":{"b":1}}}\nA2A_INTERACTION: Ships.'
+  )
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        EventType.HITL_CREDENTIAL_REQUEST,
+        EventType.HITL_CREDENTIAL_REQUEST_COMPLETED,
+    ],
+)
+def test_api_judge_hides_credentials_for_an_enum_event_type(event_type):
+  content = {"tool": "login", "args": {"client_secret": "s3cret"}}
+  transcript = _api_transcript([(event_type, content, None, None)])
+  assert transcript == f"{event_type.value}: login"
+
+
+def test_api_judge_hides_a_paused_credential_request_in_any_mapping():
+  content = {"tool": "login", "args": {"client_secret": "s3cret"}}
+  adk = MappingProxyType({"pause_kind": "hitl_credential"})
+  attributes = MappingProxyType({"adk": adk})
+  event = (EventType.TOOL_PAUSED, content, None, attributes)
+  assert _api_transcript([event]) == "TOOL_PAUSED: login"
+
+
+def test_api_judge_accepts_a_state_delta_without_attributes():
+  span = Span(
+      event_type="STATE_DELTA",
+      agent="orders",
+      timestamp=_T0,
+      content={"a": 1},
+      attributes=None,
+  )
+  assert _judge_event_text(span) == "keys: a"

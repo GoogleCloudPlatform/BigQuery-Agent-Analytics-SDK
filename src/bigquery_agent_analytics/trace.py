@@ -1511,7 +1511,7 @@ class Span:
     # Plugin stores state delta in attributes.state_delta; fall back to
     # content.delta and then content itself for older formats.
     if event_type == "STATE_DELTA":
-      delta = self.attributes.get("state_delta")
+      delta = (self.attributes or {}).get("state_delta")
       if not delta:
         delta = content.get("delta")
       if not delta:
