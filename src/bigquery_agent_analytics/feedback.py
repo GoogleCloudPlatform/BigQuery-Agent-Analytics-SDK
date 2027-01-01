@@ -103,6 +103,7 @@ WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(content, '$.text_summary') IS NOT NULL
   AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
   AND {where}
+ORDER BY timestamp DESC, session_id, question
 LIMIT @trace_limit
 """
 
@@ -130,19 +131,25 @@ WITH golden AS (
 production AS (
   SELECT
     session_id,
-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
+    question,
     AI.EMBED(
-      JSON_EXTRACT_SCALAR(content, '$.text_summary'),
+      question,
       endpoint => '{endpoint}'
     ).result AS embedding
-  FROM `{project}.{dataset}.{table}`
-  WHERE event_type = 'USER_MESSAGE_RECEIVED'
-    AND JSON_EXTRACT_SCALAR(
-      content, '$.text_summary'
-    ) IS NOT NULL
-    AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
-    AND {where}
-  LIMIT @trace_limit
+  FROM (
+    SELECT
+      session_id,
+      JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question
+    FROM `{project}.{dataset}.{table}`
+    WHERE event_type = 'USER_MESSAGE_RECEIVED'
+      AND JSON_EXTRACT_SCALAR(
+        content, '$.text_summary'
+      ) IS NOT NULL
+      AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
+      AND {where}
+    ORDER BY timestamp DESC, session_id, question
+    LIMIT @trace_limit
+  )
 )
 SELECT
   g.question AS golden_question,
@@ -202,6 +209,7 @@ production AS (
         ) IS NOT NULL
         AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
         AND {where}
+      ORDER BY timestamp DESC, session_id, question
       LIMIT @trace_limit
     )
   )
@@ -319,7 +327,7 @@ WHERE event_type = 'USER_MESSAGE_RECEIVED'
   ) IS NOT NULL
   AND {where}
 GROUP BY question
-ORDER BY frequency DESC
+ORDER BY frequency DESC, question
 LIMIT @top_k
 """
 
@@ -355,7 +363,7 @@ SELECT
 FROM user_msgs u
 JOIN errors e ON u.session_id = e.session_id
 GROUP BY u.question
-ORDER BY frequency DESC
+ORDER BY frequency DESC, u.question
 LIMIT @top_k
 """
 )
@@ -373,6 +381,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT
@@ -411,6 +420,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT

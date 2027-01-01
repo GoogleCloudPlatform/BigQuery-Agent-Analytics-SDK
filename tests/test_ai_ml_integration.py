@@ -1411,6 +1411,15 @@ class TestBatchEvaluator:
     )
     assert ev.endpoint == "gemini-3.8-flash"
 
+  def test_limit_keeps_the_latest_sessions(self):
+    """The newest sessions are kept, the same ones on every run."""
+    before_limit, _ = BatchEvaluator._BATCH_EVALUATION_QUERY.split(
+        "LIMIT @limit"
+    )
+    assert before_limit.rstrip().endswith(
+        "ORDER BY MAX(timestamp) DESC, session_id"
+    )
+
   def test_custom_endpoint(self, mock_client):
     """Test custom endpoint."""
     ev = BatchEvaluator(
