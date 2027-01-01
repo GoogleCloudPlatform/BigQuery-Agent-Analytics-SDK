@@ -183,6 +183,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Client.evaluate(dataset="staging_events", evaluator=...)` with a
   `SystemEvaluator` read `staging_events` but labelled the report with the
   client's default table. `report.dataset` now names the table that was read.
+- **A fence inside a multiline string no longer cuts a fenced JSON reply
+  short (#1201)** — in a reply that starts with a fence, such as
+  ```` ```json\n[{"score": 9}, {"note": "a\n```py\nx\n```\nb"}]\n``` ````,
+  `strip_markdown_fences` reads strings only within a line, so it took the
+  fence inside the note for the closing one and the array looked cut off.
+  `_parse_json_from_text` now reads such a reply again with strings running
+  across lines, and uses that reading only when it is one complete JSON
+  value, so the reply gives what the same JSON gives without the fences.
+  A reply cut off inside a string still returns `None`.
 - **The batch LLM judge says why a session was left unscored (#1201)** — On
   the `ML.GENERATE_TEXT` path, a score outside 0-10 or one that isn't a number
   now gives the feedback "Invalid judge score for <criterion>: expected a
@@ -216,8 +225,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the raw newline and decoding stopped there instead of at the cut.
   `_parse_json_from_text` now reads through raw control characters when
   checking whether an array was cut off, so these replies return `None` too.
-  A complete array with a raw newline is read as before. A fenced reply after
-  prose also no longer decodes each failed bracket twice.
+  A complete array with a raw newline is read as before, unless reading
+  through it reaches an integer past Python's digit limit or nesting too
+  deep to decode, which now returns `None` too. A fenced reply after prose
+  also no longer decodes each failed bracket twice.
 - **`Client.evaluate` reads the most recent sessions (#55)** — with more
   sessions than `limit` (100 by default), the `SystemEvaluator` query and the
   `AI.GENERATE` and `ML.GENERATE_TEXT` judge queries had a `LIMIT` without an
