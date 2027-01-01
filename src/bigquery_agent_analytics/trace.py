@@ -303,13 +303,44 @@ def _writes_verbatim(event: Any) -> bool:
   )
 
 
-def _answer_text(value: Any) -> str:
-  """A non-string answer value as text (compact JSON, as BigQuery prints it)."""
+def _value_text(value: Any) -> str:
+  """A non-string value as text (compact JSON, as BigQuery prints it)."""
   if isinstance(value, (bool, int, float, dict, list)):
     return json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), default=str
     )
   return str(value)
+
+
+# What the scan below needs: escapes, quotes, and the numbers that json.dumps
+# writes but strict JSON lacks.
+_JSON_SCAN_TOKEN = re.compile(r'\\.|"|-?Infinity|NaN')
+
+
+def _answer_text(value: Any) -> str:
+  """A non-string answer value as text (compact JSON, as BigQuery prints it).
+
+  Inside a dict or list, infinities become "Infinity" or "-Infinity" and NaN
+  becomes null, so that strict JSON readers accept the text.
+  """
+  text = _value_text(value)
+  if not isinstance(value, (dict, list)) or (
+      "NaN" not in text and "Infinity" not in text
+  ):
+    return text
+  pieces = []
+  start = 0
+  in_string = False
+  for match in _JSON_SCAN_TOKEN.finditer(text):
+    token = match.group()
+    if token == '"':
+      in_string = not in_string
+    elif not in_string:  # Escapes only occur inside strings.
+      pieces.append(text[start : match.start()])
+      pieces.append("null" if token == "NaN" else f'"{token}"')
+      start = match.end()
+  pieces.append(text[start:])
+  return "".join(pieces)
 
 
 def _from_numpy(value: Any, _seen: Optional[dict[int, Any]] = None) -> Any:
@@ -1025,7 +1056,7 @@ def _error_message_or_none(value: Any) -> Optional[str]:
     return value.decode("utf-8", "replace")
   if isinstance(value, str):
     return value
-  for to_text in (_answer_text, str):
+  for to_text in (_value_text, str):
     try:
       return to_text(value)
     except Exception:  # Too deeply nested, or a value without usable text.
@@ -1503,7 +1534,7 @@ class Span:
       if not text:
         text = content.get("raw") or ""
     else:
-      text = _answer_text(self.content) if not _is_missing(self.content) else ""
+      text = _value_text(self.content) if not _is_missing(self.content) else ""
     text = _unwrap_text_field(text) if isinstance(text, str) else text
     if not text and self.content_parts:
       for p in self.content_parts:
