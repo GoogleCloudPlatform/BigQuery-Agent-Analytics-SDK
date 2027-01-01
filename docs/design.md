@@ -1445,7 +1445,11 @@ When structured output is not available, `_parse_json_from_text` (in
 `utils.py`) reads the judge's reply text with `json.JSONDecoder` rather than
 regular expressions:
 
-1. Strip a markdown code fence, then try to parse the whole text.
+1. Strip a markdown code fence, then try to parse the whole text. The fence
+   strip reads strings only within a line, so a fence inside a string that
+   spans lines can end it early; the reply is then read again with strings
+   running across lines, and that reading is used when it is one complete
+   JSON value.
 2. Otherwise look for JSON inside the prose. A `[` before the first `{` is
    returned as a whole array only when it holds that `{`; brackets in the prose
    that end before it (`[1]`, `tool_calls[0]`, `- [ ]`) are skipped, and only
@@ -1463,8 +1467,9 @@ regular expressions:
    fence, so it isn't stripped) still counts as the end of the reply.
 
    An array that runs to its end but isn't valid JSON still falls back to
-   the object at the first `{`, which is the array's first element. That
-   covers a trailing comma (`[{"score": 9},]`), text after the first element
+   decoding an object at the first `{`, which isn't always the array's first
+   element (in `[1, {"a": 2},]` it is the second). That covers a trailing
+   comma (`[{"score": 9},]`), text after the first element
    (`[{"score": 9} and more`), a malformed value (`1.5.`), and a raw newline
    inside a string of an otherwise complete array. With no `{` at all, the
    first `[` that decodes is returned, even one that belongs to the prose
