@@ -38,6 +38,9 @@ SLICE1_SHARDS = 8
 def _demo_pytest(*args: str) -> str:
   """Runs pytest in an isolated subprocess with clean PYTHONPATH."""
   env = os.environ.copy()
+  # The caller's options and colors would change the output that is read below.
+  for name in ("PYTEST_ADDOPTS", "FORCE_COLOR", "PY_COLORS"):
+    env.pop(name, None)
   env["PYTHONDONTWRITEBYTECODE"] = "1"
   env["PYTHONSAFEPATH"] = "1"
   src_dir = REPO_ROOT / "src"
@@ -47,8 +50,10 @@ def _demo_pytest(*args: str) -> str:
     pp_parts.append(existing_pp)
   env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
+  options = ["--tb=short", "-q", "--color=no", "-o", "addopts="]
+  options += ["-p", "no:cacheprovider"]
   proc = subprocess.run(
-      [sys.executable, "-m", "pytest", "--tb=short", "-q", *args],
+      [sys.executable, "-m", "pytest", *options, *args],
       cwd=str(REPO_ROOT),
       env=env,
       capture_output=True,
@@ -72,7 +77,10 @@ def _run_demo_pytest_module(
     _demo_pytest(str(test_path))
     return
   collected = _demo_pytest("--collect-only", str(test_path))
-  test_ids = [line for line in collected.splitlines() if "::" in line]
+  prefix = f"{test_path.relative_to(REPO_ROOT).as_posix()}::"
+  test_ids = [
+      line for line in collected.splitlines() if line.startswith(prefix)
+  ]
   # No test may be lost between pytest's list and the shards, and no shard may
   # be empty: pytest without arguments runs this repository's whole suite.
   assert f"\n{len(test_ids)} tests collected" in collected, collected

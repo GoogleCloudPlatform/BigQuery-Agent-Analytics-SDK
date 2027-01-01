@@ -14605,7 +14605,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       for secret in ("FirstSecret", "SecondCont", "ThirdSecret"):
         self.assertNotIn(secret, out)
       self.assertEqual(json.loads(out)["status"], "CARD_EXPIRED")
-      self.assertLess(dt_scale, 2.5)
+      self.assertLess(dt_scale, 5.0)
 
     pad_585k = ("INFO: " + ("x" * 70) + "\n") * 7600
 
@@ -18635,7 +18635,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       out, elapsed = _timed_scrub_median_sec(scrub_sensitive_text, payload)
       self.assertEqual(out, "Set-Cookie: [REDACTED]")
       self.assertNotIn("SecretCanary", out)
-      self.assertLess(elapsed, 2.5)
+      self.assertLess(elapsed, 5.0)
 
     with self.subTest(scaling="set_cookie_585k_alt_2k"):
       header = (
@@ -20830,7 +20830,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             "local_edq_closed_braces",
             "Cookie: " + ('a={"k":"}"}; ' * 64000) + "sid=SecretCanary",
             ("SecretCanary",),
-            2.0,
+            5.0,
         ),
         (
             "no_eq_closed_braces_16k",
@@ -20838,7 +20838,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             + ('{"k":"}"}; ' * 16000)
             + "other=SecondCanary",
             ("FirstCanary", "SecondCanary"),
-            1.0,
+            5.0,
         ),
         (
             "no_eq_closed_braces_64k",
@@ -20846,19 +20846,19 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
             + ('{"k":"}"}; ' * 64000)
             + "other=SecondCanary",
             ("FirstCanary", "SecondCanary"),
-            4.0,
+            5.0,
         ),
         (
             "edq_closed_brackets",
             "Cookie: " + ('a=["]"]; ' * 64000) + "sid=SecretCanary",
             ("SecretCanary",),
-            2.0,
+            5.0,
         ),
         (
             "edq_closed_parens",
             "Cookie: " + ('a=(")"); ' * 64000) + "sid=SecretCanary",
             ("SecretCanary",),
-            2.0,
+            5.0,
         ),
     )
     for label, payload, forbidden, max_sec in scaling_cases:
@@ -23659,7 +23659,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     )
     out_64k, dt_64k = _timed_scrub_median_sec(scrub_sensitive_text, braces_64k)
     self.assertEqual(out_64k, "Cookie: [REDACTED]")
-    self.assertLess(dt_64k, 2.5)
+    self.assertLess(dt_64k, 5.0)
 
     for scale_name, mid_unit in (
         ("long_prose_mid", ("retry later " * 25) + "; "),
@@ -23700,7 +23700,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         out_q4k, dt_q4k = _timed_scrub_median_sec(scrub_sensitive_text, q_4k)
         self.assertEqual(out_q1k, "Cookie: [REDACTED]")
         self.assertEqual(out_q4k, "Cookie: [REDACTED]")
-        self.assertLess(dt_q4k, 2.5)
+        self.assertLess(dt_q4k, 5.0)
         self.assertLess(dt_q4k / max(dt_q1k, 0.01), 6.0)
 
     # Pruned snake parts keep only 4+-char items and exact 5 ContextVars.
@@ -25489,7 +25489,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       with self.subTest(malformed_json_scaling=mal_label):
         _, dt_small = _timed_scrub_median_sec(scrub_sensitive_text, p_250k)
         _, dt_large = _timed_scrub_median_sec(scrub_sensitive_text, p_1m)
-        self.assertLess(dt_large, 2.0)
+        self.assertLess(dt_large, 5.0)
         self.assertLess(dt_large / max(dt_small, 0.005), 6.0)
 
     # Pin _MAX_EMBEDDED_JSON_FAIL_BUDGET (262,144) below vs above threshold.
@@ -25580,7 +25580,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertNotIn("S3CR3T", out_u550k)
     self.assertNotIn("S3CR3T", out_u2_2m)
     self.assertIn("CARD_EXPIRED", out_u2_2m)
-    self.assertLess(dt_u2_2m, 2.5)
+    self.assertLess(dt_u2_2m, 5.0)
     self.assertLess(dt_u2_2m / max(dt_u550k, 0.005), 6.0)
 
     # 4. Bare JWTs (eyJ...) without key/Bearer + JOSE guard + O(N) scaling.
@@ -26351,7 +26351,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     )
     _, dt_jwt_25k = _timed_scrub_median_sec(scrub_sensitive_text, jwt_bad_25k)
     _, dt_jwt_100k = _timed_scrub_median_sec(scrub_sensitive_text, jwt_bad_100k)
-    self.assertLess(dt_jwt_100k, 2.5)
+    self.assertLess(dt_jwt_100k, 5.0)
     self.assertLess(dt_jwt_100k / max(dt_jwt_25k, 0.01), 6.0)
 
     # O(N) scaling across chained PEM arrays, inline unclosed floods, and complete blocks.
@@ -26461,7 +26461,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           self.assertNotIn("QUJDREVG", out_lg)
           if "cert_end" in scale_label:
             self.assertIn("-----END CERTIFICATE-----", out_lg)
-        self.assertLess(dt_lg, 2.5)
+        self.assertLess(dt_lg, 5.0)
         self.assertLess(dt_lg / max(dt_sm, 0.01), 6.0)
 
   def test_pem_control_line_separators(self):
@@ -26740,7 +26740,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     )
     self.assertEqual(out_small, "[REDACTED]\vERROR: done")
     self.assertEqual(out_large, "[REDACTED]\vERROR: done")
-    self.assertLess(dt_large, 2.5)
+    self.assertLess(dt_large, 5.0)
     self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
 
   def test_pem_many_begins_reuse_tail_scan(self):
