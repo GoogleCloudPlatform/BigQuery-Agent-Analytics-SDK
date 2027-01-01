@@ -1071,7 +1071,7 @@ def _hourly_latency_sql(since: str, until: str = "TRUE") -> str:
           CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64) AS total_ms
         FROM `{{project}}.{{dataset}}.{{table}}`
         WHERE event_type = 'LLM_RESPONSE'
-          AND latency_ms IS NOT NULL
+          AND JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') IS NOT NULL
           AND {since}
       ), calls AS (
         SELECT MAX(timestamp) AS timestamp, MAX(total_ms) AS total_ms

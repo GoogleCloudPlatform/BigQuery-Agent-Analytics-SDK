@@ -69,11 +69,13 @@ _every_input = pytest.mark.parametrize(
 
 
 def _json_value(document, path):
+  if document is None:
+    return None
   return json.loads(document).get(path.removeprefix("$."))
 
 
 def _reply(timestamp, total_ms, span_id="a", trace_id="t", session_id="s"):
-  latency = json.dumps({"total_ms": total_ms} if total_ms else {})
+  latency = json.dumps({} if total_ms is None else {"total_ms": total_ms})
   return (session_id, timestamp, "LLM_RESPONSE", trace_id, span_id, latency)
 
 
@@ -197,6 +199,14 @@ async def test_call_that_streams_across_the_cutoff_is_recent():
   history, recent = await _inputs(rows, _detect)
   assert history == {_CUTOFF - _HOUR: 700}
   assert recent == {_CUTOFF: 5000}
+
+
+@pytest.mark.asyncio
+async def test_last_chunk_without_a_latency_does_not_move_the_call():
+  rows = [_reply(_CUTOFF - 1, 700), _reply(_CUTOFF + 1, None)]
+  history, recent = await _inputs(rows, _detect)
+  assert history == {_CUTOFF - _HOUR: 700}
+  assert recent == {}
 
 
 @pytest.mark.asyncio
