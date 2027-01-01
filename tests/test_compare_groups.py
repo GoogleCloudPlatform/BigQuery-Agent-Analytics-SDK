@@ -16,6 +16,7 @@
 
 import ast
 import dataclasses
+from datetime import timedelta
 import importlib.util
 from itertools import combinations
 from pathlib import Path
@@ -400,6 +401,10 @@ def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
           _session("s3", tool="no_issue_yet", diagnosed_at=DAY_1),
           _session("s4", judge=no_answer, diagnosed_at=DAY_1),
           _on_no_tool("s5"),
+          _session("s6", diagnosed_at=DAY_1),
+          _session(
+              "s7", failed_at=DAY_1 + timedelta(hours=2), diagnosed_at=DAY_1
+          ),
       ],
   )
   assert recorded[4].match_status == "waiting"
@@ -412,28 +417,50 @@ def test_documented_query_exports_the_issues(bq, client, scores):  # noqa: F811
       "INSERT INTO `test-project.analytics.agent_issues`"
       " SELECT * FROM `test-project.analytics.agent_issues`"
   )
-  # s1 again, as waiting: the newest diagnosis counts.
+  # s6 went on for hours after the failure, and s7 was stored before the column.
+  evidence = "`test-project.analytics.agent_issue_evidence`"
+  bq.db.execute(
+      f"UPDATE {evidence} SET session_time ="
+      f" (SELECT MAX(session_time) FROM {evidence}) WHERE session_id = 's6'"
+  )
+  bq.db.execute(
+      f"UPDATE {evidence} SET session_time = NULL WHERE session_id = 's7'"
+  )
+  # s1 again, as waiting: the newest diagnosis counts. For s5 to s7 the newest
+  # one saw less of the session, as when the shorter of two batches ends last.
   later = DAY_1.replace(day=2)
   record_diagnoses(
-      client, [_session("s1", judge=no_answer, diagnosed_at=later)]
+      client,
+      [
+          _session("s1", judge=no_answer, diagnosed_at=later),
+          _session(
+              "s5", failed_at=DAY_1 - timedelta(hours=1), diagnosed_at=later
+          ),
+          *(
+              _session(
+                  session_id,
+                  judge=no_answer,
+                  failed_at=DAY_1 + timedelta(hours=1),
+                  diagnosed_at=later,
+              )
+              for session_id in ("s6", "s7")
+          ),
+      ],
   )
 
   rows = [dict(row) for row in bq.db.execute(sql)]
   keys = [r.identity_key for r in recorded]
   assert {r["identity_key"]: r["group"] for r in rows} == dict(
-      zip(keys, ["", fetch, search, "", "", no_tool])
+      zip(keys, ["", fetch, search, "", "", no_tool, fetch, fetch])
   )
   assert [r["identity_key"] for r in rows] == sorted(keys)
   assert list(rows[0]) == ["identity_key", "session_id", "group"]
   counts = {
       r["issue_id"]: r["session_count"] for r in bq.rows("agent_issues_summary")
   }
-  assert counts == {fetch: 1, search: 1, no_tool: 1}
+  assert counts == {fetch: 3, search: 1, no_tool: 1}
 
   exported = "identity_key,session_id,group\n" + "".join(
       ",".join(row.values()) + "\n" for row in rows
   )
-  assert scores(exported.encode(), exported.encode()) == (
-      "undefined",
-      "undefined",
-  )
+  assert scores(exported.encode(), exported.encode()) == ("100.0%", "100.0%")
