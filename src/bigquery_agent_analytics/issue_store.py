@@ -172,6 +172,7 @@ MARKED_NOT_AN_ISSUE = "not_an_issue"
 NOT_STOPPED = "not_stopped"
 CLOSED_BEFORE = "closed_before"
 NO_NEW_FAILURE = "no_new_failure"
+STOPPED_SINCE = "stopped_since"
 
 # Enough sessions means that, at the earlier rate, so many in a row without
 # the issue have a chance below this one. A frequent issue still needs
@@ -451,9 +452,9 @@ ranked_fixes AS (
   WHERE COLLATE(event_type, '') = 'fix'
 )"""
 
-# These stand in for the statuses and the fixes when there is no events table. Their
-# issue ID is null, which matches no issue, so each issue is open and has no
-# fix. The types are those of the table.
+# These stand in for the statuses and the fixes when there is no events table.
+# Their issue ID is null, which matches no issue, so each issue is open and has
+# no fix. The types are those of the table.
 _NO_EVENTS_CTES = """\
 ranked_statuses AS (
   SELECT
@@ -1103,6 +1104,7 @@ AND NOT EXISTS (
   WHERE COLLATE(event_id, '') = @event_id
     OR (
       @event_type = 'fix'
+      AND COLLATE(event_type, '') = 'fix'
       AND COLLATE(issue_id, '') = @issue_id
       AND COLLATE(deployment, '') = @deployment
     )
@@ -1538,8 +1540,8 @@ class IssueUpdate:
     status: the status before this call.
     action: ``close``, ``reopen`` or ``none``.
     reason: for ``none``, why: ``not_an_issue``, ``not_stopped``,
-      ``closed_before`` or ``no_new_failure``. For the others, the text that
-      is stored with the event.
+      ``closed_before``, ``no_new_failure`` or ``stopped_since``. For the
+      others, the text that is stored with the event.
     applied: whether an event was written. False for a preview.
   """
 
@@ -1559,6 +1561,9 @@ class IssueUpdate:
           f"{'Changed' if self.applied else 'Would change'} the status from"
           f" {self.status} to {new}"
       )
+    if self.action == ACTION_REOPEN:
+      # The check is of the fix that was asked for, and need not say why.
+      first = f"{first}\n{self.reason}"
     return f"{first}\n{self.check.summary()}"
 
 
@@ -2081,14 +2086,7 @@ def check_issue(
   Errors of BigQuery, such as a table that does not exist, are raised as the
   client's own exceptions.
   """
-  if not _is_name(issue_id):
-    raise ValueError("issue_id must be the ID that create_issue returned")
-  if not _is_name(deployment):
-    raise ValueError("deployment must be a non-blank name")
-  if type(baseline_days) is not int:
-    raise TypeError("baseline_days must be a whole number")
-  if baseline_days < 1:
-    raise ValueError("baseline_days must be at least 1")
+  _validate_check(issue_id, deployment, baseline_days)
   issue = bigquery.ScalarQueryParameter("issue_id", "STRING", issue_id)
   found = list(
       _run(
@@ -2184,10 +2182,13 @@ def update_issue_from_check(
   * **Close:** the issue is ``open`` or ``in_progress`` and the answer is
     ``stopped``. The event is ``resolved`` by ``production_check``, and its
     reason holds the check's numbers.
-  * **Reopen:** the issue is ``resolved`` and has a newer failure. The event is
-    ``open``. If a check closed it, newer means since the deployment of the fix
+  * **Reopen:** the issue is ``resolved`` and has a newer failure, and the
+    answer is not ``stopped``. The event is ``open``. If a check closed it, newer means since the deployment of the fix
     which that check looked at. Otherwise it means after ``decided_at``. The
     time that the session failed counts, not when that was recorded.
+
+  If the answer is ``stopped``, every newer failure is from before this fix, so
+  the issue stays ``resolved`` and nothing is written.
 
   A check of one deployment closes an issue once. If the issue was opened again
   since, by a failure or by a person, it takes a new fix or a person to close
@@ -2212,10 +2213,7 @@ def update_issue_from_check(
   """
   if not isinstance(apply, bool):
     raise TypeError("apply must be True or False")
-  if not _is_name(issue_id):
-    raise ValueError("issue_id must be the ID that create_issue returned")
-  if not _is_name(deployment):
-    raise ValueError("deployment must be a non-blank name")
+  _validate_check(issue_id, deployment, baseline_days)
   # The status is read first: if it changes during the check, the insert sees
   # that it is no longer the one that this rests on.
   (current,) = _run(
@@ -2241,7 +2239,11 @@ def update_issue_from_check(
       since = current["decided_at"] + timedelta(microseconds=1)
       closed = "the issue was resolved"
     failed = _failed_since(client, issue_id, since)
-    if failed:
+    if failed and check.answer == ANSWER_STOPPED:
+      # They all failed before this fix. Opening the issue would only leave it
+      # for the next call to close.
+      reason = STOPPED_SINCE
+    elif failed:
       action = ACTION_REOPEN
       reason = f"Sessions that failed with the issue since {closed}: {failed}"
   elif check.answer != ANSWER_STOPPED:
@@ -2397,6 +2399,17 @@ def _issue_period(
       excluded_sessions=counts.get("excluded", 0),
       unchecked_sessions=counts.get("not_checked", 0),
   )
+
+
+def _validate_check(issue_id: Any, deployment: Any, baseline_days: Any) -> None:
+  if not _is_name(issue_id):
+    raise ValueError("issue_id must be the ID that create_issue returned")
+  if not _is_name(deployment):
+    raise ValueError("deployment must be a non-blank name")
+  if type(baseline_days) is not int:
+    raise TypeError("baseline_days must be a whole number")
+  if baseline_days < 1:
+    raise ValueError("baseline_days must be at least 1")
 
 
 def _failed_since(client: Client, issue_id: str, since: datetime) -> int:

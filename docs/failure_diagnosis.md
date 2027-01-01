@@ -701,13 +701,14 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
 | `action` | When | Event |
 | --- | --- | --- |
 | `close` | the issue is `open` or `in_progress`, and the answer is `stopped` | `resolved`, decided by `production_check`, with the `deployment` and, in `reason`, the numbers of the check |
-| `reopen` | the issue is `resolved` and has a newer failure | `open` |
+| `reopen` | the issue is `resolved` and has a newer failure, and the answer is not `stopped` | `open` |
 | `none` | `reason` says why | none |
 
 | `reason` of `none` | Meaning |
 | --- | --- |
 | `not_stopped` | the answer is `still_happening` or `not_enough_data`; see `check` |
 | `no_new_failure` | the issue is resolved, and nothing newer failed |
+| `stopped_since` | the issue is resolved and failed again, but only before the fix that is checked here |
 | `closed_before` | a check of this deployment closed the issue once, and it was opened again since |
 | `not_an_issue` | a person said so, and that is never changed here |
 
@@ -715,9 +716,16 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
   deployment of the fix that it checked, because it said that there was none.
   If a person did, one after `decided_at`: they may have known the earlier
   ones. The time at which the session failed counts, not when it was recorded,
-  so an older failure that arrives late changes nothing. It must be a failure
-  for which `check_issue` says `still_happening`. An unclear or unfinished check
-  reopens nothing.
+  so an older failure that arrives late changes nothing. A session counts if
+  its failure is confirmed and diagnosed as this issue, or is diagnosed as it
+  and its check was not recorded. An unclear or excluded session, one whose
+  check did not finish, and one without a diagnosis reopen nothing.
+- **The answer is about the fix that you name.** The issue can reopen for a
+  failure from before that fix, so `check.answer` can be `not_enough_data`.
+  `summary()` then says since when the sessions are counted. If the answer is
+  `stopped`, the issue stays resolved, and `reopened_count` doesn't count the
+  failures in between. To have them counted, run this before the next fix is
+  deployed.
 - **One deployment closes an issue once.** If it was opened again since, by a
   failure or by a person, the same check doesn't overrule that. Record the next
   fix and check that one, or let a person decide.
@@ -743,8 +751,9 @@ It runs `check_issue`, and with `apply=True` adds at most one event to
 - **What it does not do.** It runs when you call it, for one issue. It sends no
   alert, and closes nothing in another tracker.
 - **What it sends.** A preview sends three queries that only read, and a fourth
-  for a resolved issue. `apply=True` then sends the same statements as
-  `set_issue_status`.
+  for a resolved issue. `apply=True` then creates the tables if needed and adds
+  the event, as `set_issue_status` does, but only if the status is still the
+  one that was read.
 
 ## Compare issues before and after a fix
 

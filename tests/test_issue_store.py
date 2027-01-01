@@ -5712,6 +5712,42 @@ class TestUpdateIssue:
     _record(client, _run_of("more", 3, kind, after=True))
     assert _update(client, april).action == "none"
 
+  @pytest.mark.parametrize("closer", ["person", "april"])
+  def test_a_later_fix_stopped_it(self, bq, client, april, closer):
+    """It failed after it was closed, and a newer fix stopped it since."""
+    if closer == "person":
+      _record(client, _baseline())
+      set_issue_status(
+          client,
+          april,
+          "resolved",
+          reason="Gone.",
+          decided_by="person",
+          decided_at=DEPLOYED - timedelta(days=10),
+      )
+    else:
+      _stopped(client)
+      _update(client, april)
+      _fails(client, "back")
+    second = DEPLOYED + timedelta(days=5)
+    _fix(client, april, deployment="may", deployed_at=second)
+    written = _statuses(bq)
+    # Too few sessions yet, so nothing says that it stopped.
+    early = update_issue_from_check(client, april, "may")
+    assert (early.check.answer, early.action) == ("not_enough_data", "reopen")
+    _record(client, [_check(f"l{i}", ended=second + HOUR) for i in range(80)])
+    for _ in range(2):
+      found = _update(client, april, "may")
+      assert found.check.answer == "stopped"
+      assert (found.status, found.action) == ("resolved", "none")
+      assert (found.reason, found.applied) == ("stopped_since", False)
+    assert _statuses(bq) == written
+    # A failure since the second fix opens it, once.
+    _fails(client, "again", failed_at=second + timedelta(hours=2))
+    assert _update(client, april, "may").action == "reopen"
+    assert _update(client, april, "may").action == "none"
+    assert len(_statuses(bq)) == len(written) + 1
+
   def test_other_issues_are_left_alone(self, client, april):
     other = create_issue(client, SEARCH)
     _fix(client, other, deployment="april", deployed_at=DEPLOYED)
@@ -5809,7 +5845,8 @@ class TestUpdateIssue:
         _update(client, april)
         .summary()
         .startswith(
-            "Changed the status from resolved to open\nstill_happening\n"
+            "Changed the status from resolved to open\nSessions that failed"
+            " with the issue since deployment 'april': 1\nstill_happening\n"
         )
     )
 
@@ -5821,14 +5858,57 @@ class TestUpdateIssue:
           ({"deployment": ""}, ValueError, "deployment must be"),
           ({"deployment": "june"}, ValueError, "has no fix"),
           ({"baseline_days": 0}, ValueError, "baseline_days"),
+          ({"baseline_days": True}, TypeError, "baseline_days"),
+          ({"baseline_days": 1.5}, TypeError, "baseline_days"),
       ],
   )
   def test_what_is_refused(self, bq, client, april, changes, error, message):
     _stopped(client)
     given = {"issue_id": april, "deployment": "april", "apply": True}
+    bq.queries.clear()
     with pytest.raises(error, match=message):
       update_issue_from_check(client, **(given | changes))
+    # Only an unknown fix needs a query to be found out.
+    assert bool(bq.queries) == (changes == {"deployment": "june"})
     assert _statuses(bq) == []
+
+  def test_what_counts_as_a_reopening(self, bq, client, april):
+    """From ``resolved`` to open, and nothing else."""
+    for day, status in enumerate(("resolved", "not_an_issue", "open")):
+      set_issue_status(
+          client,
+          april,
+          status,
+          reason="a",
+          decided_by="person" if status == "resolved" else None,
+          decided_at=DAY_1 + timedelta(days=day),
+      )
+    assert _summary(bq)[0]["reopened_count"] == 0
+
+  @pytest.mark.parametrize("first, second", [("a", "b"), ("b", "a")])
+  def test_two_equal_events_at_one_time(self, bq, client, april, first, second):
+    """The smaller ID counts, whichever was stored first."""
+    set_issue_status(
+        client,
+        april,
+        "resolved",
+        reason="a",
+        decided_by="production_check",
+        decided_at=DAY_1,
+    )
+    table = "`test-project.analytics.agent_issue_events`"
+    for event_id, deployment in ((first, first), (second, second)):
+      bq.db.execute(
+          f"INSERT INTO {table} SELECT ?, issue_id, event_type, status, reason,"
+          " decided_by, person_name, decided_at + 1, change_url, ?,"
+          f" deployed_at, agent_version, created_at FROM {table}"
+          " WHERE event_type = 'status' ORDER BY decided_at LIMIT 1",
+          (event_id, deployment),
+      )
+      _fix(client, april, deployment=deployment, deployed_at=DEPLOYED)
+    _stopped(client)
+    _fails(client, "back")
+    assert "since deployment 'a'" in _update(client, april).reason
 
   def test_case_is_never_ignored(self, bq, client):
     bq.default_collation = "COLLATE NOCASE"
