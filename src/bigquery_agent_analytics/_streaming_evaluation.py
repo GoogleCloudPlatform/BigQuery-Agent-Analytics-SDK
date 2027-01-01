@@ -321,9 +321,7 @@ def compute_scan_start(
   """Compute the lower bound for the next overlap scan."""
   run_started = _coerce_timestamp(run_started_at)
   overlap_window = (
-      timedelta(minutes=DEFAULT_OVERLAP_MINUTES)
-      if overlap is None
-      else overlap
+      timedelta(minutes=DEFAULT_OVERLAP_MINUTES) if overlap is None else overlap
   )
   bootstrap_window = (
       timedelta(minutes=DEFAULT_INITIAL_LOOKBACK_MINUTES)

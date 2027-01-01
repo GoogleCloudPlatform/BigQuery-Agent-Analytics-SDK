@@ -31,12 +31,12 @@ import pytest
 
 from bigquery_agent_analytics._deploy_runtime import resolve_client_options
 from bigquery_agent_analytics._streaming_evaluation import _is_missing
-from bigquery_agent_analytics._streaming_evaluation import DEFAULT_INITIAL_LOOKBACK_MINUTES
-from bigquery_agent_analytics._streaming_evaluation import DEFAULT_OVERLAP_MINUTES
 from bigquery_agent_analytics._streaming_evaluation import build_streaming_observability_evaluator
 from bigquery_agent_analytics._streaming_evaluation import build_trigger_dedupe_key
 from bigquery_agent_analytics._streaming_evaluation import classify_trigger_kind
 from bigquery_agent_analytics._streaming_evaluation import compute_scan_start
+from bigquery_agent_analytics._streaming_evaluation import DEFAULT_INITIAL_LOOKBACK_MINUTES
+from bigquery_agent_analytics._streaming_evaluation import DEFAULT_OVERLAP_MINUTES
 from bigquery_agent_analytics._streaming_evaluation import parse_trigger_payload
 from bigquery_agent_analytics._streaming_evaluation import parse_trigger_row
 from bigquery_agent_analytics._streaming_evaluation import serialize_streaming_result_row
@@ -712,9 +712,9 @@ class TestHelpers:
     assert compute_scan_start(
         run_started_at=_NOW, checkpoint_timestamp=_NOW
     ) == _NOW - timedelta(minutes=DEFAULT_OVERLAP_MINUTES)
-    assert compute_scan_start(
-        run_started_at=_NOW
-    ) == _NOW - timedelta(minutes=DEFAULT_INITIAL_LOOKBACK_MINUTES)
+    assert compute_scan_start(run_started_at=_NOW) == _NOW - timedelta(
+        minutes=DEFAULT_INITIAL_LOOKBACK_MINUTES
+    )
 
   def test_serialize_result_row_uses_session_scores(self):
     trigger = parse_trigger_payload(
@@ -1231,16 +1231,14 @@ class TestDeployAssets:
 
     for sql in (file_sql, streaming_worker._TRIGGER_SCAN_QUERY):
       connection = sqlite3.connect(":memory:")
-      connection.execute(
-          """CREATE TABLE trigger_rows (
+      connection.execute("""CREATE TABLE trigger_rows (
             row_id INTEGER PRIMARY KEY,
             status TEXT,
             error_message TEXT,
             event_type TEXT,
             timestamp INTEGER,
             session_id TEXT
-          )"""
-      )
+          )""")
       connection.executemany(
           "INSERT INTO trigger_rows VALUES (?, ?, ?, ?, 1, 'session')",
           rows,
