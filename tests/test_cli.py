@@ -792,11 +792,21 @@ class TestEvaluate:
     # No feedback field should be emitted for code-based metrics.
     assert "feedback=" not in combined
 
-  def test_emit_evaluate_failures_includes_known_cost(self, capsys):
-    evaluator = SystemEvaluator.cost_per_session()
-    score = evaluator.evaluate_session(
-        {"session_id": "partial", "output_tokens": 1_000_000}
+  @pytest.mark.parametrize(
+      "strict, summary, state, known",
+      [
+          (False, {"output_tokens": 1_000_000}, "missing_token_counts", "1.25"),
+          (True, {}, "missing_token_counts", "0.0"),
+          (False, {"input_tokens": -1}, "invalid_telemetry", None),
+      ],
+  )
+  def test_emit_evaluate_failures_includes_cost_state(
+      self, capsys, strict, summary, state, known
+  ):
+    evaluator = SystemEvaluator.cost_per_session(
+        fail_on_missing_telemetry=strict
     )
+    score = evaluator.evaluate_session({"session_id": "s1", **summary})
     report = EvaluationReport(
         dataset="test",
         evaluator_name="cost_evaluator",
@@ -808,9 +818,12 @@ class TestEvaluate:
     )
     _emit_evaluate_failures(report)
     err = capsys.readouterr().err
-    assert "cost_state=missing_token_counts" in err
-    assert "known_cost_usd=1.25" in err
+    assert f"cost_state={state} " in err
     assert "observed=" not in err
+    if known is None:
+      assert "known_cost_usd=" not in err
+    else:
+      assert f"known_cost_usd={known} " in err
 
   def test_emit_evaluate_failures_includes_cache_state(self, capsys):
     report = EvaluationReport(

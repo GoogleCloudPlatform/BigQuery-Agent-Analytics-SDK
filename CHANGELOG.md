@@ -151,6 +151,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cost_per_session()` no longer reads a missing token count as $0 (#1014)** —
+  a session whose model calls had no token counts got an estimated cost of $0,
+  passed, and looked like the cheapest one. Its observed cost is now `None`.
+  The metric details have a `cost_state` (`estimated`, `missing_token_counts`,
+  `no_model_calls` or `invalid_telemetry`). For `missing_token_counts` they also
+  name the missing counts and give the known part of the cost as
+  `known_cost_usd`. Such a session still fails when the known part is over the
+  budget and otherwise passes, unless the new `fail_on_missing_telemetry=True`
+  is set. `bq-agent-sdk evaluate` prints the state, and the known cost if there
+  is one, on its failure lines. Negative token counts, which passed before, now
+  fail. So does a negative, boolean or non-finite `llm_calls`, which was not
+  read before.
 - **Skill evolution defaults to `gemini-3.8-flash` (#769)** —
   `scripts/skill_evolution.py` defaulted to the retired `gemini-2.5-pro` in its
   function and its CLI. Both now use the deployed job's default. Standard
