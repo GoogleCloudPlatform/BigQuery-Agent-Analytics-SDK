@@ -261,7 +261,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `replay_session()` when the whole content of an `LLM_RESPONSE` row is a
   list. Loaded content keeps its numbers. When `final_response` picks a row's
   `text_summary`, it still returns that text as it is.
-
 - **A cut-off JSON array is caught when a string in it has a raw newline
   (#1229 follow-up)** — a judge reply such as
   `[{"score": 9}, {"note": "line one` followed by a raw line break and more
