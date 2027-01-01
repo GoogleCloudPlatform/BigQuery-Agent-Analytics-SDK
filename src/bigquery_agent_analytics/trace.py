@@ -1526,16 +1526,20 @@ class Span:
       return ""
 
     if isinstance(self.content, collections.abc.Mapping):
-      text = content.get("text_summary") or ""
-      if not text:
-        text = content.get("response") or ""
-      if not text:
-        text = content.get("text") or ""
-      if not text:
-        text = content.get("raw") or ""
+      text = ""
+      empty_types = (str, list, tuple, collections.abc.Mapping)
+      for key in ("text_summary", "response", "text", "raw"):
+        value = content.get(key)
+        if isinstance(value, empty_types) and not value:
+          continue
+        # The reader for error text also fits here: it gives None for a
+        # missing value and never raises.
+        text = _error_message_or_none(value) or ""
+        if text:
+          break
     else:
       text = _value_text(self.content) if not _is_missing(self.content) else ""
-    text = _unwrap_text_field(text) if isinstance(text, str) else text
+    text = _unwrap_text_field(text)
     if not text and self.content_parts:
       for p in self.content_parts:
         if p.text:
