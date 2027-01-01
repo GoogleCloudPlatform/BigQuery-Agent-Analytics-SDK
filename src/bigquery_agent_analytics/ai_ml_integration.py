@@ -1051,6 +1051,48 @@ class EmbeddingSearchClient(_CheckedProjectAndDataset):
       return False
 
 
+def _hourly_latency_sql(since: str, until: str = "TRUE") -> str:
+  """Returns SQL for the average latency of the model calls of each hour.
+
+  A streamed call logs one ``LLM_RESPONSE`` per chunk, all on the call's
+  span, each with the latency so far. It counts once, with its highest
+  latency, in the hour of its last chunk.
+
+  *since* filters the rows to read. *until* filters the calls by their last
+  chunk, so a call still streaming at that time is not counted half done.
+  """
+  return f"""
+      WITH replies AS (
+        SELECT
+          session_id,
+          timestamp,
+          NULLIF(trace_id, '') AS trace_id,
+          NULLIF(span_id, '') AS span_id,
+          CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64) AS total_ms
+        FROM `{{project}}.{{dataset}}.{{table}}`
+        WHERE event_type = 'LLM_RESPONSE'
+          AND latency_ms IS NOT NULL
+          AND {since}
+      ), calls AS (
+        SELECT MAX(timestamp) AS timestamp, MAX(total_ms) AS total_ms
+        FROM replies
+        WHERE trace_id IS NOT NULL AND span_id IS NOT NULL
+        GROUP BY session_id, trace_id, span_id
+        UNION ALL
+        -- Without both IDs, even identical rows may be separate calls.
+        SELECT timestamp, total_ms
+        FROM replies
+        WHERE trace_id IS NULL OR span_id IS NULL
+      )
+      SELECT
+        TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
+        AVG(total_ms) AS avg_latency
+      FROM calls
+      WHERE {until}
+      GROUP BY hour
+      HAVING avg_latency IS NOT NULL"""
+
+
 class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   """Detects anomalies in agent behavior using BigQuery AI/ML.
 
@@ -1069,31 +1111,22 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
 
   # ---- AI.DETECT_ANOMALIES (primary, no model training needed) ---- #
 
-  _AI_DETECT_LATENCY_ANOMALIES_QUERY = """
+  _AI_DETECT_LATENCY_ANOMALIES_QUERY = (
+      """
   SELECT *
   FROM AI.DETECT_ANOMALIES(
-    (
-      SELECT
-        TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
-        AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
-      FROM `{project}.{dataset}.{table}`
-      WHERE event_type = 'LLM_RESPONSE'
-        AND latency_ms IS NOT NULL
-        AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)
-        AND timestamp < TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
-      GROUP BY hour
-      HAVING avg_latency IS NOT NULL
+    ("""
+      + _hourly_latency_sql(
+          "timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)",
+          "timestamp < TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)",
+      )
+      + """
     ),
-    (
-      SELECT
-        TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
-        AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
-      FROM `{project}.{dataset}.{table}`
-      WHERE timestamp >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)
-        AND event_type = 'LLM_RESPONSE'
-        AND latency_ms IS NOT NULL
-      GROUP BY hour
-      HAVING avg_latency IS NOT NULL
+    ("""
+      + _hourly_latency_sql(
+          "timestamp >= TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR), HOUR)"
+      )
+      + """
     ),
     anomaly_prob_threshold => 0.95,
     timestamp_col => 'hour',
@@ -1101,22 +1134,19 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
   )
   WHERE is_anomaly = TRUE OR COALESCE(ai_detect_anomalies_status, '') != ''
   """
+  )
 
   # ---- AI.FORECAST (primary, no model training needed) ---- #
 
-  _AI_FORECAST_LATENCY_QUERY = """
+  _AI_FORECAST_LATENCY_QUERY = (
+      """
   SELECT *
   FROM AI.FORECAST(
-    (
-      SELECT
-        TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
-        AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
-      FROM `{project}.{dataset}.{table}`
-      WHERE event_type = 'LLM_RESPONSE'
-        AND latency_ms IS NOT NULL
-        AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)
-      GROUP BY hour
-      HAVING avg_latency IS NOT NULL
+    ("""
+      + _hourly_latency_sql(
+          "timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)"
+      )
+      + """
     ),
     horizon => {horizon},
     confidence_level => {confidence_level},
@@ -1124,6 +1154,7 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     data_col => 'avg_latency'
   )
   """
+  )
 
   # ---- Legacy ML.DETECT_ANOMALIES (requires model training) ---- #
 
@@ -1135,37 +1166,26 @@ class AnomalyDetector(_CheckedProjectAndDataset, _CheckedTableId):
     time_series_data_col = 'avg_latency',
     auto_arima = TRUE,
     data_frequency = 'HOURLY'
-  ) AS
-  SELECT
-    TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
-    AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
-  FROM `{project}.{dataset}.{table}`
-  WHERE event_type = 'LLM_RESPONSE'
-    AND latency_ms IS NOT NULL
-    AND timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)
-  GROUP BY hour
-  HAVING avg_latency IS NOT NULL
-  """
+  ) AS""" + _hourly_latency_sql(
+      "timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @training_days DAY)"
+  )
 
-  _LEGACY_DETECT_LATENCY_ANOMALIES_QUERY = """
+  _LEGACY_DETECT_LATENCY_ANOMALIES_QUERY = (
+      """
   SELECT *
   FROM ML.DETECT_ANOMALIES(
     MODEL `{project}.{dataset}.latency_anomaly_model`,
     STRUCT(0.95 AS anomaly_prob_threshold),
-    (
-      SELECT
-        TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
-        AVG(CAST(JSON_EXTRACT_SCALAR(latency_ms, '$.total_ms') AS FLOAT64)) AS avg_latency
-      FROM `{project}.{dataset}.{table}`
-      WHERE timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
-        AND event_type = 'LLM_RESPONSE'
-        AND latency_ms IS NOT NULL
-      GROUP BY hour
-      HAVING avg_latency IS NOT NULL
+    ("""
+      + _hourly_latency_sql(
+          "timestamp > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)"
+      )
+      + """
     )
   )
   WHERE is_anomaly = TRUE
   """
+  )
 
   # ---- Legacy ML.FORECAST (requires model training) ---- #
 

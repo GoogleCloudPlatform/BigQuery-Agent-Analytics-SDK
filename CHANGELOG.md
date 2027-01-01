@@ -161,6 +161,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`AnomalyDetector` counts a streamed model call once in hourly latency** —
+  with streaming on, ADK logs one `LLM_RESPONSE` per chunk, each with the
+  latency so far, and the hourly averages behind `detect_latency_anomalies()`,
+  `forecast_latency()` and `train_latency_model()` averaged them all. Turning
+  streaming on looked like a drop in latency. Such a call now counts once, with
+  its highest latency, in the hour it finishes, so the averages usually go up
+  for streamed calls. Retrain a legacy model that was trained on them. Rows
+  without a `trace_id` or `span_id` still count separately.
 - **The code evaluators count a streamed model call once** — with streaming on,
   ADK logs one `LLM_RESPONSE` per chunk, each with the token counts and latency
   so far, and `SESSION_SUMMARY_QUERY` added them all up. `token_efficiency` and
