@@ -33,6 +33,7 @@ that is not a string, raises TypeError before any query.
 
 import asyncio
 import inspect
+import logging
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -249,6 +250,129 @@ class TestGeminiApiSteps:
   def test_bqml_endpoint_leaves_default_model(self, run):
     assert _run(run, endpoint=_BQML_MODEL) == _every_step(DEFAULT_ENDPOINT)
 
+  def test_url_without_a_model_warns_about_the_default(self, run, caplog):
+    url = "https://example.test/v1/predict"
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint=url)
+    assert steps == _every_step(DEFAULT_ENDPOINT)
+    assert f"Endpoint URL {url} names no model in its path" in caplog.text
+
+  def test_url_warning_leaves_out_credentials_query_and_fragment(
+      self, run, caplog
+  ):
+    url = (
+        "https://user:s3cret-pass@example.test:8443/v1/predict"
+        "?key=s3cret-key&alt=sse#s3cret-fragment"
+    )
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint=url)
+    assert steps == _every_step(DEFAULT_ENDPOINT)
+    assert (
+        "Endpoint URL https://example.test:8443/v1/predict names no model"
+        in caplog.text
+    )
+    for secret in ("user", "s3cret", "key=", "alt=sse"):
+      assert secret not in caplog.text
+
+  def test_unnamed_text_model_url_warns_about_the_endpoint_used(
+      self, run, caplog
+  ):
+    url = "https://example.test/v1/predict?key=s3cret-key"
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, text_model=url)
+    assert steps == _every_step(DEFAULT_ENDPOINT)
+    assert (
+        "Endpoint URL https://example.test/v1/predict names no model"
+        f" in its path; direct Gemini API calls use {DEFAULT_ENDPOINT}"
+        " instead." in caplog.text
+    )
+    assert "s3cret" not in caplog.text
+
+  def test_unnamed_text_model_url_warns_about_the_client_endpoint(
+      self, run, caplog
+  ):
+    url = "https://example.test/v1/predict"
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint=_TEXT_MODEL, text_model=url)
+    assert steps == _every_step(_TEXT_MODEL)
+    assert f"direct Gemini API calls use {_TEXT_MODEL} instead." in caplog.text
+
+  @pytest.mark.parametrize(
+      "url,shown",
+      [
+          ("https://[::1/v1/predict?key=s3cret", "(URL omitted)"),
+          ("https://[my-host]/v1/predict?key=s3cret", "(URL omitted)"),
+          (
+              "https://user:s3cret\uff20host.test/v1/predict",
+              "(URL omitted)",
+          ),
+          (
+              "https://user:pa/s3cret@host.test/v1/predict",
+              "(URL omitted)",
+          ),
+          (
+              "https://example.test:abc/v1/predict?key=s3cret",
+              "https://example.test/v1/predict",
+          ),
+          (
+              "https://[::1]:8443/v1/predict?key=s3cret",
+              "https://[::1]:8443/v1/predict",
+          ),
+      ],
+      ids=[
+          "unbalanced_brackets",
+          "non_ip_brackets",
+          "nfkc_invalid_netloc",
+          "slash_in_credentials",
+          "invalid_port",
+          "ipv6_host",
+      ],
+  )
+  def test_odd_url_warns_without_crashing_or_leaking(
+      self, run, caplog, url, shown
+  ):
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint=url)
+    assert steps == _every_step(DEFAULT_ENDPOINT)
+    assert f"Endpoint URL {shown} names no model in its path" in caplog.text
+    assert "s3cret" not in caplog.text
+
+  def test_url_warning_escapes_url_and_model(self, run, caplog):
+    url = "https://example.test/v1/\x1b[31mpredict"
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      _run(run, endpoint="model\n##[error]x", text_model=url)
+    assert "\x1b" not in caplog.text
+    assert "##[error]" not in caplog.text
+    assert "https://example.test/v1/\\x1b[31mpredict" in caplog.text
+    assert "use model\\n##\\x5berror]x instead." in caplog.text
+
+  def test_unnamed_text_model_url_warns_about_a_named_endpoint_url(
+      self, run, caplog
+  ):
+    url = "https://example.test/v1/predict"
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint=_TEXT_MODEL_URL, text_model=url)
+    assert steps == _every_step(_TEXT_MODEL)
+    assert (
+        f"Endpoint URL {url} names no model in its path; direct Gemini API"
+        f" calls use {_TEXT_MODEL} instead." in caplog.text
+    )
+
+  def test_empty_run_does_not_warn(self, run, caplog):
+    """A run that finds no sessions calls no model, so it doesn't warn
+    about the one it would have used."""
+    bq = MagicMock()
+    bq.query.return_value.result.return_value = []
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      steps = _run(run, endpoint="https://example.test/v1/predict", bq=bq)
+    assert steps == {"facets": [], "analysis": [], "summary": [], "other": []}
+    assert "names no model in its path" not in caplog.text
+
+  def test_url_with_a_model_does_not_warn(self, run, caplog):
+    with caplog.at_level(logging.WARNING, logger=client_module.logger.name):
+      _run(run, endpoint=_ENDPOINT_URL)
+    assert "names no model in its path" not in caplog.text
+
   def test_analysis_and_summary_after_ai_generate_facets(self, run):
     steps = _run(
         run, endpoint=_ENDPOINT, bq=_bq_client(ai_generate_fails=False)
@@ -268,6 +392,15 @@ class TestBigQueryFacetModel:
     [(function, sql)] = _facet_queries(bq)
     assert function == "AI.GENERATE("
     assert f"\n      endpoint => '{_ENDPOINT}',\n" in sql
+
+  def test_ai_generate_takes_client_endpoint_url_first(self, run):
+    # A full Vertex AI URL is not a BigQuery ML model reference, so
+    # AI.GENERATE is tried first with the URL as given.
+    bq = _bq_client(ai_generate_fails=False)
+    _run(run, endpoint=_ENDPOINT_URL, bq=bq)
+    [(function, sql)] = _facet_queries(bq)
+    assert function == "AI.GENERATE("
+    assert f"\n      endpoint => '{_ENDPOINT_URL}',\n" in sql
 
   def test_ai_generate_names_text_model_over_endpoint(self, run):
     bq = _bq_client(ai_generate_fails=False)

@@ -51,6 +51,7 @@ from enum import Enum
 import json
 import logging
 import math
+import numbers
 from typing import Any, Callable, Optional
 
 from google.cloud import bigquery
@@ -65,12 +66,15 @@ from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from .trace import _answer_text
 from .trace import _decode_row_attributes
+from .trace import _error_message_or_none
 from .trace import _event_type_of
 from .trace import _final_answer
 from .trace import _from_numpy
 from .trace import _is_json_text
 from .trace import _is_missing
+from .trace import _latency_numbers
 from .trace import _loads_row_content
+from .trace import _row_event_type
 from .trace import _str_or_none
 from .trace import Trace
 from .trace import TraceIdentity
@@ -117,7 +121,7 @@ class TraceEvent:
   span_id: Optional[str] = None
   parent_span_id: Optional[str] = None
   latency_ms: Optional[float] = None
-  status: str = "OK"
+  status: Optional[str] = "OK"
   error_message: Optional[str] = None
   invocation_id: Optional[str] = None
 
@@ -136,31 +140,19 @@ class TraceEvent:
 
     attributes = _decode_row_attributes(row.get("attributes"))
 
-    event_type = row.get("event_type", "UNKNOWN")
-    if not isinstance(event_type, str):
-      event_type = "UNKNOWN"
-
-    latency_ms = row.get("latency_ms")
-    if isinstance(latency_ms, str):
-      try:
-        latency_data = json.loads(latency_ms)
-        latency_ms = latency_data.get("total_ms")
-      except (json.JSONDecodeError, TypeError):
-        latency_ms = None
-    elif isinstance(latency_ms, dict):
-      latency_ms = latency_ms.get("total_ms")
+    latency_ms, _ = _latency_numbers(row.get("latency_ms"))
 
     return cls(
-        event_type=event_type,
-        agent=row.get("agent"),
+        event_type=_row_event_type(row.get("event_type")),
+        agent=_str_or_none(row.get("agent")),
         timestamp=row.get("timestamp", datetime.now()),
         content=content,
         attributes=attributes,
         span_id=_str_or_none(row.get("span_id")),
         parent_span_id=_str_or_none(row.get("parent_span_id")),
         latency_ms=latency_ms,
-        status=row.get("status", "OK"),
-        error_message=row.get("error_message"),
+        status=_str_or_none(row.get("status", "OK")),
+        error_message=_error_message_or_none(row.get("error_message")),
         invocation_id=_str_or_none(row.get("invocation_id")),
     )
 
@@ -609,7 +601,7 @@ Required JSON format:
     """Adds a custom LLM rubric to the PerformanceEvaluator.
 
     Args:
-        name: Rubric metric name.
+        name: Metric name unique among registered rubrics.
         prompt_template: Prompt with {trace_text}, {final_response}, and
           {golden_response} placeholders. The judge is instructed to return
           a JSON score on a 0-10 scale.
@@ -619,13 +611,22 @@ Required JSON format:
 
     Returns:
         Self for chaining.
+
+    Raises:
+        ValueError: If name is already registered or threshold is not a
+          finite number in [0.0, 1.0].
     """
+    validated_threshold = self._validated_threshold(
+        threshold, "threshold", unit_interval=True
+    )
+    if any(rubric["name"] == name for rubric in self._custom_rubrics):
+      raise ValueError(f"Duplicate rubric name: {name!r}")
     self._custom_rubrics.append(
         {
             "name": name,
             "prompt_template": prompt_template,
             "score_key": score_key,
-            "threshold": threshold,
+            "threshold": validated_threshold,
         }
     )
     return self
@@ -654,6 +655,10 @@ Required JSON format:
   ) -> SessionTrace:
     """Converts the U2 trace model without weakening its attribution."""
     included = set(include_event_types)
+    # The row loader reads a blank type as UNKNOWN, so a blank name selects
+    # UNKNOWN spans as well.
+    if any(isinstance(name, str) and not name.strip() for name in included):
+      included.add("UNKNOWN")
     events = [
         TraceEvent(
             event_type=span.event_type,
@@ -795,7 +800,19 @@ Required JSON format:
     data without another query. Its session ID must match ``session_id``;
     ``trace`` and ``selector`` cannot be supplied together. Missing or invalid
     requested metrics fail evaluation, including an entirely empty score set.
+    Custom metrics and active rubrics must use distinct names. A duplicate
+    fails the evaluation and leaves the original score intact. An active
+    rubric reserves its name even if it fails to produce a score.
     """
+    validated_thresholds: dict[str, float] = {}
+    if thresholds is not None:
+      if not isinstance(thresholds, collections.abc.Mapping):
+        raise TypeError("thresholds must be a mapping.")
+      for metric_name, threshold in thresholds.items():
+        validated_thresholds[metric_name] = self._validated_threshold(
+            threshold, f"threshold for {metric_name!r}"
+        )
+
     if trace is not None:
       if selector is not None:
         raise ValueError("Pass either trace or selector, not both.")
@@ -855,6 +872,8 @@ Required JSON format:
           else 0.0
       )
 
+    active_rubric_names: set[str] = set()
+    rubric_thresholds: dict[str, float] = {}
     llm_feedback = None
     if use_llm_judge:
       try:
@@ -896,28 +915,41 @@ Required JSON format:
             for e in trace.events
         )
         for rubric in self._custom_rubrics:
+          name = rubric["name"]
+          active_rubric_names.add(name)
+          if name in scores:
+            errors.append(f"Duplicate metric name: {name!r}")
+            continue
           try:
             score, feedback = await self._evaluate_custom_rubric(
                 rubric, trace_text, trace.final_response, golden_response
             )
             if score is None:
-              errors.append(
-                  f"Custom rubric {rubric['name']} failed: {feedback}"
-              )
+              errors.append(f"Custom rubric {name} failed: {feedback}")
             else:
-              scores[rubric["name"]] = self._validated_score(
-                  score, rubric["name"], 1.0
-              )
+              scores[name] = self._validated_score(score, name, 1.0)
+              rubric_thresholds[name] = rubric["threshold"]
             if feedback:
-              feedback_parts.append(f"{rubric['name']}: {feedback}")
+              feedback_parts.append(f"{name}: {feedback}")
           except Exception as exc:
-            errors.append(f"Custom rubric {rubric['name']} failed: {exc}")
+            errors.append(f"Custom rubric {name} failed: {exc}")
       llm_feedback = "\n".join(feedback_parts)
 
     if custom_metrics:
       for metric_name, metric_fn in custom_metrics.items():
+        if metric_name in scores or metric_name in active_rubric_names:
+          errors.append(f"Duplicate metric name: {metric_name!r}")
+          continue
         try:
-          score = float(metric_fn(trace, golden_trajectory, golden_response))
+          raw_score = metric_fn(trace, golden_trajectory, golden_response)
+          if isinstance(raw_score, bool) or not isinstance(
+              raw_score, numbers.Real
+          ):
+            raise ValueError("score must be a numeric value")
+          try:
+            score = float(raw_score)
+          except OverflowError as exc:
+            raise ValueError("score must be finite") from exc
           if not math.isfinite(score):
             raise ValueError("score must be finite")
           scores[metric_name] = score
@@ -929,10 +961,7 @@ Required JSON format:
       errors.append("No evaluation metrics were produced.")
     if errors:
       details["errors"] = errors
-    rubric_thresholds = {
-        r["name"]: r["threshold"] for r in self._custom_rubrics
-    }
-    rubric_thresholds.update(thresholds or {})
+    rubric_thresholds.update(validated_thresholds)
     passed = bool(scores) and not errors
     for metric_name, score in scores.items():
       threshold = rubric_thresholds.get(metric_name, 0.5)
@@ -962,12 +991,22 @@ Required JSON format:
         eval_dataset: List of dicts with session_id, expected_trajectory, etc.
         match_type: Type of trajectory matching.
         use_llm_judge: Whether to use LLM judge.
-        concurrency: Max concurrent evaluations.
+        concurrency: Max concurrent evaluations (>= 1).
 
     Returns:
         List of EvaluationResult for each session.
+
+    Raises:
+        ValueError: If concurrency is not a non-boolean integer >= 1.
     """
-    semaphore = asyncio.Semaphore(concurrency)
+    if isinstance(concurrency, bool) or not isinstance(
+        concurrency, numbers.Integral
+    ):
+      raise ValueError(f"concurrency must be an integer, got {concurrency!r}")
+    concurrency_val = int(concurrency)
+    if concurrency_val < 1:
+      raise ValueError(f"concurrency must be >= 1, got {concurrency_val}")
+    semaphore = asyncio.Semaphore(concurrency_val)
 
     async def evaluate_one(item: dict[str, Any]) -> EvaluationResult:
       async with semaphore:
@@ -995,7 +1034,9 @@ Required JSON format:
             task_description=item.get("task_description"),
             use_llm_judge=use_llm_judge,
             thresholds=item.get("thresholds"),
+            custom_metrics=item.get("custom_metrics"),
             selector=selector,
+            trace=item.get("trace"),
         )
 
     tasks = [evaluate_one(item) for item in eval_dataset]
@@ -1034,6 +1075,27 @@ Required JSON format:
 
     intersection = actual_words & expected_words
     return len(intersection) / len(expected_words)
+
+  @staticmethod
+  def _validated_threshold(
+      value: Any, name: str, *, unit_interval: bool = False
+  ) -> float:
+    """Require a finite non-boolean real threshold."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+      raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    try:
+      numeric = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+      raise ValueError(
+          f"{name} must be a finite numeric value, got {value!r}"
+      ) from exc
+    if not math.isfinite(numeric):
+      raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    if unit_interval and not 0.0 <= numeric <= 1.0:
+      raise ValueError(
+          f"{name} must be finite and between 0 and 1, got {value!r}"
+      )
+    return numeric
 
   @staticmethod
   def _validated_score(value: Any, key: str, maximum: float) -> float:
@@ -1093,7 +1155,9 @@ Required JSON format:
             "One-sided",
             self._ONE_SIDED_JUDGE_PROMPT.format(
                 task_description=task_description,
-                trajectory_json=json.dumps(trajectory_data, indent=2),
+                trajectory_json=json.dumps(
+                    trajectory_data, indent=2, default=str
+                ),
                 final_response=trace.final_response or "No response captured",
             ),
             ("sentiment", "hallucination"),
@@ -1106,9 +1170,11 @@ Required JSON format:
               "Side-by-side",
               self._SIDE_BY_SIDE_JUDGE_PROMPT.format(
                   task_description=task_description,
-                  trajectory_json=json.dumps(trajectory_data, indent=2),
+                  trajectory_json=json.dumps(
+                      trajectory_data, indent=2, default=str
+                  ),
                   expected_trajectory=(
-                      json.dumps(expected_trajectory, indent=2)
+                      json.dumps(expected_trajectory, indent=2, default=str)
                       if expected_trajectory is not None
                       else "Not provided"
                   ),

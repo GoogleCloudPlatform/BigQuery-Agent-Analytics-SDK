@@ -41,16 +41,24 @@ from collections import Counter
 from datetime import datetime
 from datetime import timezone
 import logging
+import math
 from typing import Any, Optional
 
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._genai_reply import generate_config
+from ._genai_reply import reply_text
 from .evaluators import _parse_json_from_text
 from .evaluators import DEFAULT_ENDPOINT
 from .event_semantics import ERROR_SQL_PREDICATE
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
+
+# Output cap for the direct Gemini API fallbacks (facets, analysis,
+# executive summary). Gemini 3.x thinking tokens count against it, so the
+# calls also ask for a low thinking level.
+_API_MAX_OUTPUT_TOKENS = 2048
 
 
 # ------------------------------------------------------------------ #
@@ -838,41 +846,22 @@ def parse_facet_response(
       defaults for any missing fields.
   """
   parsed = _parse_json_from_text(text)
-  if not parsed:
+  if not parsed or not isinstance(parsed, dict):
     return SessionFacet(session_id=session_id)
 
-  return SessionFacet(
-      session_id=session_id,
-      goal_categories=[
-          g for g in parsed.get("goal_categories", []) if g in GOAL_CATEGORIES
-      ]
-      or ["other"],
-      outcome=(
-          parsed.get("outcome", "unclear")
-          if parsed.get("outcome") in OUTCOMES
-          else "unclear"
-      ),
-      satisfaction=(
-          parsed.get("satisfaction", "unknown")
-          if parsed.get("satisfaction") in SATISFACTION_LEVELS
-          else "unknown"
-      ),
-      friction_types=[
-          f for f in parsed.get("friction_types", []) if f in FRICTION_TYPES
-      ],
-      session_type=(
-          parsed.get("session_type", "question_answer")
-          if parsed.get("session_type") in SESSION_TYPES
-          else "question_answer"
-      ),
-      agent_effectiveness=max(
-          1.0,
-          min(10.0, float(parsed.get("agent_effectiveness", 5))),
-      ),
-      primary_success=bool(parsed.get("primary_success", False)),
-      key_topics=parsed.get("key_topics", [])[:5],
-      summary=str(parsed.get("summary", ""))[:200],
+  # Same field checks as the typed AI.GENERATE path, so a null or
+  # wrongly typed field falls back to its default instead of raising.
+  # A "status" key in the reply is not an extraction error.
+  return parse_facet_from_ai_generate_row(
+      session_id, {**parsed, "status": None}
   )
+
+
+def _str_list(value: Any) -> list[str]:
+  """Returns the string items of a list or tuple, else an empty list."""
+  if not isinstance(value, (list, tuple)):
+    return []
+  return [v for v in value if isinstance(v, str)]
 
 
 def parse_facet_from_ai_generate_row(
@@ -900,7 +889,7 @@ def parse_facet_from_ai_generate_row(
         extraction_error=status,
     )
 
-  raw_goals = row.get("goal_categories") or []
+  raw_goals = _str_list(row.get("goal_categories"))
   goals = [g for g in raw_goals if g in GOAL_CATEGORIES] or ["other"]
 
   raw_outcome = row.get("outcome")
@@ -909,7 +898,7 @@ def parse_facet_from_ai_generate_row(
   raw_sat = row.get("satisfaction")
   satisfaction = raw_sat if raw_sat in SATISFACTION_LEVELS else "unknown"
 
-  raw_friction = row.get("friction_types") or []
+  raw_friction = _str_list(row.get("friction_types"))
   friction = [f for f in raw_friction if f in FRICTION_TYPES]
 
   raw_stype = row.get("session_type")
@@ -917,14 +906,20 @@ def parse_facet_from_ai_generate_row(
 
   raw_eff = row.get("agent_effectiveness")
   try:
-    effectiveness = max(1.0, min(10.0, float(raw_eff)))
-  except (TypeError, ValueError):
-    effectiveness = 5.0
+    eff = float(raw_eff) if not isinstance(raw_eff, bool) else math.nan
+  except (TypeError, ValueError, OverflowError):
+    eff = math.nan
+  effectiveness = max(1.0, min(10.0, eff)) if math.isfinite(eff) else 5.0
 
-  primary_success = bool(row.get("primary_success", False))
+  # Only a boolean or the string "true"/"false" counts: bool("false") is
+  # True, and any other value falls back to the default.
+  raw_success = row.get("primary_success")
+  if isinstance(raw_success, str):
+    primary_success = raw_success.strip().lower() == "true"
+  else:
+    primary_success = raw_success is True
 
-  raw_topics = row.get("key_topics") or []
-  key_topics = list(raw_topics)[:5]
+  key_topics = _str_list(row.get("key_topics"))[:5]
 
   raw_summary = row.get("summary") or ""
   summary = str(raw_summary)[:200]
@@ -1110,13 +1105,18 @@ async def extract_facets_via_api(
         response = await client.aio.models.generate_content(
             model=model,
             contents=full_prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=1024,
-            ),
+            config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
         )
-        facet = parse_facet_response(sid, response.text.strip())
-        facets.append(facet)
+        reply = reply_text(
+            response,
+            f"Facet extraction for {sid}",
+            _API_MAX_OUTPUT_TOKENS,
+            logger,
+        )
+        if reply is None:
+          facets.append(SessionFacet(session_id=sid))
+          continue
+        facets.append(parse_facet_response(sid, reply))
       except Exception as e:
         logger.warning("Facet extraction failed for %s: %s", sid, e)
         facets.append(SessionFacet(session_id=sid))
@@ -1172,15 +1172,17 @@ async def run_analysis_prompt(
     response = await client.aio.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.3,
-            max_output_tokens=2048,
-        ),
+        config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
     )
-    return AnalysisSection(
-        title=title,
-        content=response.text.strip(),
+    reply = reply_text(
+        response, f"Analysis prompt {title}", _API_MAX_OUTPUT_TOKENS, logger
     )
+    if reply is None:
+      return AnalysisSection(
+          title=title,
+          content="Analysis unavailable (the model returned no text).",
+      )
+    return AnalysisSection(title=title, content=reply)
 
   except ImportError:
     logger.warning("google-genai not installed.")
@@ -1231,12 +1233,14 @@ async def generate_executive_summary(
     response = await client.aio.models.generate_content(
         model=model,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.3,
-            max_output_tokens=1024,
-        ),
+        config=generate_config(types, _API_MAX_OUTPUT_TOKENS, model),
     )
-    return response.text.strip()
+    reply = reply_text(
+        response, "Executive summary", _API_MAX_OUTPUT_TOKENS, logger
+    )
+    if reply is None:
+      return "Executive summary unavailable (the model returned no text)."
+    return reply
 
   except ImportError:
     return "Executive summary unavailable (genai not installed)."

@@ -8,22 +8,18 @@ import re
 import sys
 from unittest.mock import MagicMock
 
-for mod in [
-    "streamlit",
-    "pandas",
-    "google.cloud",
-    "google.cloud.bigquery",
-    "google.api_core",
-    "google.api_core.exceptions",
-    "google.auth",
-    "google.auth.exceptions",
-    "plotly",
-]:
-  if mod not in sys.modules:
-    try:
-      __import__(mod)
-    except ImportError:
-      sys.modules[mod] = MagicMock()
+SCRIPTS_DIR = Path(__file__).resolve().parent
+
+if __package__:
+  from .check_grafana_queries_sync import path_label
+  from .check_grafana_queries_sync import strip_comments as strip_sql_comments
+  from .check_grafana_queries_sync import unmapped_banner_header
+else:
+  if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+  from check_grafana_queries_sync import path_label
+  from check_grafana_queries_sync import strip_comments as strip_sql_comments
+  from check_grafana_queries_sync import unmapped_banner_header
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 STREAMLIT_DIR = REPOSITORY_ROOT / "dashboards" / "streamlit"
@@ -32,8 +28,31 @@ if str(STREAMLIT_DIR) not in sys.path:
 
 import datetime as dt
 
-import models
-import queries
+# The SQL builders can run without the dashboard's optional dependencies.
+stubbed_modules = []
+try:
+  for mod in (
+      "streamlit",
+      "pandas",
+      "google.cloud",
+      "google.cloud.bigquery",
+      "google.api_core",
+      "google.api_core.exceptions",
+      "google.auth",
+      "google.auth.exceptions",
+  ):
+    if mod not in sys.modules:
+      try:
+        __import__(mod)
+      except ImportError:
+        sys.modules[mod] = MagicMock()
+        stubbed_modules.append(mod)
+
+  import models
+  import queries
+finally:
+  for mod in stubbed_modules:
+    del sys.modules[mod]
 
 QUERIES_DIRECTORY = (
     REPOSITORY_ROOT / "dashboards" / "grafana" / "queries"
@@ -67,7 +86,7 @@ QUERY_LIMITS = {
 
 
 def _token_sum_pattern(kind: str, logger_key: str, gemini_key: str) -> str:
-  """Matches one fallback token sum aliased <kind>_tokens, in any spacing."""
+  """Matches one fallback token sum with flexible spacing."""
   cast = (
       r"SAFE_CAST\s*\(\s*JSON_VALUE\s*\(\s*usage_metadata\s*,\s*"
       r"'\$\.{key}'\s*\)\s*AS\s+INT64\s*\)"
@@ -77,7 +96,7 @@ def _token_sum_pattern(kind: str, logger_key: str, gemini_key: str) -> str:
       + cast.format(key=logger_key)
       + r"\s*,\s*"
       + cast.format(key=gemini_key)
-      + rf"\s*\)\s*\)\s*,\s*0\s*\)\s+AS\s+{kind}_tokens\b"
+      + r"\s*\)\s*\)\s*,\s*0\s*\)"
   )
 
 
@@ -106,9 +125,13 @@ LLM_CALLS_TOKEN_COLUMNS = {
 # columns one side has: the two pricing inputs and the SQL-priced cost.
 LLM_CALLS_PRICING_COLUMNS = ("usage_prompt_tokens", "usage_completion_tokens")
 ESTIMATED_COST_COLUMN = (
-    r"IFNULL\s*\(\s*SUM\s*\(\s*COALESCE\s*\(\s*usage_prompt_tokens\b.*?"
-    r"\$\{price_per_1m_output_tokens\}\s+AS\s+estimated_cost_usd\b"
+    LLM_CALLS_TOKEN_COLUMNS["usage_prompt_tokens"][1]
+    + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_input_tokens\}\s*\+\s*"
+    + LLM_CALLS_TOKEN_COLUMNS["usage_completion_tokens"][1]
+    + r"\s*/\s*1e6\s*\*\s*\$\{price_per_1m_output_tokens\}"
+    + r"\s+AS\s+estimated_cost_usd\b"
 )
+ESTIMATED_COST_PROJECTION = rf",\s*{ESTIMATED_COST_COLUMN}"
 
 EXEMPT_CANONICAL_QUERIES = {
     "var_agent.sql": "Filter options handled by build_filter_options_sql",
@@ -152,20 +175,14 @@ def check_unmapped_canonical_queries(
   if not unmapped:
     return 0
 
-  try:
-    directory_label = directory.relative_to(REPOSITORY_ROOT).as_posix()
-  except ValueError:
-    directory_label = str(directory)
-
-  border = "  " + "*" * 64
-  title = ("* ERROR: unmapped SQL files in " + directory_label + "/").ljust(63)
+  border, header = unmapped_banner_header(directory, REPOSITORY_ROOT)
   body = (
       "  The .sql file(s) below are missing from CANONICAL_QUERIES and\n"
       "  EXEMPT_CANONICAL_QUERIES, so they are never validated against the\n"
       "  dashboard:\n" + "".join(f"    - {name}\n" for name in unmapped)
   )
   print(
-      f"\n{border}\n  {title}*\n{border}\n{body}{border}",
+      f"\n{border}\n{header}\n{border}\n{body}{border}",
       file=sys.stderr,
   )
   return len(unmapped)
@@ -261,7 +278,7 @@ def assert_streamlit_query(
 
   if filename == "llm_calls_total.sql":
     for col, (alias, pattern) in LLM_CALLS_TOKEN_COLUMNS.items():
-      assert re.search(pattern, sql), (
+      assert re.search(rf"{pattern}\s+AS\s+{alias}\b", sql), (
           f"Streamlit query {filename} missing required token column {col} as"
           f" {alias}"
       )
@@ -274,15 +291,6 @@ def assert_streamlit_query(
         f"Streamlit query {filename} expected to contain"
         " IFNULL(tool_name, 'unknown')"
     )
-
-
-def strip_comments(sql: str) -> str:
-  sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-  lines = []
-  for line in sql.splitlines():
-    line = re.split(r"--|#", line, maxsplit=1)[0]
-    lines.append(line)
-  return "\n".join(lines)
 
 
 def normalize_whitespace_and_parens(sql: str) -> str:
@@ -338,14 +346,6 @@ def normalize_params_and_refs(sql: str) -> str:
   sql = sql.replace("ARRAY<STRING>${user_id:json}", "@user_ids")
   sql = sql.replace("ARRAY<STRING>${event_type:json}", "@event_types")
   sql = sql.replace("ARRAY<STRING>${session_id:json}", "@session_ids")
-  sql = sql.replace("ARRAY<STRING>[${agent:sqlstring}]", "@agents")
-  sql = sql.replace("ARRAY<STRING>[${user_id:sqlstring}]", "@user_ids")
-  sql = sql.replace("ARRAY<STRING>[${event_type:sqlstring}]", "@event_types")
-  sql = sql.replace("ARRAY<STRING>[${session_id:sqlstring}]", "@session_ids")
-  sql = sql.replace("${agent:sqlstring}", "@agents")
-  sql = sql.replace("${user_id:sqlstring}", "@user_ids")
-  sql = sql.replace("${event_type:sqlstring}", "@event_types")
-  sql = sql.replace("${session_id:sqlstring}", "@session_ids")
 
   sql = sql.replace(
       "`${project}.${dataset}.${table}`", "`project.dataset.events`"
@@ -371,10 +371,10 @@ def framework_adaptations(sql: str, filename: str) -> str:
     )
 
   if filename == "llm_calls_total.sql":
-    sql = re.sub(rf"\s*,\s*{ESTIMATED_COST_COLUMN}", "", sql, flags=re.DOTALL)
+    sql = re.sub(ESTIMATED_COST_PROJECTION, "", sql)
     for column in LLM_CALLS_PRICING_COLUMNS:
-      _, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
-      sql = re.sub(rf"\s*,\s*{pattern}", "", sql)
+      alias, pattern = LLM_CALLS_TOKEN_COLUMNS[column]
+      sql = re.sub(rf"\s*,\s*{pattern}\s+AS\s+{alias}\b", "", sql)
 
   return sql
 
@@ -527,7 +527,7 @@ def normalize_query(
 ) -> str:
   if window is None:
     window = DEFAULT_WINDOW
-  sql = strip_comments(sql)
+  sql = strip_sql_comments(sql)
   sql = normalize_params_and_refs(sql)
   assert_timestamp_bounds(sql, window)
   sql = normalize_time_filters(sql)
@@ -629,6 +629,19 @@ def main():
       errors += 1
       continue
 
+    if filename == "llm_calls_total.sql":
+      count = len(
+          re.findall(ESTIMATED_COST_COLUMN, strip_sql_comments(grafana_sql))
+      )
+      if count != 1:
+        print(
+            f"ERROR: Grafana query {filename} expected exactly one matching "
+            f"estimated_cost_usd projection, found {count}",
+            file=sys.stderr,
+        )
+        errors += 1
+        continue
+
     try:
       norm_grafana = normalize_query(grafana_sql, filename, window)
       norm_streamlit = normalize_query(streamlit_sql, filename, window)
@@ -648,7 +661,7 @@ def main():
       diff = difflib.unified_diff(
           norm_grafana.splitlines(),
           norm_streamlit.splitlines(),
-          fromfile=f"{QUERIES_DIRECTORY.relative_to(REPOSITORY_ROOT)}/{filename}",
+          fromfile=path_label(QUERIES_DIRECTORY / filename, REPOSITORY_ROOT),
           tofile=f"Streamlit ({filename})",
           lineterm="",
       )

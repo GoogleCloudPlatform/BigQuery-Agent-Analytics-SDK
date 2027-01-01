@@ -29,6 +29,7 @@ is missing or malformed.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ import time
 
 from . import config
 from . import engine
+from . import handoff
 from . import hooks
 from . import registry
 from . import scoring
@@ -178,6 +180,13 @@ def run_evolution(
   skill_path = os.path.join(skill_dir, "SKILL.md")
   if not os.path.isfile(skill_path):
     return {"error": f"SKILL.md not found in {skill_dir}"}
+
+  cached = _bottleneck_cache.get(_report_cache_key(quality_report_path))
+  if not targets and cached and cached.get("recommendation") == "none":
+    return {
+        "status": "refused",
+        "reason": cached.get("summary") or "No skill bottleneck detected.",
+    }
 
   # EVOLUTION_MAX_ROUNDS (set by main.py from --rounds) is BINDING here
   # too, per agent: the orchestrator cannot re-run evolution on the same
@@ -318,7 +327,9 @@ def run_evolution(
 # ---------------------------------------------------------------------------
 
 
-def detect_bottleneck_tool(quality_report_path: str) -> dict:
+def detect_bottleneck_tool(
+    quality_report_path: str, run_dir: str | None = None
+) -> dict:
   """Detect which agent is the primary quality bottleneck.
 
   Classifies failures as routing, skill, tool, or architecture issues.
@@ -326,6 +337,8 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
 
   Args:
       quality_report_path: Path to quality report JSON file.
+      run_dir: Run directory for artifacts. handoff.json, saved there,
+          names the sessions with a tool or architecture failure.
 
   Returns:
       Dict with recommendation (agent name, both, or none),
@@ -333,13 +346,17 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   """
   from google import genai
 
-  from . import bottleneck as bottleneck_mod
-
   cfg = config.get_config()
   target_env = (cfg.evolution_target_agents or "").strip()
   if target_env:
     # Target bound (--mode <agent>): classification would spend
     # ~5 min of LLM calls concluding what was already decided.
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            handoff.TARGET_SET, _report_cache_key(quality_report_path)
+        ),
+    )
     return {
         "recommendation": target_env,
         "note": (
@@ -351,12 +368,18 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
-  cached = _bottleneck_cache.get(os.path.abspath(quality_report_path))
+  # Read the report once: the cache key and the classification both come
+  # from these bytes, so a rewrite mid-classification can't store this
+  # verdict under the new report's key.
+  with open(quality_report_path, "rb") as f:
+    data = f.read()
+  cache_key = _report_cache_key(quality_report_path, data)
+  cached = _bottleneck_cache.get(cache_key)
   if cached is not None:
+    handoff.write(run_dir, _handoff_cache[cache_key])
     return {**cached, "note": "cached (already classified this report)"}
 
-  with open(quality_report_path) as f:
-    report = json.load(f)
+  report = json.loads(data)
 
   client = genai.Client(
       vertexai=True,
@@ -368,7 +391,29 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
   )
 
   try:
-    result = bottleneck_mod.detect_bottleneck(report, client)
+    return _classify_and_cache(
+        cache_key, report, client, cfg.evolution_model_id, run_dir
+    )
+  except Exception as e:
+    return {"error": str(e)}
+
+
+def _classify_and_cache(
+    cache_key: str,
+    report: dict,
+    client,
+    model_id: str,
+    run_dir: str | None = None,
+) -> dict:
+  """Share the same counts and decision whichever tool classifies first.
+
+  The sessions behind the counts go to ``handoff.json``, not into the
+  returned dict: the orchestrating agent reads that one.
+  """
+  from . import bottleneck as bottleneck_mod
+
+  try:
+    result = bottleneck_mod.detect_bottleneck(report, client, model_id)
     out = {
         "recommendation": result.recommendation,
         "confidence": result.confidence,
@@ -382,11 +427,19 @@ def detect_bottleneck_tool(quality_report_path: str) -> dict:
     # Cache so coevolve (and repeat tool calls) reuse this instead of
     # re-classifying the same report (~5 min of LLM calls, observed
     # running twice per loop before this).
-    _bottleneck_cache[os.path.abspath(quality_report_path)] = out
-    return out
+    _handoff_cache[cache_key] = handoff.from_result(result, cache_key)
+    _bottleneck_cache[cache_key] = out
   except Exception as e:
     logger.error("Bottleneck detection failed: %s", e, exc_info=True)
-    return {"error": str(e)}
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            f"the classification failed ({type(e).__name__})", cache_key
+        ),
+    )
+    raise
+  handoff.write(run_dir, _handoff_cache[cache_key])
+  return out
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +494,29 @@ def _round_release(key: str) -> None:
     _rounds_run[key] -= 1
 
 
-_bottleneck_cache: dict = {}  # report path -> classification (once per report)
+_bottleneck_cache: dict = {}  # report key -> classification (once per report)
+_handoff_cache: dict = {}  # report key -> handoff.json content, set with it
+
+
+def _report_cache_key(
+    quality_report_path: str, data: bytes | None = None
+) -> str:
+  """The ``_bottleneck_cache`` key for a quality report.
+
+  The report's resolved path (symlinks followed, like the skill-dir
+  guards) plus a digest of its content, so a report rewritten in place
+  (the same path reused across runs in one process) is classified again
+  instead of reusing the previous report's result. Pass ``data`` when the
+  report's bytes were already read, to key on exactly those bytes.
+  """
+  path = os.path.realpath(quality_report_path)
+  if data is None:
+    try:
+      with open(path, "rb") as f:
+        data = f.read()
+    except OSError:
+      return path
+  return f"{path}#{hashlib.sha256(data).hexdigest()}"
 
 
 def run_coevolution(
@@ -471,10 +546,6 @@ def run_coevolution(
 
   model_id = model_id or config.get_config().evolution_model_id
 
-  refused = _round_guard("run_coevolution")
-  if refused:
-    return refused
-
   if not os.path.isfile(quality_report_path):
     return {"error": f"Quality report not found: {quality_report_path}"}
 
@@ -482,6 +553,10 @@ def run_coevolution(
     reg = registry.get_registry()
   except registry.RegistryError as exc:
     return {"status": "error", "error": str(exc)}
+
+  refused = _round_guard("run_coevolution")
+  if refused:
+    return refused
 
   try:
     result = coevolve_mod.coevolve(
@@ -492,6 +567,8 @@ def run_coevolution(
         agentic=agentic,
         select_by_score=True,
     )
+    if result.bottleneck_recommendation == "none":
+      _round_release("run_coevolution")
 
     deployed = {}
     for agent_name, agent_result in result.evolved_agents.items():
@@ -804,9 +881,34 @@ def upload_run_to_gcs(
   """
   from . import gcs_utils
 
-  return gcs_utils.upload_dir_to_gcs(
+  result = gcs_utils.upload_dir_to_gcs(
       run_dir, bucket_name=bucket_name, prefix=prefix
   )
+  if result.get("status") == "success":
+    _uploaded_handoffs[os.path.realpath(run_dir)] = handoff.read(run_dir)
+  return result
+
+
+_uploaded_handoffs: dict = {}  # run folder -> handoff.json bytes it uploaded
+
+
+def upload_run_at_exit(run_dir: str) -> None:
+  """Upload the run folder when the agent has not. Never raises.
+
+  An agent told to stop early, on ``none`` for example, skips its own
+  upload step. Does nothing when GCS_UPLOAD is off, or when the agent
+  already uploaded the folder with the current handoff.json.
+  """
+  try:
+    key = os.path.realpath(run_dir)
+    current = handoff.read(run_dir)
+    if key in _uploaded_handoffs and _uploaded_handoffs[key] == current:
+      return
+    result = upload_run_to_gcs(run_dir)
+    if result.get("error"):
+      logger.error("Run folder not uploaded: %s", result["error"])
+  except Exception as e:  # noqa: BLE001 - must not hide the run's result
+    logger.error("Run folder not uploaded: %s", e)
 
 
 def download_from_gcs(gcs_uri: str, local_path: str) -> dict:
@@ -1660,6 +1762,7 @@ def create_evolution_pr(
     output_file: str | None = None,
     issue_number: int | None = None,
     session_ids: list[str] | None = None,
+    close_issue_on_merge: bool = False,
 ) -> dict:
   """Create a GitHub PR with the evolved skill.
 
@@ -1684,10 +1787,11 @@ def create_evolution_pr(
       dry_run: If True, preview branch/title/body without creating.
       output_file: If set, write the evolved skill to this path and
           skip PR creation entirely.
-      issue_number: If set, append 'Fixes #N' to the PR body to
-          auto-close the linked issue on merge.
+      issue_number: Reference this issue in the PR and its preview.
       session_ids: Failing session IDs from the quality issue, included
           in the PR body for traceability.
+      close_issue_on_merge: Use only for a run summary created by
+          create_evolution_issue. Keep quality issues open for verification.
 
   Returns:
       Dict with status, PR URL, and metrics.
@@ -1782,10 +1886,21 @@ def create_evolution_pr(
         f"-> {metrics['evolved_meaningful']}%)"
     )
 
+  body = _default_pr_body(
+      agent, version, metrics, evolved_size, run_dir, session_ids
+  )
+  if issue_number:
+    if close_issue_on_merge:
+      body += f"\n\nFixes #{issue_number}"
+    else:
+      body += (
+          f"\n\nRefs #{issue_number}\n\n"
+          "Keep this issue open until a later quality report no longer shows"
+          " the failure. When you merge, remove the `quality` label so"
+          " `--batch` doesn't count it again."
+      )
+
   if dry_run:
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
     result = {
         "status": "dry_run",
         "title": title,
@@ -1911,14 +2026,6 @@ def create_evolution_pr(
           "status": "error",
           "error": f"Push failed: {_mask_tokens(r.stderr)}",
       }
-
-    body = _default_pr_body(
-        agent, version, metrics, evolved_size, run_dir, session_ids
-    )
-
-    # --- Link to issue if provided ---
-    if issue_number:
-      body += f"\n\nFixes #{issue_number}"
 
     # --- Create PR via gh CLI ---
     r = subprocess.run(

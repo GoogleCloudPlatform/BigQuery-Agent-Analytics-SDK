@@ -297,6 +297,23 @@ _LLM_JUDGES = {
 }
 
 
+def _check_judge_threshold(threshold: Optional[float]) -> None:
+  """Exit 2 on an LLM-judge ``--threshold`` no 0-1 score can be held to.
+
+  A NaN/inf or out-of-range threshold could otherwise reach the judge
+  and, with ``--exit-code``, green-gate CI or fail every session.
+  """
+  if threshold is not None and not (
+      math.isfinite(threshold) and 0.0 <= threshold <= 1.0
+  ):
+    typer.echo(
+        "Error: --threshold must be a finite value in [0.0, 1.0], got"
+        f" {threshold!r}.",
+        err=True,
+    )
+    raise typer.Exit(code=2)
+
+
 # ------------------------------------------------------------------ #
 # Commands                                                             #
 # ------------------------------------------------------------------ #
@@ -466,6 +483,12 @@ def get_trace(
     raise typer.Exit(code=2)
 
 
+_STRICT_HELP = (
+    "Mark empty judge scores as parse errors. BigQuery inference errors"
+    " leave sessions unevaluated and are counted separately."
+)
+
+
 @app.command()
 def evaluate(
     project_id: str = typer.Option(
@@ -500,7 +523,7 @@ def evaluate(
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
-        help="Return exit code 1 on evaluation failure.",
+        help="Exit 1 on failed or unevaluated sessions.",
     ),
     fail_on_missing_cache_telemetry: bool = typer.Option(
         False,
@@ -512,14 +535,7 @@ def evaluate(
     ),
     strict: bool = typer.Option(
         False,
-        help=(
-            "Stamp parse-error metadata on AI.GENERATE judge rows with"
-            " empty or NULL typed output. Those rows already fail"
-            " (empty score < threshold); --strict adds"
-            " details['parse_error']=True and a report-level"
-            " parse_errors counter so dashboards can tell 'no"
-            " parseable score' apart from 'low score' failures."
-        ),
+        help=_STRICT_HELP,
     ),
     endpoint: Optional[str] = typer.Option(
         None,
@@ -562,6 +578,7 @@ def evaluate(
             err=True,
         )
         raise typer.Exit(code=2)
+      _check_judge_threshold(threshold)
       with_t, without_t = entry
       ev = with_t(threshold) if threshold is not None else without_t()
     elif evaluator == "context_cache_hit_rate":
@@ -591,11 +608,7 @@ def evaluate(
         connection_id=connection_id,
     )
     report = client.evaluate(evaluator=ev, filters=filters, strict=strict)
-    _echo_report(report, fmt)
-
-    if exit_code and report.pass_rate < 1.0:
-      _emit_evaluate_failures(report)
-      raise typer.Exit(code=1)
+    _echo_report(report, fmt, exit_code, evaluator=ev)
   except typer.Exit:
     raise
   except Exception as exc:
@@ -603,8 +616,13 @@ def evaluate(
     raise typer.Exit(code=2)
 
 
-def _echo_report(report: EvaluationReport, fmt: str) -> None:
-  """Print an evaluation report so a CI log cannot run text from it.
+def _echo_report(
+    report: EvaluationReport,
+    fmt: str,
+    exit_code: bool,
+    evaluator: Any = None,
+) -> None:
+  """Print a CI-safe report and apply the optional exit-code gate.
 
   Session IDs, judge feedback and judge-chosen metric names come from
   outside the CI job. JSON and the table's reprs already escape line
@@ -613,6 +631,13 @@ def _echo_report(report: EvaluationReport, fmt: str) -> None:
   writes its ``[`` as an escape that JSON and Python decode back to ``[``.
   """
   typer.echo(escape_encoded_log_text(format_output(report, fmt)))
+  if exit_code and (
+      report.pass_rate < 1.0 or report.details.get("inference_errors", 0) > 0
+  ):
+    _emit_evaluate_failures(
+        report, judge_thresholds=_judge_thresholds(evaluator)
+    )
+    raise typer.Exit(code=1)
 
 
 def _echo_error(exc: Exception) -> None:
@@ -668,10 +693,49 @@ def _format_feedback_snippet(
   return "".join(parts).rstrip() + "\u2026"
 
 
+def _judge_thresholds(evaluator: Any) -> Optional[dict[str, float]]:
+  """Each criterion's threshold, by name, for an LLM judge; otherwise None."""
+  if not isinstance(evaluator, LLMAsJudge):
+    return None
+  return {c.name: c.threshold for c in evaluator._criteria}
+
+
+def _unscored_criteria(
+    session: Any, judge_thresholds: Optional[dict[str, float]]
+) -> list[str]:
+  """Names of the judge criteria a failing session has no score for.
+
+  Uses the report's own ``details["unscored_criteria"]`` list when it has
+  one, and otherwise the judge's criteria missing from ``scores``. A
+  session whose evaluation raised was never judged, so it has none.
+  """
+  if session.details.get("evaluation_error") is not None:
+    return []
+  recorded = session.details.get("unscored_criteria")
+  if isinstance(recorded, list):
+    names = list(dict.fromkeys(str(name) for name in recorded))
+  else:
+    names = list(judge_thresholds or {})
+  return [name for name in names if name not in session.scores]
+
+
+def _usable_threshold(value: Any) -> Optional[float]:
+  """*value* when it is a finite number (not a bool), otherwise None."""
+  if (
+      isinstance(value, (int, float))
+      and not isinstance(value, bool)
+      and math.isfinite(value)
+  ):
+    return value
+  return None
+
+
 def _emit_evaluate_failures(
-    report: EvaluationReport, max_sessions: int = 10
+    report: EvaluationReport,
+    max_sessions: int = 10,
+    judge_thresholds: Optional[dict[str, float]] = None,
 ) -> None:
-  """Emit readable FAIL lines for failing sessions before --exit-code exits.
+  """Report unevaluated sessions and threshold failures before --exit-code exits.
 
   One line per (session_id, metric_name) that failed its threshold.
   Prefers the raw observed + budget pair (``SystemEvaluator`` prebuilts);
@@ -685,11 +749,40 @@ def _emit_evaluate_failures(
   so event data and judge replies cannot break a FAIL line or put a
   workflow command in it.
 
+  A judge criterion that has no score for a failing session gets its
+  own ``unscored`` FAIL line, so a judge reply with no readable score
+  doesn't look like a low score or a session with no detail. The
+  criteria come from the session's ``details["unscored_criteria"]``
+  when the report records them, and otherwise from *judge_thresholds*
+  (each LLM-judge criterion's threshold, by name), which also supplies
+  the threshold shown. A scored judge criterion is checked against the
+  same threshold, so one that passed gets no FAIL line.
+
   A failing session is guaranteed to produce at least one FAIL line —
   never just the summary header. Capped at ``max_sessions`` most-recent
   failures so CI logs stay scannable.
   """
-  failed = [s for s in report.session_scores if not s.passed]
+  unevaluated = report.unevaluated_session_ids
+  if unevaluated:
+    typer.echo(
+        f"--exit-code: {len(unevaluated)} session(s) unevaluated"
+        " (judge inference error)",
+        err=True,
+    )
+    for sid in unevaluated[:max_sessions]:
+      label = (
+          "(NULL session ID)"
+          if sid is None
+          else f"session={escape_log_text(sid)}"
+      )
+      typer.echo(f"  UNEVALUATED {label}", err=True)
+  elif report.details.get("inference_errors", 0) > 0:
+    typer.echo(
+        f"--exit-code: {report.details['inference_errors']} judge inference error(s)",
+        err=True,
+    )
+
+  failed = report.failed_session_scores
   if not failed:
     return
   typer.echo("", err=True)
@@ -707,9 +800,13 @@ def _emit_evaluate_failures(
       detail = s.details.get(f"metric_{metric_name}") or {}
       passed_field = detail.get("passed")
       threshold = detail.get("threshold")
+      if threshold is None:
+        # LLM-judge criteria keep no per-metric detail; their threshold
+        # comes from the judge itself.
+        threshold = _usable_threshold((judge_thresholds or {}).get(metric_name))
       # Decide pass/fail for this metric. Prefer the stashed ``passed``
       # flag; fall back to score vs threshold when the detail isn't
-      # populated (older custom evaluators).
+      # populated (older custom evaluators, LLM judges).
       if passed_field is not None:
         if passed_field:
           continue
@@ -745,12 +842,28 @@ def _emit_evaluate_failures(
       # context even when observed / budget weren't declared (custom
       # metrics, LLM judges).
       parts.append(f"score={score:.4g}")
-      if threshold is not None and isinstance(threshold, (int, float)):
+      if _usable_threshold(threshold) is not None:
         parts.append(f"threshold={threshold:.4g}")
       # LLM judges populate ``SessionScore.llm_feedback`` with the
       # judge's justification. Surface a bounded snippet on the FAIL
       # line so CI logs explain *why* without dumping the full JSON.
       # Code-based metrics leave ``llm_feedback`` empty and skip this.
+      if feedback_snippet is not None:
+        parts.append(f'feedback="{feedback_snippet}"')
+      typer.echo("  " + " ".join(parts), err=True)
+      emitted_for_session = True
+
+    # A judge criterion with no score for this session: the judge's reply
+    # had no readable score for it, which fails the session. A session
+    # whose evaluation raised was never judged, so it keeps the line below.
+    for metric_name in _unscored_criteria(s, judge_thresholds):
+      parts = [
+          f"FAIL session={session_id} metric={escape_log_text(metric_name)}",
+          "unscored",
+      ]
+      threshold = _usable_threshold((judge_thresholds or {}).get(metric_name))
+      if threshold is not None:
+        parts.append(f"threshold={threshold:.4g}")
       if feedback_snippet is not None:
         parts.append(f'feedback="{feedback_snippet}"')
       typer.echo("  " + " ".join(parts), err=True)
@@ -2282,8 +2395,8 @@ def materialize_window(
   Exit codes:
       0 — every discovered session materialized cleanly.
       1 — expected failure. Either at least one session failed
-          (partial result; checkpoint advanced only to the last
-          successful session) OR --validate-binding detected
+          (only successes strictly before the first failure can
+          advance the checkpoint) OR --validate-binding detected
           schema drift against live BigQuery before extraction
           (no sessions materialized; drift recorded in the state
           table audit trail).
@@ -2879,15 +2992,12 @@ def evalbench_score(
     strict: bool = typer.Option(
         False,
         "--strict",
-        help=(
-            "Stamp parse-error metadata on judge rows with empty or NULL"
-            " typed output (same as `evaluate --strict`)."
-        ),
+        help=_STRICT_HELP,
     ),
     exit_code: bool = typer.Option(
         False,
         "--exit-code",
-        help="Return exit code 1 when any session fails the judge threshold.",
+        help="Exit 1 on failed or unevaluated sessions.",
     ),
     endpoint: Optional[str] = typer.Option(
         None, "--endpoint", help="AI.GENERATE endpoint for the LLM judge."
@@ -2916,7 +3026,7 @@ def evalbench_score(
   Exit codes:
       0 — the scorecard was produced (failures included, without
           ``--exit-code``).
-      1 — ``--exit-code`` and at least one session failed the threshold.
+      1 — ``--exit-code`` and a session failed or could not be judged.
       2 — invalid input (unknown ``--evaluator``, a ``--threshold``
           outside ``[0.0, 1.0]`` or non-finite, the reserved
           ``agent_events`` table, a job or version with no published
@@ -2937,17 +3047,7 @@ def evalbench_score(
       raise typer.Exit(code=2)
     # Reject the reserved ADK plugin table before any BigQuery call.
     _validate_destination_table("table_id", table_id)
-    # Judge scores are 0-1; a NaN/inf or out-of-range threshold would
-    # otherwise reach the judge and, with --exit-code, green-gate CI.
-    if threshold is not None and not (
-        math.isfinite(threshold) and 0.0 <= threshold <= 1.0
-    ):
-      typer.echo(
-          "Error: --threshold must be a finite value in [0.0, 1.0], got"
-          f" {threshold!r}.",
-          err=True,
-      )
-      raise typer.Exit(code=2)
+    _check_judge_threshold(threshold)
     with_t, without_t = entry
     judge = with_t(threshold) if threshold is not None else without_t()
 
@@ -2989,11 +3089,7 @@ def evalbench_score(
         "events_table": pinned.events_table,
         "pinned_sessions": pinned.session_count,
     }
-    _echo_report(report, fmt)
-
-    if exit_code and report.pass_rate < 1.0:
-      _emit_evaluate_failures(report)
-      raise typer.Exit(code=1)
+    _echo_report(report, fmt, exit_code, evaluator=judge)
   except typer.Exit:
     raise
   except Exception as exc:  # noqa: BLE001

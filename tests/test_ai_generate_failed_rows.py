@@ -231,7 +231,7 @@ def test_insights_summary_shows_failed_sessions():
 
 def test_question_summary_shows_failed_questions():
   dist = QuestionDistribution(total_questions=2, failed_questions=1)
-  assert "Questions excluded (AI.GENERATE failed): 1\n" in dist.summary()
+  assert "Questions excluded (inference failed): 1\n" in dist.summary()
   assert "excluded" not in QuestionDistribution(total_questions=2).summary()
 
 

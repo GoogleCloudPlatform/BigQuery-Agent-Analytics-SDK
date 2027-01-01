@@ -67,13 +67,17 @@ def _run_semantic(rows, embedding_model, golden=("g1", "g2")):
   )
 
 
-def _run_compute_drift(drift_rows, embedding_model, golden_rows=None):
+def _run_compute_drift(
+    drift_rows, embedding_model, golden_rows=None, prod_rows=None
+):
   if golden_rows is None:
     golden_rows = [{"question": "g1"}, {"question": "g2"}]
+  if prod_rows is None:
+    prod_rows = [{"question": "p1"}, {"question": "p2"}]
   bq = MagicMock()
   bq.query.side_effect = [
       _job(golden_rows),
-      _job([{"question": "p1"}, {"question": "p2"}]),
+      _job(prod_rows),
       _job(drift_rows),
   ]
   return asyncio.run(
@@ -212,7 +216,7 @@ def test_failed_production_embeddings_are_reported(embedding_model, caplog):
   assert report.coverage_percentage == 0.0
   assert report.details["null_distance_count"] == 0
   assert report.details["failed_production_embedding_count"] == 3
-  assert "Skipped 3 production question(s)" in caplog.text
+  assert "Skipped 3 production row(s)" in caplog.text
 
 
 @pytest.mark.parametrize("embedding_model", _MODELS)
@@ -229,7 +233,7 @@ def test_no_failed_production_embeddings_no_warning(embedding_model, caplog):
     report = _run_semantic(rows, embedding_model, golden=("g1",))
 
   assert report.details["failed_production_embedding_count"] == 0
-  assert "production question(s)" not in caplog.text
+  assert "production row(s)" not in caplog.text
 
 
 @pytest.mark.parametrize("embedding_model", _MODELS)
@@ -248,6 +252,32 @@ def test_compute_drift_skips_whitespace_only_golden_rows(embedding_model):
   assert report.details["method"] == "semantic_embedding"
   assert report.uncovered_questions == []
   assert report.coverage_percentage == 100.0
+
+
+@pytest.mark.parametrize("embedding_model", _MODELS)
+def test_compute_drift_skips_whitespace_only_production_rows(embedding_model):
+  # The production query skips blank text; the Python loader does too,
+  # so "   " never counts as a production question or a new question.
+  rows = [
+      {"golden_question": "g1", "closest_production": "p1", "distance": 0.1},
+      {"golden_question": "g2", "closest_production": "p2", "distance": 0.2},
+  ]
+  report = _run_compute_drift(
+      rows,
+      embedding_model,
+      golden_rows=[{"question": "g1"}, {"question": "g2"}],
+      prod_rows=[
+          {"question": "p1"},
+          {"question": "   "},
+          {"question": "p2"},
+          {"question": ""},
+      ],
+  )
+
+  assert report.details["method"] == "semantic_embedding"
+  assert report.total_production == 2
+  assert report.details["raw_production_count"] == 2
+  assert all(q.strip() for q in report.new_questions)
 
 
 def _squash(sql):

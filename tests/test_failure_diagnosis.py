@@ -31,6 +31,7 @@ from bigquery_agent_analytics.failure_judge import JudgeResult
 from bigquery_agent_analytics.rule_taxonomy import collect_session_facts
 from bigquery_agent_analytics.rule_taxonomy import RuleFailureLabel
 
+from .test_session_dossier import _missing
 from .test_session_dossier import PROFILE
 from .test_session_dossier import Session
 
@@ -347,6 +348,21 @@ class TestModelFamily:
     assert d.same_family is None
 
 
+@pytest.mark.parametrize(
+    "given, expected",
+    [
+        ({}, False),
+        ({"context": {}}, False),
+        ({"reference_answer": "42.5"}, True),
+        ({"reference_answer": 0}, True),
+        ({"context": {"scoring_rule": "exact"}}, True),
+    ],
+)
+def test_private_input_is_noted_on_the_diagnosis(given, expected):
+  rows = _sentence_answer_session().rows
+  assert diagnose_failed_session(rows, **given).context_applied is expected
+
+
 class TestPR607Review:
   """Regressions from the review of #607 (#609 items 13 and 14)."""
 
@@ -374,3 +390,25 @@ class TestPR607Review:
     )
     with pytest.raises(ValueError, match="one session"):
       combine_diagnosis([_rule()], judge)
+
+
+@pytest.mark.parametrize("field", ["uri", "mime_type"])
+@pytest.mark.parametrize("missing", ["None", "NaN", "pd.NA"])
+def test_missing_part_fields_do_not_stop_the_diagnosis(field, missing):
+  # Rows loaded through pandas hold missing values that are not None (#775).
+  rows = _sentence_answer_session().rows
+  question = "What is the total rainfall?"
+  part = {"mime_type": "text/plain", "uri": None, "text": question}
+  part[field] = _missing(missing)
+  rows[1].update(
+      content=json.dumps({"text_summary": question}), content_parts=[part]
+  )
+  seen = []
+  d = diagnose_failed_session(
+      rows,
+      _backend(dict(_FINALIZATION, evidence_quote=question), seen),
+      profile=PROFILE,
+      reference_answer=41.7,
+  )
+  assert d.judge.status == "labeled" and len(seen) == 1
+  assert d.outcome == "agreed" and d.accepted

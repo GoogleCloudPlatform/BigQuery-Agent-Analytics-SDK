@@ -953,11 +953,25 @@ df["prompt"] = prompt_prefix + df["trace_text"]
 result = bbq.ai.generate(
     df["prompt"],
     endpoint=endpoint,
+    connection_id=connection_id,
+    model_params=model_params,
     output_schema={"score": "INT64", "justification": "STRING"}
 )
+df["generated"] = result
+cached = df[["session_id", "generated"]].cache()
+result = cached["generated"].struct.explode()
+result["session_id"] = cached["session_id"]
+result = result[["session_id", "score", "justification", "status"]]
 ```
 
-Returns `bigframes.DataFrame` that can be displayed directly in Jupyter notebooks.
+`AI.GENERATE` returns a struct `Series`, not a `DataFrame`. The evaluator caches
+that Series with `session_id` before exploding it, which avoids repeating model
+inference for each projected field. Returned frames retain `status` so callers
+can distinguish valid empty values from per-row inference failures. Constructor
+identifiers and integer limits are validated before SQL construction; session ID
+literals are GoogleSQL-escaped. Optional `days`, `location`, and `model_params`
+settings control the input window, query location, endpoint resolution, and model
+request. The result can be displayed directly in Jupyter notebooks.
 
 ### 4.14 `context_graph.py` — Property Graph & World-Change Detection
 
@@ -1427,25 +1441,41 @@ This eliminates JSON parsing fragility — BigQuery returns typed columns direct
 
 ### 8.3 JSON Parsing Strategy (for Tier 2 & 3)
 
-When structured output is not available, multi-strategy JSON extraction is used:
+When structured output is not available, `_parse_json_from_text` (in
+`utils.py`) reads the judge's reply text with `json.JSONDecoder` rather than
+regular expressions:
 
-```python
-def _parse_json_from_text(text: str) -> dict | None:
-    # Strategy 1: Extract from markdown code fence
-    match = re.search(r'```json\s*(.*?)\s*```', text, re.DOTALL)
-    if match:
-        return json.loads(match.group(1))
+1. Strip a markdown code fence, then try to parse the whole text.
+2. Otherwise look for JSON inside the prose. A `[` before the first `{` is
+   returned as a whole array only when it holds that `{`; brackets in the prose
+   that end before it (`[1]`, `tool_calls[0]`, `- [ ]`) are skipped, and only
+   the first 32 that fail to decode are tried. Otherwise the object that
+   starts at the first `{` is returned, or with no `{`, the first array.
+3. Return `None` when nothing usable is found, including replies that can't be
+   decoded (an integer over Python's digit limit, nesting too deep) and an
+   array that is cut off before it closes, so a cut-off array's first element
+   is not returned as the whole reply. A cut can land between values, inside
+   a string, or partway through a number, literal or `\uXXXX` escape (`0.`,
+   `1e+`, `-`, `tru`, `nul`, `\u20`), and the decoder reports some of these
+   differently across Python versions; all of them count as cut off. So does
+   a cut after a raw newline or tab inside a string, which strict JSON
+   doesn't allow. A closing fence after the cut (when prose comes before the
+   fence, so it isn't stripped) still counts as the end of the reply.
 
-    # Strategy 2: Find JSON object in raw text
-    match = re.search(r'\{.*\}', text, re.DOTALL)
-    if match:
-        return json.loads(match.group(0))
+   An array that runs to its end but isn't valid JSON still falls back to
+   the object at the first `{`, which is the array's first element. That
+   covers a trailing comma (`[{"score": 9},]`), text after the first element
+   (`[{"score": 9} and more`), a malformed value (`1.5.`), and a raw newline
+   inside a string of an otherwise complete array. With no `{` at all, the
+   first `[` that decodes is returned, even one that belongs to the prose
+   (`Notes [1]: [` gives `[1]`).
 
-    # Strategy 3: Regex extraction of specific fields
-    # ... pattern-specific extraction ...
-
-    return None
-```
+The result is usually a dict, but can be a list or another JSON value, so
+callers that need scores check for a dict. What they do with anything else
+differs: the `ML.GENERATE_TEXT` batch judge leaves the session unscored,
+`LLMAsJudge` records a score of 0.0 with the reply as feedback, the
+performance and custom-rubric judges report the reply as unreadable, and
+facet parsing falls back to its defaults.
 
 ---
 
@@ -1608,6 +1638,7 @@ BigQueryAIClient(project_id="...", dataset_id="...", client=mock_client)
 | BigQuery query failure | Catch `Exception`, log WARNING | Empty result set |
 | Schema verification failure | Log WARNING, continue | No enforcement |
 | LLM call failure | Catch `Exception`, log WARNING | Score 0.0, `passed=False` |
+| LLM judge reply without a usable score | Leave the criterion out of `scores` | `passed=False` at any threshold |
 | JSON parse failure | Multi-strategy parser, then default | `SessionFacet` with default values |
 | Import error (optional deps) | Catch `ImportError` in `__init__.py` | Feature unavailable, DEBUG log |
 | Single metric failure | Catch in metric loop | Score 0.0 for that metric |
@@ -1744,7 +1775,13 @@ class TestTraceEvaluator:
 
 ### 13.4 BigFrames SQL Construction Note
 
-`bigframes_evaluator.py` constructs SQL with inline f-string interpolation for session IDs rather than parameterized queries. This is a known limitation — the values come from the SDK's own query results, not user input, but it deviates from the parameterized query pattern used elsewhere.
+`bigframes_evaluator.py` constructs self-contained SQL with inline interpolation
+so the same aggregate query can run through either the caller's default
+BigFrames session or an evaluator-owned session for an explicit location.
+Project, dataset, and table identifiers use the SDK's identifier validators;
+integer limits are checked as positive whole numbers when they apply; and
+session IDs are escaped with the shared GoogleSQL string-literal escaper before
+interpolation.
 
 ---
 

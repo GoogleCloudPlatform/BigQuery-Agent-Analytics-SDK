@@ -45,6 +45,7 @@ import time
 import uuid
 
 from . import config
+from . import handoff
 from . import hooks
 from . import registry
 
@@ -73,10 +74,16 @@ class QualityReportError(RuntimeError):
 
 
 def _default_run_dir(suffix: str) -> str:
+  """Create a run folder only this user can read: it holds user data."""
   ts = time.strftime("%Y-%m-%d_%H%M%S")
-  return os.path.join(
+  path = os.path.join(
       tempfile.gettempdir(), "skill_evolution_runs", f"{ts}_{suffix}"
   )
+  try:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+  except OSError as e:
+    logger.warning("Could not create the run folder %s: %s", path, e)
+  return path
 
 
 def _parse_labels(raw: str | None) -> dict[str, str]:
@@ -227,11 +234,19 @@ async def run_evolution_agent(
     overrides.append(f"Min failures threshold: {min_failures}")
   overrides_note = "\n".join(overrides) + "\n" if overrides else ""
 
+  # One folder for the prompt, the tools and handoff.json.
+  run_dir_given = bool(run_dir)
+  if not run_dir_given:
+    run_dir = _default_run_dir(
+        "evolution" if from_issue is None else f"issue_{from_issue}"
+    )
+  run_dir_note = (
+      f'Use run_dir="{run_dir}" (pass this exact folder to every tool that'
+      " accepts a run_dir or an output_dir). "
+  )
+
   if from_issue is not None:
     # Issue-triggered mode: parse the quality issue and run evolution.
-    if run_dir is None:
-      run_dir = _default_run_dir(f"issue_{from_issue}")
-
     prompt = (
         f"A quality issue has been filed: #{from_issue}.\n"
         f"Run directory: {run_dir}\n"
@@ -244,9 +259,11 @@ async def run_evolution_agent(
         "   - If it starts with gs://, call download_from_gcs to get it"
         " locally\n"
         "   - If it's a local path, use it directly\n"
-        "4. snapshot_skills('initial', run_dir)\n"
-        "5. count_failures on the quality report\n"
-        "6. If enough failures: detect_bottleneck_tool, run_evolution\n"
+        "4. count_failures on the quality report. Stop if too few.\n"
+        "5. Call detect_bottleneck_tool. On 'none', report the reason"
+        " and stop without snapshots, edits, scoring or a PR.\n"
+        "6. snapshot_skills('initial', run_dir), then run_evolution"
+        " or run_coevolution for 'both'\n"
         '7. score_candidate on the winner — a {"skipped": ...} result'
         " means no host scoring hook is configured: rely on the engine's"
         " internal candidate selection instead\n"
@@ -254,7 +271,7 @@ async def run_evolution_agent(
         "9. compare_versions(run_dir)\n"
         "10. upload_run_to_gcs if configured\n"
         f"11. create_evolution_pr(issue_number={from_issue}) — "
-        f"PR with Fixes #{from_issue}\n\n"
+        f"reference #{from_issue} and leave the quality issue open\n\n"
         "IMPORTANT: Use the quality report from the issue — it contains"
         " real production data.\n\n"
         "Do NOT restore skills — the evolved skill stays deployed.\n"
@@ -268,9 +285,10 @@ async def run_evolution_agent(
 
   elif report_path is None:
     # Full loop mode: produce the baseline quality report BEFORE the agent.
-    if run_dir is None:
-      run_dir = _default_run_dir("evolution")
     os.makedirs(run_dir, exist_ok=True)
+    # A reused folder may hold an earlier run's file, and this run can end
+    # before it has a report.
+    handoff.write(run_dir, handoff.skipped(handoff.NOT_RUN))
     cfg = config.get_config()
 
     report_path = None
@@ -333,6 +351,13 @@ async def run_evolution_agent(
           f"QUALITY GATE: V0 meaningful rate {v0_rate:.1f}% meets the"
           f" threshold ({threshold:.0f}%) — nothing to evolve, stopping."
       )
+      handoff.write(
+          run_dir,
+          handoff.skipped(
+              "the quality gate was met, so the classifier was not used",
+              tools._report_cache_key(report_path),
+          ),
+      )
       logger.info(msg)
       return msg
 
@@ -359,7 +384,9 @@ async def run_evolution_agent(
         "   f. If failures drop below threshold, stop — no more rounds\n"
         "3. compare_versions(run_dir) for the final table\n"
         "4. upload_run_to_gcs if configured\n"
-        "5. If the evolution produced a winner: create_evolution_pr\n"
+        "5. If the evolution produced a winner: create_evolution_pr."
+        " Only if create_evolution_issue returned a run summary number N,"
+        " pass issue_number=N and close_issue_on_merge=True.\n"
         "Do NOT restore skills — the evolved skill stays deployed.\n"
         "Report the results."
     )
@@ -372,7 +399,7 @@ async def run_evolution_agent(
         run_dir,
     )
   elif mode == "auto":
-    if run_dir:
+    if run_dir_given:
       prompt = (
           f"Quality report is ready at {report_path}.\n"
           f"Run directory: {run_dir}\n"
@@ -404,29 +431,23 @@ async def run_evolution_agent(
     else:
       prompt = (
           f"Analyze the quality report at {report_path}. "
-          f"{overrides_note}"
+          f"{overrides_note}{run_dir_note}"
           "Detect the bottleneck, evolve the appropriate agent(s), and"
           " report your findings."
       )
   elif mode == "coevolve":
     prompt = (
         f"Run co-evolution on the quality report at {report_path}. "
-        f"{overrides_note}"
+        f"{overrides_note}{run_dir_note}"
         "Use run_coevolution which handles bottleneck detection and "
         "multi-agent evolution automatically. Then compare_versions and "
         "create_evolution_pr if a winner emerged."
     )
   else:
-    run_dir_note = (
-        f' and run_dir="{run_dir}" (pass this exact run_dir to every'
-        " tool that accepts one)"
-        if run_dir
-        else ""
-    )
     prompt = (
         f"Run skill evolution on the {mode} agent using the quality "
-        f"report at {report_path}. {overrides_note}Call run_evolution with "
-        f'skill_dir="{mode}"{run_dir_note}. Then compare_versions and'
+        f"report at {report_path}. {overrides_note}{run_dir_note}Call"
+        f' run_evolution with skill_dir="{mode}". Then compare_versions and'
         " report the outcome."
     )
 
@@ -450,19 +471,36 @@ async def run_evolution_agent(
   user_id = f"skill_evolution_{uuid.uuid4().hex[:8]}"
   session_id = f"evolution_{uuid.uuid4().hex[:8]}"
 
+  target_set = mode not in ("auto", "coevolve") or bool(
+      os.getenv("EVOLUTION_TARGET_AGENTS", "").strip()
+  )
   response_parts = []
-  async for event in runner.run_async(
-      user_id=user_id,
-      session_id=session_id,
-      new_message=types.Content(
-          role="user",
-          parts=[types.Part.from_text(text=prompt)],
-      ),
-  ):
-    if event.author != "user" and event.content and not event.partial:
-      for part in event.content.parts:
-        if part.text:
-          response_parts.append(part.text)
+  tools._uploaded_handoffs.pop(os.path.realpath(run_dir), None)
+  with handoff.job_run_dir(run_dir):
+    # Say "skipped" up front; a classification replaces it. The agent may
+    # stop early, and --mode <agent> never calls the classifier's tool.
+    handoff.write(
+        run_dir,
+        handoff.skipped(
+            handoff.TARGET_SET if target_set else handoff.NOT_RUN,
+            tools._report_cache_key(report_path) if report_path else None,
+        ),
+    )
+    try:
+      async for event in runner.run_async(
+          user_id=user_id,
+          session_id=session_id,
+          new_message=types.Content(
+              role="user",
+              parts=[types.Part.from_text(text=prompt)],
+          ),
+      ):
+        if event.author != "user" and event.content and not event.partial:
+          for part in event.content.parts:
+            if part.text:
+              response_parts.append(part.text)
+    finally:
+      tools.upload_run_at_exit(run_dir)
 
   return "\n".join(response_parts)
 
@@ -519,6 +557,7 @@ def _run_batch_mode(args, common_kwargs) -> str:
   # quality runs, the full picture would need all distinct report URIs
   # merged — left to the issue-triggered path for now.
   report_uri = None
+  run_dir = args.run_dir
   for issue in sorted(issues, key=lambda i: i["createdAt"], reverse=True):
     body = issue.get("body", "")
     match = re.search(r"\|\s*Quality report\s*\|\s*`([^`]+)`\s*\|", body)
@@ -530,7 +569,7 @@ def _run_batch_mode(args, common_kwargs) -> str:
     logger.warning("No quality report URI found in any open issue")
     report_path = None
   elif report_uri.startswith("gs://"):
-    run_dir = args.run_dir or _default_run_dir("batch")
+    run_dir = run_dir or _default_run_dir("batch")
     os.makedirs(run_dir, exist_ok=True)
     local_report = os.path.join(run_dir, "quality_report.json")
     dl = gcs_utils.download_from_gcs(report_uri, local_report)
@@ -552,7 +591,7 @@ def _run_batch_mode(args, common_kwargs) -> str:
       run_evolution_agent(
           report_path=report_path,
           mode=getattr(args, "mode", "auto"),
-          run_dir=args.run_dir,
+          run_dir=run_dir,
           **common_kwargs,
       )
   )
@@ -602,8 +641,8 @@ Examples:
       type=int,
       metavar="N",
       help=(
-          "GitHub issue number to process (parse issue, evolve, create PR"
-          " with Fixes #N)"
+          "Evolve from quality issue N and reference it in the PR."
+          " Leave it open for verification after merge."
       ),
   )
   parser.add_argument("--report", help="Path to quality report JSON file")
@@ -743,12 +782,13 @@ Examples:
     )
   elif args.report:
     report_path = args.report
+    run_dir = args.run_dir
     if report_path.startswith("gs://"):
       from . import gcs_utils
 
-      local_dir = args.run_dir or _default_run_dir("evolution")
-      os.makedirs(local_dir, exist_ok=True)
-      local_report = os.path.join(local_dir, "quality_report.json")
+      run_dir = run_dir or _default_run_dir("evolution")
+      os.makedirs(run_dir, exist_ok=True)
+      local_report = os.path.join(run_dir, "quality_report.json")
       logger.info("Downloading report from GCS: %s", report_path)
       dl = gcs_utils.download_from_gcs(report_path, local_report)
       if dl.get("status") != "success":
@@ -762,7 +802,7 @@ Examples:
         run_evolution_agent(
             report_path=report_path,
             mode=args.mode,
-            run_dir=args.run_dir,
+            run_dir=run_dir,
             **common_kwargs,
         )
     )
@@ -791,6 +831,7 @@ Examples:
           run_evolution_agent(
               report_path=cfg.quality_report_path,
               mode=args.mode,
+              run_dir=args.run_dir,
               **common_kwargs,
           )
       )

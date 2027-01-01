@@ -431,8 +431,10 @@ policy, or SQL) would change, and is written after the publish transaction
 committed; if the write fails (for example a missing
 `bigquery.tables.update` permission, or a view that kept changing
 underneath the conditional replace) `materialize()` raises a `ValueError`
-naming the published version, and simply re-running it retries the view
-(`status == "unchanged"`). A specific older version is queried
+naming the published version. Re-run `materialize()` to retry the view. For
+the same published version and source, a successful retry reports
+`unchanged` by default or `replaced` with `replace=True`.
+A specific older version is queried
 with the parameterized `failed_sessions_sql()` shown above or with
 `failed_sessions(import_version=...)`.
 
@@ -606,13 +608,15 @@ back to the version it judged. `--strict`, `--endpoint`, and
 `--connection-id` behave as they do for `bq-agent-sdk evaluate`.
 
 Exit codes match `evaluate`: `0` when the scorecard was produced (failing
-sessions included), `1` with `--exit-code` when at least one session failed
-the threshold (the same `FAIL session=... metric=... feedback="..."` lines
-are printed to stderr first), and `2` on invalid input — an unknown
+sessions included), `1` with `--exit-code` when a session fails the threshold
+or a BigQuery judge row reports an inference error, and `2` on invalid
+input or a BigQuery job error. Invalid inputs include an unknown
 `--evaluator`, the reserved `agent_events` table, a job or version with no
 published import, a `--table-id` the version was not published to, or a
-version with no sessions — or a BigQuery error. `examples/evalbench_score_gate.sh`
-shows the CI gate form.
+version with no sessions. Before exiting with `1`,
+the CLI prints threshold failures as `FAIL session=...` and unevaluated
+sessions as `UNEVALUATED session=...` on stderr. See
+`examples/evalbench_score_gate.sh` for the CI gate form.
 
 `examples/evalbench_mvp_e2e.sh` runs the three commands above in order on
 one job (import → failed-sessions → score), following one failed

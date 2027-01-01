@@ -135,37 +135,55 @@ def _timeline(spans: list[Span]) -> list[dict[str, Any]]:
             },
         )
     )
-  open_tools: dict[Any, dict[str, Any]] = {}
+  # Paired the same way as the reasoning steps, so both views read the
+  # same rows as one call.
+  pairs = memory_layers.pair_tool_rows(spans)
+  # A start tied with an earlier end row is closed when it is reached.
+  late = {s: e for e, s in pairs.items() if s is not None and s > e}
+  start_rows: dict[int, dict[str, Any]] = {}
   for index, span in enumerate(spans):
+    end_index = index
     if span.event_type == "TOOL_STARTING":
       row = {
           "kind": "tool",
-          "label": span.content.get("tool") or "unknown",
+          "label": memory_layers.span_content(span).get("tool") or "unknown",
           "start_ms": offset(span.timestamp),
           "end_ms": None,
           "status": "pending",
           "span_id": span.span_id,
           "detail": None,
       }
-      open_tools[span.span_id or row["label"]] = row
+      start_rows[index] = row
       entries.append((index, row))
-    elif span.event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
-      key = span.span_id or span.content.get("tool")
-      row = open_tools.pop(key, None)
+      if index not in late:
+        continue
+      end_index = late[index]
+    if spans[end_index].event_type in ("TOOL_COMPLETED", "TOOL_ERROR"):
+      start_row = pairs[end_index]
+      if start_row is not None and start_row > index:
+        continue
+      span = spans[end_index]
+      tool = memory_layers.span_content(span).get("tool")
+      row = start_rows[start_row] if start_row is not None else None
       if row is None:
         row = {
             "kind": "tool",
-            "label": span.content.get("tool") or "unknown",
+            "label": tool or "unknown",
             "start_ms": offset(span.timestamp),
             "span_id": span.span_id,
         }
         entries.append((index, row))
+      elif tool and row["label"] == "unknown":
+        # The reasoning trace takes the completion's tool name too.
+        row["label"] = tool
       # The same failure rule as tool calls and trace outcomes.
       error = memory_layers.row_error(span)
       row["end_ms"] = offset(span.timestamp)
       row["status"] = "error" if error is not None else "success"
       row["detail"] = (
-          error if error is not None else _short(span.content.get("result"))
+          error
+          if error is not None
+          else _short(memory_layers.span_content(span).get("result"))
       )
   entries.sort(key=lambda entry: entry[0])
   return [row for _, row in entries]

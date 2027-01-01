@@ -29,8 +29,9 @@ deterministic, SKOS-aligned ``ontology.yaml``. The module has two layers:
   ``GetGlossary`` returned the requested glossary (a response without a
   resource name is rejected) before listing anything, and fails instead
   of emitting a partial ontology when a list page reports unreachable
-  locations or can't be read, or a lookup fails, repeats a page token or
-  finds more links than allowed.
+  locations or can't be read, a category or term response pager's pages
+  end with a non-empty string page token, or a lookup fails, reports
+  invalid or incomplete pagination, or finds more links than allowed.
 
 Mapping:
 
@@ -81,13 +82,14 @@ project; a returned link type naming that project by its number,
   catalog entry name.
 * A ``definition`` link keeps the data asset at its other end (the
   catalog entry name, plus ``#<path>`` for a column or other path) in the
-  term's ``dataplex:defined_assets``.
+  term's ``dataplex:defined_assets``. A definition between two glossary
+  terms is skipped even if only one term is part of this import.
 * The service masks an end the caller may not read as ``*``. Such a link
   is not imported: its resource name goes to the term's
   ``dataplex:redacted_entry_links`` and it is counted in the summary.
 * A link of a type that was not requested or is not one of those system
   types, without a term of this import at either end, or without two
-  distinct entry references is skipped and counted in the summary.
+  distinct named entry references is skipped and counted in the summary.
 
 A link-derived annotation is written as a string when it holds one value
 and as a sorted list otherwise, as ``gm import-owl`` writes its SKOS
@@ -229,7 +231,15 @@ class CatalogServiceClientProtocol(Protocol):
   ``lookup_entry_links`` (google-cloud-dataplex 2.17.0 or later) is
   called with a single ``request`` mapping. It may return a GAPIC pager,
   a ``LookupEntryLinksResponse`` (whose ``next_page_token`` is then
-  followed), or a plain collection of entry links.
+  followed), or a plain collection of entry links. A response's
+  ``entry_links`` must be a collection of links (a list, tuple or
+  repeated field; not a string, bytes or mapping), empty for a page with
+  no links; ``None`` fails the import as an unreadable page.
+  A response-page token fails the lookup if set to a non-string value
+  or if it repeats. At pager exhaustion, a non-empty string token on
+  the final page fails the lookup. If the pager yields no pages, its
+  own token fails the lookup if it is a non-empty string or a
+  non-string value other than ``None``.
   """
 
   def lookup_entry_links(self, request: Any = None, **kwargs: Any) -> Any:
@@ -819,6 +829,8 @@ class _LinkEnd:
   label: str = ""
   # The service masked the end because the caller may not read it.
   masked: bool = False
+  # The end names a glossary term that was not imported.
+  unimported_term: bool = False
 
 
 def _entry_references(link: Any) -> tuple[tuple[str, str], ...] | None:
@@ -867,7 +879,7 @@ def _resolve_link_end(
   ``#<path>`` when it references a path inside the entry.
   """
   name, path = reference
-  if name in ("", _MASKED) or path == _MASKED:
+  if name == _MASKED or path == _MASKED:
     return _LinkEnd(masked=True)
   term_name = _glossary_term_name(name)
   if term_name is not None:
@@ -879,7 +891,10 @@ def _resolve_link_end(
     elif _unpaired_other_form(match, glossary, projects):
       summary.unpaired_project_link_ends += 1
   label = term_name or name
-  return _LinkEnd(label=f"{label}#{path}" if path else label)
+  return _LinkEnd(
+      label=f"{label}#{path}" if path else label,
+      unimported_term=term_name is not None,
+  )
 
 
 def _canonical_link_type(link_type: str) -> str:
@@ -912,9 +927,11 @@ def _map_entry_links(
   different entry references is an error. A system link type counts as
   the same type whether its project is named by ID (``dataplex-types``)
   or by number (see :func:`_canonical_link_type`). A link of a kind outside
-  ``kinds``, a nameless link, or one without exactly two distinct entry
-  references or without an imported term at either end is skipped and
-  counted. Returns the ``skos_exactMatch`` and ``skos_related`` edges.
+  ``kinds``, a nameless link, or one without exactly two distinct named
+  entry references or without an imported term at either end is skipped
+  and counted. A ``definition`` between two glossary terms is also
+  skipped, even if only one term was imported. Returns the
+  ``skos_exactMatch`` and ``skos_related`` edges.
   """
   links: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
   for record in entry_links:
@@ -936,7 +953,11 @@ def _map_entry_links(
   for name in sorted(links):
     link_type, references = links[name]
     kind = _LINK_KINDS.get(link_type)
-    if kind not in kinds or len(references) != 2:
+    if (
+        kind not in kinds
+        or len(references) != 2
+        or any(not entry_name for entry_name, _ in references)
+    ):
       summary.skipped_links += 1
       continue
     first, second = (
@@ -953,21 +974,23 @@ def _map_entry_links(
           (_LINK_RELATIONSHIPS[kind], low.entity_name, high.entity_name)
       )
       if kind == _SYNONYM:
-        for term, other in ((low, high), (high, low)):
-          if other.display_name and other.display_name != term.display_name:
-            term.add_link_annotation(_ALT_LABEL, other.display_name)
-    elif first.term is None and second.term is None:
-      summary.skipped_links += 1
-      continue
+        for term, synonym in ((low, high), (high, low)):
+          if synonym.display_name and synonym.display_name != term.display_name:
+            term.add_link_annotation(_ALT_LABEL, synonym.display_name)
     else:
-      term, other = (
-          (first.term, second)
-          if first.term is not None
-          else (second.term, first)
-      )
+      if first.term is not None:
+        term, other = first.term, second
+      elif second.term is not None:
+        term, other = second.term, first
+      else:
+        summary.skipped_links += 1
+        continue
       if other.masked:
         term.add_link_annotation(_REDACTED_LINKS, name)
         summary.redacted_links += 1
+        continue
+      if kind == _DEFINITION and other.unimported_term:
+        summary.skipped_links += 1
         continue
       term.add_link_annotation(_LINK_ANNOTATIONS[kind], other.label)
       if kind != _DEFINITION:
@@ -1188,8 +1211,9 @@ def _format_summary(summary: _Summary) -> str:
     )
   if summary.skipped_links:
     lines.append(
-        "Entry links skipped (type not requested or not supported, no "
-        "imported term at either end, or not two distinct entries): "
+        "Entry links skipped (missing name, type not requested or not "
+        "supported, no imported term at either end, not two distinct "
+        "named entries, or definition between two glossary terms): "
         f"{summary.skipped_links}"
     )
   lines.append(
@@ -1505,6 +1529,56 @@ def _plain_page_items(operation: str, page: Any) -> Iterable[Any]:
   )
 
 
+def _has_list_page_token(page: Any) -> bool:
+  """Check a list page and its raw response for a non-empty string token."""
+  token = _raw_field(page, "next_page_token")
+  if isinstance(token, str) and token:
+    return True
+  raw_page = getattr(page, "raw_page", None)
+  if isinstance(raw_page, Mapping):
+    return any(
+        isinstance(token, str) and token
+        for token in (
+            raw_page.get("nextPageToken"),
+            raw_page.get("next_page_token"),
+        )
+    )
+  token = _raw_field(raw_page, "next_page_token")
+  return isinstance(token, str) and bool(token)
+
+
+def _raise_unfinished_pager(operation: str) -> None:
+  raise DataplexImportError(
+      f"Dataplex {operation} pager ended with a non-empty next page "
+      "token; refusing to emit a partial ontology."
+  )
+
+
+def _check_pager_token(operation: str, pager: Any) -> None:
+  """Fail if the pager itself still holds a non-empty string token."""
+  token = getattr(pager, "next_page_token", None)
+  if isinstance(token, str) and token:
+    _raise_unfinished_pager(operation)
+
+
+def _response_page_items(
+    operation: str, page: Any, items_attr: str
+) -> Iterable[Any]:
+  """Read the collection in a response page's item field."""
+  if not hasattr(page, items_attr):
+    raise DataplexImportError(
+        f"Dataplex {operation} returned an unexpected page object "
+        f"without {items_attr!r}; refusing to emit a partial ontology."
+    )
+  try:
+    return _plain_page_items(operation, getattr(page, items_attr))
+  except DataplexImportError:
+    raise DataplexImportError(
+        f"Dataplex {operation} returned a page whose {items_attr!r} is not "
+        "a collection of items; refusing to emit a partial ontology."
+    ) from None
+
+
 def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   """Read every item of a list call, refusing partial results.
 
@@ -1516,21 +1590,26 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   kept by google.api_core as an object or decoded JSON mapping, is checked
   too. The pages are read as such responses when the result exposes
   response fields itself, as a GAPIC pager does, or its first page has
-  ``items_attr`` or ``unreachable_locations``: then
-  a page without ``items_attr`` is an error, never an empty page. A
-  result without ``pages`` is read item by item, and one whose pages are
-  plain collections of items is read page by page.
+  ``items_attr`` or ``unreachable_locations``: then ``items_attr`` must
+  be present and hold a collection. A result without ``pages`` is read
+  item by item, and one whose pages are plain collections of items is
+  read page by page.
 
   ``pages`` is iterated once. The first page, read to tell the two shapes
   apart, is kept and read with the rest of the same iterator, so no page
-  is lost or read twice even when ``pages`` can be walked only once. Only
-  a restartable ``pages`` with no first page falls back to iterating the
-  result.
+  is lost or read twice even when ``pages`` can be walked only once. When
+  page iteration ends, a remaining non-empty string token fails the
+  import. List pagers ignore non-string tokens. An empty restartable
+  ``pages`` iterable falls back to item iteration and checks the pager's
+  token after reading the items. Other item-iteration fallbacks skip the
+  check.
 
   Raises:
-      DataplexImportError: A page reports unreachable locations, or can't
-          be read: a GAPIC-style result has a page without ``items_attr``,
-          or a plain page is not a collection of items.
+      DataplexImportError: A page reports unreachable locations, a
+          response page lacks a collection in ``items_attr``, a plain
+          page is not a collection of items, or a non-empty string token
+          remains on the final page, its raw response, or the pager after
+          iteration.
   """
   pages_attr = getattr(pager, "pages", _NO_PAGES)
   if pages_attr is _NO_PAGES:
@@ -1552,38 +1631,31 @@ def _collect_pager_items(operation: str, pager: Any, items_attr: str) -> list:
   single_use = pages is pages_attr
   page = next(pages, _NO_PAGE)
   if page is _NO_PAGE:
-    return [] if single_use else list(pager)
+    fallback_items = [] if single_use else list(pager)
+    _check_pager_token(operation, pager)
+    return fallback_items
   plain = (
       not response_like
       and not hasattr(page, items_attr)
       and not hasattr(page, "unreachable_locations")
   )
   items: list[Any] = []
-  while page is not _NO_PAGE:
+  while True:
     # First, so a page that reports unreachable locations always fails as
     # incomplete, whatever else it holds.
     _check_reachable(operation, page)
     if plain:
       items.extend(_plain_page_items(operation, page))
-    elif not hasattr(page, items_attr):
-      raise DataplexImportError(
-          f"Dataplex {operation} returned an unexpected page object "
-          f"without {items_attr!r}; refusing to emit a partial ontology."
-      )
     else:
-      items.extend(getattr(page, items_attr) or ())
-    page = next(pages, _NO_PAGE)
+      items.extend(_response_page_items(operation, page, items_attr))
+    next_page = next(pages, _NO_PAGE)
+    if next_page is _NO_PAGE:
+      break
+    page = next_page
+  if _has_list_page_token(page):
+    _raise_unfinished_pager(operation)
+  _check_pager_token(operation, pager)
   return items
-
-
-def _page_entry_links(page: Any) -> Iterable[Any]:
-  """The ``entry_links`` of one ``LookupEntryLinksResponse`` page."""
-  if not hasattr(page, "entry_links"):
-    raise DataplexImportError(
-        "Dataplex LookupEntryLinks returned an unexpected page object "
-        "without 'entry_links'; refusing to emit a partial ontology."
-    )
-  return _plain_page_items("LookupEntryLinks", page.entry_links or ())
 
 
 def _next_page_token(page: Any, tokens: set[str]) -> str:
@@ -1593,10 +1665,23 @@ def _next_page_token(page: Any, tokens: set[str]) -> str:
   before would request a page already read, again and again, so it
   raises instead.
 
+  An unset token (missing, ``None`` or empty) ends the lookup. A token
+  that is set but isn't a string can't be followed, so it raises instead
+  of being read as the last page.
+
   Raises:
-      DataplexImportError: The token is in ``tokens`` already.
+      DataplexImportError: The token is not a string, or is in ``tokens``
+          already.
   """
-  token = _field(page, "next_page_token")
+  token = _raw_field(page, "next_page_token")
+  if token is None:
+    return ""
+  if not isinstance(token, str):
+    raise DataplexImportError(
+        "Dataplex LookupEntryLinks returned a page token that is not a "
+        f"string ({type(token).__name__}); refusing to emit a partial "
+        "ontology."
+    )
   if token:
     if token in tokens:
       raise DataplexImportError(
@@ -1621,10 +1706,14 @@ def _entry_link_pages(
   its links are read: a token that repeats fails the lookup before it is
   requested again (a pager would follow it forever), and before the
   repeated links could be mistaken for more links than the limit.
+  When a pager yields no pages, its own token is checked instead.
 
   Raises:
       DataplexImportError: The pages can't be iterated, a page has no
-          ``entry_links``, a page token repeats, or the result is not a
+          ``entry_links`` or its ``entry_links`` is not a collection of
+          links, a page token repeats, a token on a page or empty pager
+          is set but isn't a string, a non-empty string token remains
+          on the final page or empty pager, or the result is not a
           collection of links.
   """
   result = client.lookup_entry_links(request=dict(request))
@@ -1638,16 +1727,23 @@ def _entry_link_pages(
           "Dataplex LookupEntryLinks returned pages that cannot be "
           "iterated; refusing to emit a partial ontology."
       ) from None
+    token = ""
+    saw_page = False
     for page in pages:
-      _next_page_token(page, tokens)
-      yield _page_entry_links(page)
+      saw_page = True
+      token = _next_page_token(page, tokens)
+      yield _response_page_items("LookupEntryLinks", page, "entry_links")
+    if not saw_page:
+      token = _next_page_token(result, tokens)
+    if token:
+      _raise_unfinished_pager("LookupEntryLinks")
     return
   if not hasattr(result, "entry_links"):
     yield _plain_page_items("LookupEntryLinks", result)
     return
   while True:
     token = _next_page_token(result, tokens)
-    yield _page_entry_links(result)
+    yield _response_page_items("LookupEntryLinks", result, "entry_links")
     if not token:
       return
     result = client.lookup_entry_links(request={**request, "page_token": token})
@@ -1668,6 +1764,36 @@ def _read_entry_links(
       if len(links) >= limit:
         return links
   return links
+
+
+_LOOKUP_ERROR_PREFIX = "Dataplex LookupEntryLinks "
+
+
+def _lookup_with_context(
+    term_name: str, location: str, read: Callable[[], list[Any]]
+) -> list[Any]:
+  """Run one term's lookup in one location, naming both in any failure.
+
+  On a glossary with many terms, an error that names only the operation
+  can't be traced to a lookup, so the term's resource name and the
+  location searched follow the operation name (never the page token). A
+  client failure keeps its exception as the cause and its permission or
+  credentials hint. A page that can't be read, raised here as
+  ``DataplexImportError``, is raised again with the same context.
+  """
+  context = f"for term {term_name!r} in location {location!r}"
+  try:
+    return _call_api(f"LookupEntryLinks {context}", read)
+  except DataplexImportError as exc:
+    message = str(exc)
+    if not message.startswith(_LOOKUP_ERROR_PREFIX) or message.startswith(
+        _LOOKUP_ERROR_PREFIX + context
+    ):
+      raise
+    raise DataplexImportError(
+        f"{_LOOKUP_ERROR_PREFIX}{context} "
+        f"{message[len(_LOOKUP_ERROR_PREFIX):]}"
+    ) from exc
 
 
 def _lookup_term_links(
@@ -1709,8 +1835,9 @@ def _lookup_term_links(
           "entry_link_types": list(link_types),
           "page_size": page_size,
       }
-      found = _call_api(
-          "LookupEntryLinks",
+      found = _lookup_with_context(
+          term_name,
+          location,
           functools.partial(
               _read_entry_links, catalog_client, request, max_links_per_term + 1
           ),
@@ -1821,8 +1948,9 @@ def import_dataplex_glossary(
           link in the location of the term it was created from, which may
           belong to another glossary. Defaults to the glossary's location
           when ``None`` or empty; when given, the glossary's location is
-          searched only if it is listed. Used only with ``include_links``
-          or ``include_definitions``.
+          searched only if it is listed. Affects only lookups made with
+          ``include_links`` or ``include_definitions`` and is validated on
+          every call.
       glossary_client: Optional ``BusinessGlossaryServiceClient`` or a
           compatible fake. When omitted, one is created from Application
           Default Credentials (requires ``google-cloud-dataplex``).
@@ -1844,8 +1972,10 @@ def import_dataplex_glossary(
           glossary reads, 2.17.0 for entry links.
       DataplexImportError: A Dataplex API, transport, or authentication
           call failed, a list page reported unreachable locations or
-          could not be read, a lookup could not be read, or a term has
-          more than ``max_links_per_term`` entry links in one location.
+          could not be read, a list pager ended with a non-empty string
+          token, a lookup could not be read or had invalid or incomplete
+          pagination (see ``CatalogServiceClientProtocol``), or a term
+          has more than ``max_links_per_term`` entry links in one location.
   """
   requested, locations = _checked_arguments(
       glossary_name, ontology_name, max_links_per_term, link_locations

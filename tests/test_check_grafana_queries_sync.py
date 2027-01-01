@@ -34,7 +34,9 @@ accepted. They are now rejected and stay rejected here:
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+from pathlib import PureWindowsPath
 import shutil
 
 import pytest
@@ -141,6 +143,142 @@ def test_shipped_main_dashboard_copy_passes(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
+def test_query_diff_uses_plain_path_outside_repository(
+    main_dashboard_copy, tmp_path, monkeypatch, capsys
+):
+  _, queries_directory = main_dashboard_copy
+  # Give the checker a sibling root even when --basetemp is in the checkout.
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+  query_path = queries_directory / "overview_totals.sql"
+  query_path.write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_main_dashboard() == 1
+  diff_label = next(
+      line[4:]
+      for line in capsys.readouterr().err.splitlines()
+      if line.startswith("--- ")
+  )
+  assert diff_label == str(query_path)
+
+
+@pytest.fixture(params=[False, True], ids=["in_repo", "outside_repo"])
+def query_directory_label(request, main_dashboard_copy, tmp_path, monkeypatch):
+  _, directory = main_dashboard_copy
+  if request.param:
+    monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path / "other_repository")
+    directory = directory / ("long_directory_" * 5)
+    directory.mkdir()
+    return directory, str(directory), os.sep
+  return directory, "dashboards/grafana/queries", "/"
+
+
+def test_unmapped_query_banner(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  mapped_files = {path.name for path in directory.glob("*.sql")}
+  filename = "unmapped.sql"
+  (directory / filename).write_text("SELECT 1\n", encoding="utf-8")
+
+  assert (
+      check.check_unmapped_queries(directory, mapped_files, "PANEL_QUERIES")
+      == 1
+  )
+  lines = capsys.readouterr().err.splitlines()
+  border = "  " + "*" * 64
+  assert lines[1] == lines[-1] == border
+  header_end = lines.index(border, 2)
+  header = lines[2:header_end]
+  assert all(
+      len(line) == len(border)
+      and line.startswith("  * ")
+      and line.endswith("*")
+      for line in header
+  )
+  title = "ERROR: unmapped SQL files in"
+  if label == "dashboards/grafana/queries":
+    assert header == [f"  * {title} {label}/     *"]
+  else:
+    assert header[0][4:-1].rstrip() == title
+    path_lines = [line[4:-1].rstrip() for line in header[1:]]
+    assert "".join(path_lines) == label + separator
+  assert f"    - {filename}" in lines
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_wrap_path_breaks_after_separators(separator):
+  long_name = "n" * 25
+  names = ["", "home", "someone", "checkout", long_name, "queries"]
+  label = separator.join(names) + separator
+
+  lines = check.wrap_path(label, separator, 20)
+
+  assert lines == [
+      separator.join(["", "home", "someone", ""]),
+      "checkout" + separator,
+      "n" * 20,
+      separator.join(["n" * 5, "queries", ""]),
+  ]
+  assert "".join(lines) == label
+
+
+def test_wrap_path_at_the_line_width():
+  assert check.wrap_path("n" * 19 + "/q/", "/", 20) == ["n" * 19 + "/", "q/"]
+  assert check.wrap_path("n" * 20 + "/q/", "/", 20) == ["n" * 20, "/q/"]
+
+
+def test_unmapped_query_banner_breaks_after_separators(
+    tmp_path, monkeypatch, capsys
+):
+  monkeypatch.setattr(check, "REPOSITORY_ROOT", tmp_path)
+  label = "".join(f"directory_{i}/" for i in range(12))
+  directory = tmp_path / label
+  directory.mkdir(parents=True)
+  (directory / "unmapped.sql").write_text("SELECT 1\n", encoding="utf-8")
+
+  assert check.check_unmapped_queries(directory, set(), "PANEL_QUERIES") == 1
+
+  lines = capsys.readouterr().err.splitlines()
+  header = lines[2 : lines.index("  " + "*" * 64, 2)]
+  path_lines = [line[4:-1].rstrip() for line in header[1:]]
+  assert len(path_lines) > 2
+  assert all(line.endswith("/") for line in path_lines)
+  assert "".join(path_lines) == label
+
+
+def test_path_label_for_windows_paths():
+  root = PureWindowsPath("C:/work/sdk")
+
+  assert (
+      check.path_label(root / "dashboards" / "top_errors.sql", root)
+      == "dashboards/top_errors.sql"
+  )
+  assert (
+      check.path_label(PureWindowsPath("D:/other/top_errors.sql"), root)
+      == "D:\\other\\top_errors.sql"
+  )
+
+
+def test_missing_canonical_query_label(query_directory_label, capsys):
+  directory, label, separator = query_directory_label
+  filename = "missing.sql"
+
+  assert check.read_canonical_queries(directory, {filename}) == ({}, 1)
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: cannot read canonical query {label}{separator}{filename}: "
+  )
+
+
+def test_public_demo_query_label(query_directory_label, monkeypatch, capsys):
+  directory, label, separator = query_directory_label
+  monkeypatch.setattr(check, "PUBLIC_DEMO_QUERIES_DIRECTORY", directory)
+  filename = "mutant.sql"
+
+  assert check.check_public_demo_queries({filename: "SELECT 1"}) == 1
+  assert capsys.readouterr().err.startswith(
+      f"ERROR: public demo query {label}{separator}{filename} "
+      "must name every table"
+  )
+
+
 @pytest.mark.parametrize("variable_name", ["agent", "user_id", "session_id"])
 def test_each_variable_needs_its_own_all_branch(
     main_dashboard_copy, variable_name, capsys
@@ -226,6 +364,109 @@ def test_interpolation_only_in_a_comment_is_not_a_use(main_dashboard_copy):
   assert check.check_main_dashboard() == 0
 
 
+@pytest.mark.parametrize(
+    ("formatter", "omit_all_value", "panel_count"),
+    [
+        ("json", True, 2),
+        ("sqlstring", True, 2),
+        ("json", False, 2),
+        ("sqlstring", False, 2),
+        pytest.param("json", True, 1, id="single-panel"),
+    ],
+)
+def test_referenced_include_all_variable_requires_all_value(
+    main_dashboard_copy, formatter, omit_all_value, panel_count, capsys
+):
+  dashboard_path, _ = main_dashboard_copy
+  first_filename = "errors_over_time.sql"
+  branch = (
+      _json_branch("error_message")
+      if formatter == "json"
+      else _sqlstring_branch("error_message")
+  )
+  for filename in (first_filename, "tool_errors.sql")[:panel_count]:
+    _edit_panel_query(
+        main_dashboard_copy,
+        filename,
+        lambda query: query.replace(_json_branch("agent"), branch),
+    )
+  dashboard = _read_dashboard(dashboard_path)
+  variable = {"name": "error_message", "type": "custom", "includeAll": True}
+  if not omit_all_value:
+    variable["allValue"] = None
+  dashboard["templating"]["list"].append(variable)
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert capsys.readouterr().err.splitlines() == [
+      "ERROR: template variable error_message with includeAll enabled "
+      f"must set allValue for canonical query {first_filename}"
+  ]
+  assert errors == 1
+
+
+def test_shipped_agent_filter_requires_all_value(main_dashboard_copy, capsys):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  errors = check.check_main_dashboard()
+  assert errors == 1
+  assert capsys.readouterr().err == (
+      "ERROR: template variable agent with includeAll enabled "
+      "must set allValue for canonical query overview_totals.sql\n"
+  )
+
+
+def test_all_value_is_optional_for_plain_column_name(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  # The shipped panel SQL uses status only as a column name.
+  dashboard["templating"]["list"].append(
+      {"name": "status", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_all_value_is_optional_without_include_all(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  dashboard = _read_dashboard(dashboard_path)
+  agent = next(
+      variable
+      for variable in dashboard["templating"]["list"]
+      if variable["name"] == "agent"
+  )
+  agent["includeAll"] = False
+  del agent["allValue"]
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
+def test_all_value_is_optional_for_comment_only_use(main_dashboard_copy):
+  dashboard_path, _ = main_dashboard_copy
+  _edit_panel_query(
+      main_dashboard_copy,
+      "errors_over_time.sql",
+      lambda query: query + "\n-- ${extra_filter:json}\n",
+  )
+  dashboard = _read_dashboard(dashboard_path)
+  dashboard["templating"]["list"].append(
+      {"name": "extra_filter", "type": "custom", "includeAll": True}
+  )
+  _write_dashboard(dashboard_path, dashboard)
+
+  assert check.check_main_dashboard() == 0
+
+
 def test_each_use_needs_an_all_branch(main_dashboard_copy, capsys):
   filename = "tool_errors.sql"
   branch = _json_branch("agent")
@@ -282,6 +523,7 @@ def test_sentinel_half_must_use_the_same_variable(main_dashboard_copy, capsys):
       if variable["name"] == "user_id"
   )
   user_id["allValue"] = None
+  user_id["includeAll"] = False
   _write_dashboard(dashboard_path, dashboard)
 
   assert check.check_main_dashboard() == 1

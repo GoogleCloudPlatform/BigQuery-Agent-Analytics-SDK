@@ -96,6 +96,9 @@ __all__.extend(
 # --- SDK Client & Core ---
 try:
   from .client import Client
+  from .client import ErrorHistoryResult
+  from .client import ErrorHistorySession
+  from .client import ErrorHistoryStatus
   from .client import EventsTableNotFoundError
   from .evaluators import LLMAsJudge
   from .feedback import AnalysisConfig
@@ -121,6 +124,9 @@ try:
   __all__.extend(
       [
           "Client",
+          "ErrorHistoryResult",
+          "ErrorHistorySession",
+          "ErrorHistoryStatus",
           "EventsTableNotFoundError",
           "Trace",
           "Span",

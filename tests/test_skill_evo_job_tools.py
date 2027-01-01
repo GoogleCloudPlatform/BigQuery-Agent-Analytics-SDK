@@ -50,6 +50,8 @@ _ENV_VARS = (
     "GITHUB_TOKEN",
     "QUALITY_APP_NAME",
     "PROJECT_ID",
+    "EVOLUTION_MODEL_ID",
+    "EVOLUTION_TARGET_AGENTS",
 )
 
 
@@ -587,6 +589,181 @@ def test_collect_quality_metrics_baseline_picked_by_mtime_not_name(tmp_path):
 
   metrics = tools._collect_quality_metrics(str(run_dir), "v1")
   assert metrics["baseline_label"] == "v0"
+
+
+# ---------------------------------------------------------------------------
+# detect_bottleneck_tool
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env_model", "expected"),
+    [
+        (None, "gemini-3.8-flash"),
+        ("gemini-custom-model", "gemini-custom-model"),
+    ],
+)
+def test_detect_bottleneck_tool_uses_evolution_model_id(
+    tmp_path, monkeypatch, env_model, expected
+):
+  # run_coevolution classifies with EVOLUTION_MODEL_ID and reuses this
+  # tool's cached result, so the tool must use the same model.
+  from types import SimpleNamespace
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  if env_model:
+    monkeypatch.setenv("EVOLUTION_MODEL_ID", env_model)
+  report_path = tmp_path / "report.json"
+  _write_report(str(report_path), meaningful_rate=50.0)
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  seen = {}
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    seen["model_id"] = model_id
+    return SimpleNamespace(
+        recommendation="none",
+        confidence=0.0,
+        total_failures=0,
+        routing_failures=[],
+        skill_failures=[],
+        tool_failures=[],
+        architecture_failures=[],
+        summary="",
+    )
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  out = tools.detect_bottleneck_tool(str(report_path))
+
+  assert "error" not in out
+  assert seen["model_id"] == expected
+
+
+def test_detect_bottleneck_tool_reclassifies_a_report_rewritten_in_place(
+    tmp_path, monkeypatch
+):
+  # The cache outlives one run in a process. A report path reused for a
+  # new report must be classified again: a cached "none" from the old
+  # report would otherwise block evolution on the new one.
+  from types import SimpleNamespace
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  report_path = tmp_path / "report.json"
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  recommendations = iter(["none", "skill"])
+  calls = []
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    calls.append(report)
+    return SimpleNamespace(
+        recommendation=next(recommendations),
+        confidence=0.0,
+        total_failures=0,
+        routing_failures=[],
+        skill_failures=[],
+        tool_failures=[],
+        architecture_failures=[],
+        summary="",
+    )
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  _write_report(str(report_path), meaningful_rate=50.0)
+  first = tools.detect_bottleneck_tool(str(report_path))
+  again = tools.detect_bottleneck_tool(str(report_path))
+  _write_report(str(report_path), meaningful_rate=20.0)
+  rewritten = tools.detect_bottleneck_tool(str(report_path))
+
+  assert first["recommendation"] == "none"
+  assert again["recommendation"] == "none"
+  assert "cached" in again["note"]
+  assert rewritten["recommendation"] == "skill"
+  assert "note" not in rewritten
+  assert len(calls) == 2
+
+
+def _fake_bottleneck_result(recommendation):
+  from types import SimpleNamespace
+
+  return SimpleNamespace(
+      recommendation=recommendation,
+      confidence=0.0,
+      total_failures=0,
+      routing_failures=[],
+      skill_failures=[],
+      tool_failures=[],
+      architecture_failures=[],
+      summary="",
+  )
+
+
+def test_detect_bottleneck_tool_keys_the_verdict_on_the_bytes_it_classified(
+    tmp_path, monkeypatch
+):
+  # A report rewritten while it is being classified must not have the
+  # old report's verdict stored under the new report's key.
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  report_path = tmp_path / "report.json"
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  recommendations = iter(["none", "skill"])
+  calls = []
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    calls.append(report)
+    if len(calls) == 1:
+      _write_report(str(report_path), meaningful_rate=20.0)
+    return _fake_bottleneck_result(next(recommendations))
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  _write_report(str(report_path), meaningful_rate=50.0)
+  first = tools.detect_bottleneck_tool(str(report_path))
+  second = tools.detect_bottleneck_tool(str(report_path))
+
+  assert first["recommendation"] == "none"
+  assert second["recommendation"] == "skill"
+  assert "note" not in second
+  assert len(calls) == 2
+
+
+def test_detect_bottleneck_tool_shares_the_cache_through_a_symlink(
+    tmp_path, monkeypatch
+):
+  # The key uses the resolved path, like the skill-dir guards, so a
+  # report reached through a symlink reuses the cached verdict.
+  from unittest.mock import MagicMock
+
+  from skill_evolution_job import bottleneck
+
+  report_path = tmp_path / "report.json"
+  link_path = tmp_path / "latest.json"
+  monkeypatch.setattr("google.genai.Client", MagicMock())
+  monkeypatch.setattr(tools, "_bottleneck_cache", {})
+  calls = []
+
+  def fake_detect(report, client, model_id="unset", **kwargs):
+    calls.append(report)
+    return _fake_bottleneck_result("none")
+
+  monkeypatch.setattr(bottleneck, "detect_bottleneck", fake_detect)
+
+  _write_report(str(report_path), meaningful_rate=50.0)
+  link_path.symlink_to(report_path)
+  tools.detect_bottleneck_tool(str(link_path))
+  again = tools.detect_bottleneck_tool(str(report_path))
+
+  assert "cached" in again["note"]
+  assert len(calls) == 1
 
 
 # ---------------------------------------------------------------------------

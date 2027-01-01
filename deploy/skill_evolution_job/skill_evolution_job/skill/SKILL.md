@@ -47,7 +47,8 @@ complete multi-round evolution pipeline.
    Cap):
    a. `count_failures` on the quality report — check evolution gate
    b. If failures >= MIN_FAILURES:
-      - `detect_bottleneck_tool` — classify failures by source
+      - `detect_bottleneck_tool` — classify failures by source. On
+        `none`, stop the round without editing or saving a duplicate version.
       - `run_evolution` or `run_coevolution` — evolve target agent(s)
       - If `run_evolution` reports candidates AND its `note` does not
         say they were already scored: `score_candidate` for each, pick
@@ -76,7 +77,9 @@ complete multi-round evolution pipeline.
 3. `compare_versions(run_dir)` — print comparison table
 4. `upload_run_to_gcs` — archive if configured
 5. `create_evolution_issue` — open a GitHub issue with run details
-6. `create_evolution_pr(issue_number=N)` — open a PR linked to the issue
+6. If step 5 returned a run summary issue number N, call
+   `create_evolution_pr(issue_number=N, close_issue_on_merge=True)` so
+   merging the PR closes the summary. Otherwise omit both arguments.
 
 ### Issue-Triggered Mode
 When given a quality issue number:
@@ -85,14 +88,18 @@ When given a quality issue number:
 3. Extract the 'Quality report' URI from the issue metadata table
    - If it starts with gs://, call `download_from_gcs` to get it locally
    - If it's a local path, use it directly
-4. `snapshot_skills("initial", run_dir)`
-5. Follow the evolution gate, bottleneck detection, and evolution
-   steps from Full Loop Mode (steps 2a-2d)
+4. Run `count_failures` and, if there are enough failures, `detect_bottleneck_tool`.
+   If there are too few failures or the recommendation is `none`, report
+   the reason and stop before taking snapshots or creating a PR.
+5. `snapshot_skills("initial", run_dir)`, then follow the evolution
+   steps from Full Loop Mode for the recommended agent(s).
 6. `compare_versions(run_dir)` — print comparison table
 7. `upload_run_to_gcs` — archive if configured
-8. `create_evolution_pr(issue_number=N)` — PR with Fixes #N
+8. `create_evolution_pr(issue_number=N)` links the PR with `Refs #N`.
 
-The PR auto-closes the quality issue on merge.
+Leave the quality issue open until a later report confirms the fix.
+Ask the reviewer to remove the `quality` label on merge so `--batch`
+skips it during verification.
 
 ### Report Mode
 When given a quality report path, start directly from the evolution
@@ -209,7 +216,8 @@ Use `detect_bottleneck_tool` to classify failures. It returns the name
 of the agent to evolve (from the agent registry), "both", or "none":
 - An agent name: that agent's skill gaps dominate → evolve it
 - "both": mixed failures → call `run_coevolution`
-- "none": no clear bottleneck, skip evolution
+- "none": no failures to classify, or routing and skill failures together
+  account for less than 40% of classified failures. Skip evolution.
 
 When the deployment binds a target agent, the tool short-circuits and
 returns that name with a note. Accept it and evolve — do not

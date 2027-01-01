@@ -635,7 +635,7 @@ def build_demo_fixture_payload() -> dict[str, Any]:
       },
       {
           "arm_id": "arm_2",
-          "name": "Arm 2: Turn Scope + Deterministic S3 Trim (Modeled)",
+          "name": "Arm 2: Turn Scope + S3 Trim + Compact Judge (Modeled)",
           "estimation_mode": "MODELED_PROJECTION",
           "levers_applied": "Levers 1, 3, 4 (eval_turns + S3 <1.2K tokens, $0 ingest)",
           "tokens_per_1k_evals": 268375,
@@ -1552,7 +1552,7 @@ td.mono {{ font-family: var(--mono); font-size: 12px; }}
       <h2>4. 8-Lever Eval Cost Cascade Projection (Modeled) &amp; Simulator</h2>
       <p style="margin-top:0;color:var(--ink-secondary);font-size:12.5px;">
         <span class="badge info">MODELED PROJECTION</span>
-        Costs/1K evals are parameterized from observed S1/S3 token sizes and L0/L1 router latency under uniform compact judge pricing ($0.30/1M in, $2.50/1M out for Arms 2-4 vs $3.00/$15.00 frontier Arm 1); arm p50 latencies and recall values are analytical projections, not live 1,000-eval runs.
+        Costs/1K evals are parameterized from observed S1/S3 token sizes and observed L0/L1 route split under uniform compact judge pricing ($0.30/1M in, $2.50/1M out for Arms 2-4 vs $3.00/$15.00 frontier Arm 1); arm p50 latencies and recall values are analytical projections, not live 1,000-eval runs.
       </p>
       <div id="lever-toggles" class="lever-grid"></div>
       <div style="margin-bottom:12px;padding:10px 14px;background:var(--surface-subtle);border:1px solid var(--line);border-radius:var(--radius-sm);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px;">
@@ -1843,7 +1843,7 @@ td.mono {{ font-family: var(--mono); font-size: 12px; }}
     {{ id: 'l3', label: '3. Turn-Level Scope (eval_turns)', weight: 0.60 }},
     {{ id: 'l4', label: '4. Deterministic S3 Trace Trim', weight: 2.15 }},
     {{ id: 'l5', label: '5. Decision / Prefill Router (0 decode tok)', weight: 0.35 }},
-    {{ id: 'l6', label: '6. Cheaper Hydrogen / Flash Judge', weight: 1.45 }},
+    {{ id: 'l6', label: '6. Compact Judge Tier ($0.30/$2.50)', weight: 1.45 }},
     {{ id: 'l7', label: '7. thinking_level=LOW + Strict Schema', weight: 0.30 }},
     {{ id: 'l8', label: '8. Top-K Cascade Escalation Only', weight: 0.95 }}
   ];

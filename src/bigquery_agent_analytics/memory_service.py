@@ -58,6 +58,8 @@ from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
 
+from ._genai_reply import generate_config
+from ._genai_reply import reply_text
 from ._telemetry import LabeledBigQueryClient
 from ._telemetry import make_bq_client
 from ._telemetry import with_sdk_labels
@@ -72,6 +74,16 @@ logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 # max_output_tokens, so leave room for the answer after the reasoning.
 _LLM_MODEL = "gemini-3.8-flash"
 _LLM_MAX_OUTPUT_TOKENS = 2048
+
+
+def _llm_config(types):
+  """Config for the two short helper calls (summary, profile JSON)."""
+  return generate_config(types, _LLM_MAX_OUTPUT_TOKENS, _LLM_MODEL)
+
+
+def _llm_text(response, task: str) -> Optional[str]:
+  """Returns the reply text, or None with a warning if it is unusable."""
+  return reply_text(response, task, _LLM_MAX_OUTPUT_TOKENS, logger)
 
 
 @dataclass
@@ -707,6 +719,16 @@ class ContextManager:
     # Rough estimate: ~4 characters per token
     return text_length // 4 + 10
 
+  @staticmethod
+  def _recency_key(memory: Episode) -> float:
+    """Sort key by age: a missing timestamp is oldest, a naive one is UTC."""
+    timestamp = memory.timestamp
+    if timestamp is None or timestamp != timestamp:  # None, NaN, NaT
+      return -math.inf
+    if timestamp.utcoffset() is None:
+      timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.timestamp()
+
   async def summarize_old_context(
       self,
       memories: list[Episode],
@@ -714,18 +736,32 @@ class ContextManager:
   ) -> tuple[Optional[str], list[Episode]]:
     """Summarizes older context to save tokens.
 
+    The recent memories are chosen by timestamp, so ``memories`` can be in
+    any order, such as the newest-first order of ``get_session_context``. A
+    memory without a timestamp counts as older than any other, and a naive
+    timestamp is read as UTC. Among memories with the same timestamp, or
+    without one, those later in the list count as more recent.
+
     Args:
-        memories: List of memory episodes to process.
+        memories: List of memory episodes to process. It is not modified.
         preserve_recent: Number of recent memories to keep unsummarized.
 
     Returns:
-        Tuple of (summary string, recent memories to keep).
+        Tuple of (summary string, recent memories to keep). The recent
+        memories stay in the order they have in ``memories``; the older
+        ones are summarized from oldest to newest.
     """
     if len(memories) <= preserve_recent:
       return None, memories
 
-    old_memories = memories[:-preserve_recent]
-    recent_memories = memories[-preserve_recent:]
+    oldest_first = sorted(
+        range(len(memories)), key=lambda i: self._recency_key(memories[i])
+    )
+    # Split by index: oldest_first[:-0] is empty, so preserve_recent=0 would
+    # summarize nothing and keep every memory.
+    split = len(memories) - preserve_recent
+    old_memories = [memories[i] for i in oldest_first[:split]]
+    recent_memories = [memories[i] for i in sorted(oldest_first[split:])]
 
     # Build text to summarize
     text_parts = []
@@ -755,13 +791,10 @@ Conversation:
 {conversation_text}
 
 Summary:""",
-          config=types.GenerateContentConfig(
-              temperature=0.3,
-              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
-          ),
+          config=_llm_config(types),
       )
 
-      summary = response.text.strip()
+      summary = _llm_text(response, "Context summary")
       return summary, recent_memories
 
     except Exception as e:
@@ -956,16 +989,13 @@ Output as JSON:
       response = await client.aio.models.generate_content(
           model=_LLM_MODEL,
           contents=prompt,
-          config=types.GenerateContentConfig(
-              temperature=0.3,
-              max_output_tokens=_LLM_MAX_OUTPUT_TOKENS,
-          ),
+          config=_llm_config(types),
       )
 
-      response_text = response.text.strip()
+      response_text = _llm_text(response, "Profile pattern extraction")
 
       # Extract JSON
-      if "{" in response_text:
+      if response_text and "{" in response_text:
         start = response_text.index("{")
         end = response_text.rindex("}") + 1
         json_str = response_text[start:end]

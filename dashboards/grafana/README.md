@@ -160,10 +160,13 @@ systemctl restart grafana-server
 
 ### 5. Import the dashboard
 
-1. **Dashboards → New → Import**, upload `bqaa-dashboard.json`.
+1. **Dashboards → New → Import**, then upload `bqaa-dashboard.json`, or enter
+   `26278` to load the same dashboard from its
+   [grafana.com listing](https://grafana.com/grafana/dashboards/26278/).
 2. Select your BigQuery data source if prompted.
-3. **Dashboard Settings → Variables**: set the hidden `project`, `dataset`,
-   `table`, and `view_prefix` constants. Defaults are `agent_events` and `adk_`.
+3. Set the hidden `project`, `dataset`, `table`, and `view_prefix` constants.
+   An import by ID asks for them on the import screen; after an upload, use
+   **Dashboard Settings → Variables**. Defaults are `agent_events` and `adk_`.
 4. While you are there, set the two rates that drive the **Estimated cost**
    panel — see [Cost variables](#cost-variables). They ship as placeholders.
 
@@ -216,8 +219,8 @@ data held one, instead of **All**. Events with blank values still count under
   choose the sessions listed, and keeps the organization and the time window
   on screen as absolute bounds, so a relative range such as *Last 24 hours* is
   not re-evaluated in the new tab.
-- **Top error messages** only counts errors that carry a message — a subset of
-  **Errors over time**.
+- **Top error messages** excludes blank and placeholder messages, so its counts
+  are a subset of **Errors over time**.
 - **Events by agent** honors **Event Type**; events with no `agent` group under
   `unknown`.
 - **Trace detail** is the heaviest query. Pin a session before widening the
@@ -244,9 +247,9 @@ data held one, instead of **All**. Events with blank values still count under
   sessions** and **Trace detail** let columns shrink to 80 px instead of
   Grafana's 150 px default. **Tool errors** and **Trace detail** list their
   readable columns before the identifiers, so those stay in view on a narrow
-  screen, and **Recent sessions** shows `duration_in_window_s` in seconds.
-- The auto-refresh picker offers 5m, 15m, 30m and 1h only: every refresh
-  reruns all 14 panel queries and the 4 dropdown queries.
+  screen, and **Recent sessions** shows `duration_in_window_s` as a duration.
+- The auto-refresh picker offers 5m, 15m, 30m and 1h only: a refresh can
+  rerun all 14 panel queries and the 4 dropdown queries.
 
 Every panel filters on `timestamp`, and `agent_events` is partitioned on it
 (`bqaa seed-events` sets this up — partition your own table the same way), so
@@ -262,15 +265,18 @@ The SDK never records a price, so the **Estimated cost** panel derives dollars
 from token counts. Two hidden constants supply the rates, both in **USD per
 1,000,000 tokens** — the unit model price lists publish:
 
-| Variable                     | Label                            | Default | Applies to                |
-| ---------------------------- | -------------------------------- | ------- | ------------------------- |
-| `price_per_1m_input_tokens`  | Input price (USD per 1M tokens)  | `1.25`  | `usage_prompt_tokens`     |
-| `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | `usage_completion_tokens` |
+| Variable                     | Label                            | Default | Applies to           |
+| ---------------------------- | -------------------------------- | ------- | -------------------- |
+| `price_per_1m_input_tokens`  | Input price (USD per 1M tokens)  | `1.25`  | Prompt token sum     |
+| `price_per_1m_output_tokens` | Output price (USD per 1M tokens) | `5.00`  | Completion token sum |
 
-Both defaults are **placeholders**. Change them in **Dashboard Settings →
-Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql), which
-computes the estimate. They are a single blended rate per direction, so a
-dashboard spanning several models with different prices reports an
+See [Reading the panels](#reading-the-panels) for the token fallback order.
+Each sum defaults to `0` if all counts are NULL.
+
+Both price defaults are **placeholders**. Change them in **Dashboard Settings
+→ Variables**, not in [`llm_calls_total.sql`](queries/llm_calls_total.sql),
+which computes the estimate. They are a single blended rate per direction, so
+a dashboard spanning several models with different prices reports an
 approximation — token counts remain the exact signal. **Estimated cost** shows
 four decimals, so small test spend is visible.
 
@@ -414,19 +420,9 @@ for the grafana.com dashboard gallery. Its `__inputs` make the import screen
 ask for the data source and the six constants. Regenerate it in the same change
 as any edit to `bqaa-dashboard.json`;
 [`tests/test_grafana_gallery_export.py`](../../tests/test_grafana_gallery_export.py)
-fails when the two drift apart.
-
-[`gallery/GALLERY_README.md`](gallery/GALLERY_README.md) is the listing text
-on grafana.com. Edit it here, and paste it into the listing's README with each
-revision upload instead of editing the listing on the website.
-[`tests/test_grafana_gallery_readme.py`](../../tests/test_grafana_gallery_readme.py)
-keeps its constants, tested versions and query counts in step with the export,
-and keeps out `&`, `<` and `>`, which grafana.com shows as literal `&amp;`,
-`&lt;` and `&gt;`.
-
-A new grafana.com listing takes its name, and the slug in its URL, from the
-dashboard title at the first upload. Renaming the listing later does not change
-the slug.
+fails when the two drift apart. It is published as
+[grafana.com dashboard 26278](https://grafana.com/grafana/dashboards/26278/); upload each regenerated export there as a
+new revision.
 
 1. Use Grafana 12.3.4 or later. The quick start pins 12.3.0, whose export
    fails on this dashboard with `Datasource ${DS_BIGQUERY} was not found`
@@ -467,3 +463,16 @@ the slug.
    accident.
 6. Run `pytest tests/test_grafana_gallery_export.py
    tests/test_grafana_gallery_readme.py tests/test_grafana_dashboard.py`.
+
+[`gallery/GALLERY_README.md`](gallery/GALLERY_README.md) is the listing text
+on grafana.com. Edit it here, and paste it into the listing's README with each
+revision upload instead of editing the listing on the website.
+[`tests/test_grafana_gallery_readme.py`](../../tests/test_grafana_gallery_readme.py)
+keeps its constants, tested versions and query counts in step with the export.
+It also checks the documented Grafana range in both READMEs and flags changes
+to the `PLUGIN_VERSION` pin in `run_local.py`. It keeps out `&`, `<` and `>`,
+which grafana.com shows as literal `&amp;`, `&lt;` and `&gt;`.
+
+A new grafana.com listing takes its name, and the slug in its URL, from the
+dashboard title at the first upload. Renaming the listing later does not change
+the slug.

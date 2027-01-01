@@ -50,13 +50,24 @@ _UDF_BLOCK_RE = re.compile(
     r"CREATE OR REPLACE FUNCTION "
     r"`PROJECT\.UDF_DATASET\.(?P<name>bqaa_[a-z0-9_]+)`\(.*?^\"\"\";)$"
 )
+# Comments, string literals and backticked names, read in one pass so that a
+# marker inside one of them does not start another.
+_SQL_OPAQUE_RE = re.compile(
+    r"(?:--|#)[^\r\n]*|/\*.*?\*/"
+    r"""|(?:rb|br|r|b)?(?P<quote>'{3}|"{3}|'|")"""
+    r"(?:\\.|(?!\\|(?P=quote)).)*(?P=quote)"
+    r"|(?P<identifier>`(?:\\.|[^`\\])*`)",
+    re.IGNORECASE | re.DOTALL,
+)
+_UDF_NAME_PART = r"(?:`(?:\\.|[^`\\])*`|[A-Za-z_][A-Za-z0-9_-]*)"
+# The first alternative skips backticked names that are not being declared.
 _UDF_DECLARATION_RE = re.compile(
-    r"(?:^|;)\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
-    r"(?:(?:TEMP|TEMPORARY)\s+)?(?:(?:TABLE|AGGREGATE)\s+)?FUNCTION\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?"
-    r"(?P<name>(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)"
-    r"(?:\s*\.\s*(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*))*)\s*\(",
-    re.IGNORECASE | re.MULTILINE,
+    r"`(?:\\.|[^`\\])*`"
+    r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:TEMP|TEMPORARY)\s+)?(?:(?:TABLE|AGGREGATE)\s+)?FUNCTION\b\s*"
+    r"(?:\bIF\s+NOT\s+EXISTS\s*)?"
+    rf"(?P<name>{_UDF_NAME_PART}(?:\s*\.\s*{_UDF_NAME_PART})*)\s*\(",
+    re.IGNORECASE | re.DOTALL,
 )
 _OLD_ERROR_PREDICATE_RE = re.compile(
     r"error_message\s+IS\s+NOT\s+NULL", re.IGNORECASE
@@ -249,20 +260,21 @@ def test_cloud_bigtable_export_is_well_formed():
 
 
 @pytest.mark.parametrize(
-    "template",
-    [
-        "bigtable_dashboard.sql",
-        "pubsub_alerting.sql",
-        "realtime_error_analysis.sql",
-        "session_scoring.sql",
-    ],
+    "path",
+    _CONTINUOUS_QUERY_FILES,
 )
-def test_continuous_query_appends_has_start_timestamp(template):
-  # Without one, APPENDS starts at table creation, and the query fails to
-  # start once that is older than the time travel window.
-  sql = _read_required(_ROOT / "deploy" / "continuous_queries" / template)
+def test_continuous_query_appends_starts_one_second_before_current_timestamp(
+    path,
+):
+  # Keep every shipped query aligned with the README's first-run behavior.
+  sql = _read_required(_ROOT / path)
   code = _without_full_line_comments(sql)
-  assert re.search(r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,", code)
+  assert re.search(
+      r"\bAPPENDS\(\s*TABLE\s+`[^`]+`\s*,\s*CURRENT_TIMESTAMP\(\)\s*"
+      r"-\s*INTERVAL\s+1\s+SECOND\s*\)",
+      code,
+      re.IGNORECASE,
+  )
 
 
 def _extract_where_clause(sql):
@@ -453,13 +465,22 @@ def _assert_realtime_error_analysis(sql):
   args = _split_top_level_args(code[call.end() : close])
   assert len(args) >= 2, "AI.GENERATE_TEXT needs a model and a prompt query"
   _assert_generate_text_options(args[2:])
-  # A failed call leaves result empty and the error in status.
+  # A failed call leaves result empty and the error in status; a truncated
+  # response can be non-empty, invalid JSON, or omit required fields.
   assert re.match(
       r"\s*AS\s+classified\s+WHERE\s+classified\.status\s*=\s*''"
-      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''\s*;",
+      r"\s+AND\s+TRIM\s*\(\s*classified\.result\s*\)\s*(<>|!=)\s*''"
+      r"\s+AND\s+JSON_TYPE\s*\(\s*SAFE\.PARSE_JSON\s*\(\s*"
+      r"classified\.result\s*\)\s*\)\s*=\s*'object'"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.category'\s*\)\s+IS\s+NOT\s+NULL"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.severity'\s*\)\s+IS\s+NOT\s+NULL"
+      r"\s+AND\s+JSON_VALUE\s*\(\s*classified\.result\s*,\s*"
+      r"'\$\.action'\s*\)\s+IS\s+NOT\s+NULL\s*;",
       code[close + 1 :],
       re.IGNORECASE,
-  ), "skip rows whose status reports a failed call or whose result is blank"
+  ), "skip failed, malformed, non-object, or incomplete generated results"
   model = re.search(r"\bMODEL\s+`([^`]+)`", args[0])
   assert model, "pass a remote model, not a connection id"
   parts = model.group(1).split(".")
@@ -475,11 +496,10 @@ def _assert_realtime_error_analysis(sql):
       r"\(\s*SELECT\b", query, re.IGNORECASE
   ), "the second argument must be a query with a prompt column"
   columns = _output_columns(query)
-  for column in ("session_id", "timestamp", "error_message", "prompt"):
-    assert column in columns, f"input query drops {column}"
-  # AI.GENERATE_TEXT adds its own result and status columns.
-  for column in ("result", "status"):
-    assert column not in columns, f"input query must not project {column}"
+  assert columns == ["session_id", "timestamp", "error_message", "prompt"], (
+      "AI.GENERATE_TEXT input query has unexpected output columns: "
+      f"{columns}"
+  )
   _assert_prompt_uses_event_type(_prompt_expression(query))
   assert re.search(
       r"JSON_VALUE\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.result\s*,",
@@ -489,6 +509,60 @@ def _assert_realtime_error_analysis(sql):
   assert "ml_generate_text_llm_result" not in code.lower()
   for key in ("$.category", "$.severity", "$.action"):
     assert key in code
+
+
+def _realtime_output_where(sql):
+  code = _without_full_line_comments(sql)
+  call = re.search(r"\bAI\.GENERATE_TEXT\s*\(", code)
+  assert call, "expected an AI.GENERATE_TEXT call"
+  close = _matching_paren(code, call.end() - 1)
+  match = re.fullmatch(
+      r"\s*AS\s+classified\s+WHERE\s+(?P<where>.*?)\s*;\s*",
+      code[close + 1 :],
+      re.IGNORECASE | re.DOTALL,
+  )
+  assert match, "expected an outer WHERE on the classified rows"
+  return match.group("where")
+
+
+def _safe_parse_json(value):
+  try:
+    json.loads(value)
+  except (TypeError, ValueError):
+    return None
+  return value
+
+
+def _json_type(value):
+  if value is None:
+    return None
+  parsed = json.loads(value)
+  if parsed is None:
+    return "null"
+  if isinstance(parsed, dict):
+    return "object"
+  if isinstance(parsed, list):
+    return "array"
+  if isinstance(parsed, bool):
+    return "boolean"
+  if isinstance(parsed, str):
+    return "string"
+  return "number"
+
+
+def _json_value(value, path):
+  try:
+    parsed = json.loads(value)
+  except (TypeError, ValueError):
+    return None
+  result = (
+      parsed.get(path.removeprefix("$.")) if isinstance(parsed, dict) else None
+  )
+  if result is None or isinstance(result, (dict, list)):
+    return None
+  if isinstance(result, bool):
+    return str(result).lower()
+  return str(result)
 
 
 def _assert_generate_text_options(extra_args):
@@ -522,8 +596,8 @@ def _assert_generate_text_options(extra_args):
       "low",
   }
   assert properties["action"]["type"] == "STRING"
-  # Thinking tokens count against the cap; 1024 is the default.
-  assert config["max_output_tokens"] > 1024
+  assert config["max_output_tokens"] == 8192
+  assert config["thinking_config"] == {"thinking_level": "LOW"}
 
 
 def test_realtime_error_analysis_documents_connection_placeholders():
@@ -534,9 +608,146 @@ def test_realtime_error_analysis_documents_connection_placeholders():
         rf"(?m)^{placeholder}\s+—", header
     ), f"{placeholder} is not listed with the placeholders"
   assert "CONNECTION `PROJECT.REGION.CONNECTION_ID`" in header
-  assert "locations/global" in header, "show the global endpoint"
   readme = _read_required(path.parent / "README.md")
   assert "CONNECTION_ID" in readme
+  for documentation in (header, readme):
+    assert re.search(r"same\s+location", documentation, re.IGNORECASE)
+    assert "asia-south1" in documentation
+    assert "aiplatform.googleapis.com/v1/projects/PROJECT/locations/global" in (
+        documentation
+    )
+
+
+def test_realtime_error_analysis_documents_start_and_resume_timestamps():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  sql = _read_required(path)
+  code = _without_full_line_comments(sql)
+  assert re.search(
+      r"APPENDS\(\s*TABLE\s+`PROJECT\.DATASET\.agent_events`\s*,\s*"
+      r"CURRENT_TIMESTAMP\(\)\s*-\s*INTERVAL\s+1\s+SECOND\s*\)",
+      code,
+      re.IGNORECASE,
+  )
+  for documentation in (
+      _sql_comment_text(sql),
+      _read_required(path.parent / "README.md"),
+  ):
+    assert "resume" in documentation.lower()
+    assert re.search(r"TIMESTAMP\s+'[^']+'", documentation, re.IGNORECASE)
+    assert "time travel window" in documentation.lower()
+
+
+def test_resume_docs_target_only_appends_start_timestamp():
+  directory = _ROOT / "deploy" / "continuous_queries"
+  readme = _read_required(directory / "README.md")
+  realtime_header = _sql_comment_text(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_header = _sql_comment_text(
+      _read_required(directory / "session_scoring.sql")
+  )
+  realtime_code = _without_full_line_comments(
+      _read_required(directory / "realtime_error_analysis.sql")
+  )
+  session_code = _without_full_line_comments(
+      _read_required(directory / "session_scoring.sql")
+  )
+
+  for documentation in (readme, realtime_header, session_header):
+    assert (
+        "APPENDS(..., CURRENT_TIMESTAMP() - INTERVAL 1 SECOND)" in documentation
+    )
+    assert re.search(r"replace\s+only", documentation, re.IGNORECASE)
+    assert (
+        "INFORMATION_SCHEMA.JOBS.continuous_query_info.output_watermark"
+        in documentation
+    )
+  assert re.search(
+      r"Do not replace\s+output\s+timestamps", readme, re.IGNORECASE
+  )
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in readme
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in readme
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_header
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_header
+  assert "CURRENT_TIMESTAMP() AS analyzed_at" in realtime_code
+  assert "CURRENT_TIMESTAMP() AS ingested_at" in session_code
+  assert "MAX(analyzed_at)" in readme
+  assert "strip SQL comments" in readme
+  assert "exactly one executable occurrence" in readme
+  assert "`- INTERVAL 10 MINUTE`" in readme
+  assert "use `- INTERVAL 1 SECOND`" in readme
+
+
+def test_retry_docs_use_watermark_for_default_or_manual_resume_start():
+  path = _ROOT / "deploy" / "continuous_queries" / "README.md"
+  paragraphs = _read_required(path).split("\n\n")
+  retry_paragraphs = [
+      paragraph
+      for paragraph in paragraphs
+      if "Automated retry scripts" in paragraph
+  ]
+  assert len(retry_paragraphs) == 1
+  paragraph = " ".join(retry_paragraphs[0].split())
+  assert "continuous_query_info.output_watermark" in paragraph
+  assert "CURRENT_TIMESTAMP() - INTERVAL 1 SECOND" in paragraph
+  assert "manual resume `TIMESTAMP '...'`" in paragraph
+  assert "failed job's end time" in paragraph
+  assert "skip unprocessed appends or replay rows" in paragraph
+
+
+@pytest.mark.parametrize(
+    "guard",
+    (
+        (
+            r"JSON_TYPE\(SAFE\.PARSE_JSON\(classified\.result\)\)\s*"
+            r"=\s*'object'"
+        ),
+        r"JSON_VALUE\(classified\.result,\s*'\$\.category'\)\s+"
+        r"IS\s+NOT\s+NULL",
+        r"JSON_VALUE\(classified\.result,\s*'\$\.severity'\)\s+"
+        r"IS\s+NOT\s+NULL",
+        r"JSON_VALUE\(classified\.result,\s*'\$\.action'\)\s+"
+        r"IS\s+NOT\s+NULL",
+    ),
+    ids=("object", "category", "severity", "action"),
+)
+def test_realtime_error_analysis_requires_object_with_schema_fields(guard):
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  code = _without_full_line_comments(_read_required(path))
+  assert re.search(guard, code, re.IGNORECASE)
+
+
+def test_realtime_error_analysis_result_guard_executes_as_documented():
+  path = _ROOT / "deploy" / "continuous_queries" / "realtime_error_analysis.sql"
+  where = _realtime_output_where(_read_required(path)).replace(
+      "SAFE.PARSE_JSON", "SAFE_PARSE_JSON"
+  )
+  connection = _sqlite_connection()
+  connection.create_function("SAFE_PARSE_JSON", 1, _safe_parse_json)
+  connection.create_function("JSON_TYPE", 1, _json_type)
+  connection.create_function("JSON_VALUE", 2, _json_value)
+  statement = (
+      "WITH classified(status, result) AS (VALUES (?, ?)) "
+      f"SELECT COUNT(*) FROM classified WHERE {where}"
+  )
+  accepted = '{"category":"timeout","severity":"high","action":"retry"}'
+  rejected = (
+      None,
+      "",
+      "not json",
+      "null",
+      "[]",
+      '"scalar"',
+      "{}",
+      '{"severity":"high","action":"retry"}',
+      '{"category":"timeout","action":"retry"}',
+      '{"category":"timeout","severity":"high"}',
+      '{"category":null,"severity":"high","action":"retry"}',
+  )
+  assert connection.execute(statement, ("", accepted)).fetchone()[0] == 1
+  for result in rejected:
+    assert connection.execute(statement, ("", result)).fetchone()[0] == 0
+  assert connection.execute(statement, ("error", accepted)).fetchone()[0] == 0
 
 
 def _extract_udf_blocks(sql):
@@ -551,14 +762,11 @@ def _extract_udf_blocks(sql):
 
 
 def _extract_udf_declarations(sql):
-  code = re.sub(r'(?is)\bAS\s*r?""".*?""";', ";", sql)
-  code = re.sub(r"(?s)/\*.*?\*/", "", code)
-  code = re.sub(r"(?m)--[^\n]*$", "", code)
-  matches = list(_UDF_DECLARATION_RE.finditer(code))
-  assert matches, "No UDF declarations found in deploy/python_udf/register.sql"
+  code = _SQL_OPAQUE_RE.sub(lambda match: match["identifier"] or " ", sql)
   return Counter(
-      match.group("name").replace("`", "").split(".")[-1].lower()
-      for match in matches
+      match["name"].replace("`", "").split(".")[-1].strip()
+      for match in _UDF_DECLARATION_RE.finditer(code)
+      if match["name"]
   )
 
 
@@ -607,6 +815,101 @@ def test_shipped_udfs_match_generated_spec():
 def test_register_sql_declares_each_udf_once():
   declarations = _extract_udf_declarations(_read_required(_REGISTER_SQL))
   assert declarations == Counter({name: 1 for name in UDF_NAMES})
+
+
+_ERROR_UDF_DDL = "CREATE FUNCTION bqaa_is_error_event() AS (TRUE);"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    (
+        pytest.param(
+            "SELECT '; CREATE FUNCTION bqaa_is_error_event(...)';",
+            {},
+            id="declaration-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '--'; " + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 2},
+            id="dash-marker-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '/*'; " + _ERROR_UDF_DDL + "/* tail */",
+            {"bqaa_is_error_event": 2},
+            id="block-marker-in-string",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT '#'; " + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 2},
+            id="control-hash-marker-in-string",
+        ),
+        pytest.param(
+            "-- comment with a quote '\r" + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="dash-comment-with-quote-ends-at-cr",
+        ),
+        pytest.param(
+            "# comment with a quote '; CREATE FUNCTION decoy()\r"
+            + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="hash-comment-with-quote-ends-at-cr",
+        ),
+        pytest.param(
+            'CREATE FUNCTION body() AS Br"""'
+            'print("x"); CREATE FUNCTION bqaa_is_error_event()'
+            "\nprint('y')"
+            '""";' + _ERROR_UDF_DDL,
+            {"body": 1, "bqaa_is_error_event": 1},
+            id="triple-quoted-body",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL
+            + r"""SELECT r"escaped \"; CREATE FUNCTION fake()";""",
+            {"bqaa_is_error_event": 1},
+            id="raw-string-escaped-quote",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + r"SELECT b'it\'; CREATE FUNCTION fake()';",
+            {"bqaa_is_error_event": 1},
+            id="bytes-literal-escaped-quote",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "SELECT `x; CREATE FUNCTION fake()`;",
+            {"bqaa_is_error_event": 1},
+            id="semicolon-in-backticks",
+        ),
+        pytest.param(
+            r"CREATE FUNCTION `P\`Q` . `D` . `Name`() AS (1);",
+            {"Name": 1},
+            id="escaped-backtick",
+        ),
+        pytest.param(
+            "CREATE FUNCTION `P.D.Name`() AS (1);"
+            "CREATE FUNCTION `P` . `D` . `Name`() AS (2);"
+            "CREATE FUNCTION P . D . name() AS (3);",
+            {"Name": 2, "name": 1},
+            id="mixed-case-and-spaced-dots",
+        ),
+        pytest.param(
+            _ERROR_UDF_DDL + "BEGIN " + _ERROR_UDF_DDL + " END;",
+            {"bqaa_is_error_event": 2},
+            id="declaration-in-begin-block",
+        ),
+        pytest.param(
+            "CREATE FUNCTION/* note */`Name`() AS (1);"
+            "CREATE FUNCTION my-project.d.other() AS (2);",
+            {"Name": 1, "other": 1},
+            id="comment-before-name-and-dashed-project",
+        ),
+        pytest.param(
+            "/* outer /* ' */" + _ERROR_UDF_DDL,
+            {"bqaa_is_error_event": 1},
+            id="control-block-comments-do-not-nest",
+        ),
+    ),
+)
+def test_extract_udf_declarations(sql, expected):
+  assert _extract_udf_declarations(sql) == Counter(expected)
 
 
 @pytest.mark.parametrize("source_index", (0, 1), ids=("shipped", "generated"))

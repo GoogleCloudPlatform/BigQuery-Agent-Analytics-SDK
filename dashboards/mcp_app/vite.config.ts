@@ -14,11 +14,37 @@
  * limitations under the License.
  */
 
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
 
+// Workaround for vite@8 + vite-plugin-singlefile@2.3.3: Vite 8 emits
+// `__VITE_PRELOAD__<32-hex>` markers (see Vite's preloadMarkerRE), while
+// vite-plugin-singlefile's post generateBundle runs before Vite's cleanup and
+// only replaces bare `__VITE_PRELOAD__`, turning the marker into an invalid
+// `void 0<32-hex>` token that breaks browser parsing of dist/mcp-app.html.
+const VITE8_PRELOAD_MARKER_RE =
+  /"__VITE_PRELOAD__(?:[\da-f]{32})?"|'__VITE_PRELOAD__(?:[\da-f]{32})?'|\b__VITE_PRELOAD__(?:[\da-f]{32})?\b/g;
+
+export function stripPreloadMarkers(code: string): string {
+  return code.replace(VITE8_PRELOAD_MARKER_RE, "void 0");
+}
+
+function stripVite8PreloadMarkers(): Plugin {
+  return {
+    name: "strip-vite8-preload-markers",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      for (const item of Object.values(bundle)) {
+        if (item.type === "chunk" && item.code.includes("__VITE_PRELOAD__")) {
+          item.code = stripPreloadMarkers(item.code);
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [viteSingleFile()],
+  plugins: [stripVite8PreloadMarkers(), viteSingleFile()],
   build: {
     outDir: "dist",
     assetsInlineLimit: 100_000_000, // fonts must inline — MCP-app CSP blocks external origins

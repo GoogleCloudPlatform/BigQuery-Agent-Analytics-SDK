@@ -39,8 +39,11 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud import bigquery
 import pytest
 
+from bigquery_agent_analytics.context_graph import BizNode
+from bigquery_agent_analytics.context_graph import Candidate
 from bigquery_agent_analytics.context_graph import ContextGraphConfig
 from bigquery_agent_analytics.context_graph import ContextGraphManager
+from bigquery_agent_analytics.context_graph import DecisionPoint
 
 
 def _mock_bq_client():
@@ -202,6 +205,34 @@ class TestDecisionSemanticsLabels:
     assert labels.get("sdk_feature") == "context-graph"
     assert "sdk_ai_function" not in labels
 
+  @pytest.mark.parametrize("store", ["biz_nodes", "decisions"])
+  def test_store_labels_staging_loads_and_publish(self, store):
+    mock_bq = _mock_bq_client()
+    mock_bq.load_table_from_json.return_value.output_rows = 1
+    mgr = _make_manager(mock_bq)
+
+    if store == "biz_nodes":
+      assert mgr.store_biz_nodes([BizNode("s1", "sess-1", "Product", "A")])
+      expected_loads = 1
+    else:
+      assert mgr.store_decision_points(
+          [DecisionPoint("dp-1", "sess-1", "s1", "test")],
+          [Candidate("c-1", "dp-1", "sess-1", "A")],
+      )
+      expected_loads = 2
+
+    calls = _labels_per_call(mock_bq)
+    assert sum("BEGIN TRANSACTION" in sql for sql, _ in calls) == 1
+    assert all(
+        labels.get("sdk_feature") == "context-graph" for _, labels in calls
+    )
+    loads = mock_bq.load_table_from_json.call_args_list
+    assert len(loads) == expected_loads
+    assert all(
+        c.kwargs["job_config"].labels.get("sdk_feature") == "context-graph"
+        for c in loads
+    )
+
   def test_get_decision_points_for_session_labeled(self):
     mock_bq = _mock_bq_client()
     mgr = _make_manager(mock_bq)
@@ -238,62 +269,20 @@ class TestWorldChangeLabels:
 # ------------------------------------------------------------------ #
 
 
-class TestSharedConfigLoopsKeepLabels:
-  """Three methods dispatch multiple queries that share a single
-  `job_config` across a loop or sequence:
-
-  - `create_cross_links`: DELETE then INSERT, both reusing one config.
-  - `_delete_decision_data_for_sessions`: 4 DELETEs in a loop.
-  - `create_decision_edges`: 2 DELETE-loop iterations + 2 explicit
-    INSERTs, all sharing one config.
-
-  These are the complement to `test_ensure_decision_tables_labels_each_ddl`
-  (which proves the fresh-config-per-iteration pattern works).
-  Regression guard: if someone later splits a shared config out of the
-  loop without also labeling the new one — OR strips labels after
-  construction in some future refactor — at least one iteration's
-  query will lose its label. Assert every query carries
-  sdk_feature=context-graph."""
+class TestEdgePublishLabels:
+  """Every table create and edge publish carries the SDK feature label."""
 
   def test_create_cross_links_delete_insert_keep_labels(self):
     mock_bq = _mock_bq_client()
     mgr = _make_manager(mock_bq)
     mgr.create_cross_links(["sess-1", "sess-2"])
-    # Expect 3 queries: CREATE TABLE DDL (fresh config), DELETE
-    # (shared config), INSERT (same shared config).
-    features = _all_feature_labels(mock_bq)
-    assert (
-        len(features) >= 2
-    ), f"expected ≥2 labeled queries (delete+insert share a config); got {features}"
-    for f in features:
-      assert f == "context-graph"
-
-  def test_delete_decision_data_labels_every_iteration(self):
-    # 4 DELETEs run in a Python loop, each using the single shared
-    # labeled `job_config` built before the loop.
-    mock_bq = _mock_bq_client()
-    mgr = _make_manager(mock_bq)
-    mgr._delete_decision_data_for_sessions(["sess-1"])
-    features = _all_feature_labels(mock_bq)
-    assert (
-        len(features) == 4
-    ), f"expected exactly 4 DELETEs in the loop; got {len(features)}"
-    for f in features:
-      assert f == "context-graph"
+    assert _all_feature_labels(mock_bq) == ["context-graph"] * 2
 
   def test_create_decision_edges_all_queries_labeled(self):
-    # `create_decision_edges` runs: _ensure_decision_tables (4 DDLs,
-    # fresh configs) + 2 DELETEs (shared config) + 2 INSERTs (same
-    # shared config) = 8 total queries. Every one should be labeled.
     mock_bq = _mock_bq_client()
     mgr = _make_manager(mock_bq)
     mgr.create_decision_edges(["sess-1"])
-    features = _all_feature_labels(mock_bq)
-    assert (
-        len(features) >= 8
-    ), f"expected ≥8 queries (4 DDLs + 2 DELETEs + 2 INSERTs); got {len(features)}"
-    for f in features:
-      assert f == "context-graph"
+    assert _all_feature_labels(mock_bq) == ["context-graph"] * 5
 
 
 # ------------------------------------------------------------------ #

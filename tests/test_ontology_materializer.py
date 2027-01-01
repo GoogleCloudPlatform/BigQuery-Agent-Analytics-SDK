@@ -20,6 +20,9 @@ import os
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.api_core.exceptions import BadRequest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
 from bigquery_agent_analytics.extracted_models import ExtractedEdge
@@ -27,6 +30,7 @@ from bigquery_agent_analytics.extracted_models import ExtractedGraph
 from bigquery_agent_analytics.extracted_models import ExtractedNode
 from bigquery_agent_analytics.extracted_models import ExtractedProperty
 from bigquery_agent_analytics.ontology_materializer import _ddl_type
+from bigquery_agent_analytics.ontology_materializer import _format_insert_error
 from bigquery_agent_analytics.ontology_materializer import _parse_key_segment
 from bigquery_agent_analytics.ontology_materializer import _route_edge
 from bigquery_agent_analytics.ontology_materializer import _route_node
@@ -1202,3 +1206,468 @@ class TestMaterialize:
     result = mat.materialize(self._make_graph(), session_ids=["sess1"])
     # No entries in result because inserts failed.
     assert result == {}
+
+  @pytest.mark.parametrize(
+      "failure, expected",
+      [
+          pytest.param(
+              [
+                  {
+                      "index": 0,
+                      "errors": [
+                          {"reason": "invalid", "message": "wrong\n type"}
+                      ],
+                  },
+                  {"index": 1, "errors": [{"message": "second row detail"}]},
+              ],
+              "2 row(s) rejected: invalid wrong type",
+              id="row_errors",
+          ),
+          pytest.param(
+              [
+                  {
+                      "index": 0,
+                      "errors": [{"reason": "stopped", "message": ""}],
+                  },
+                  {
+                      "index": 1,
+                      "errors": [{"reason": "invalid", "message": "bad row"}],
+                  },
+              ],
+              "2 row(s) rejected: invalid bad row",
+              id="stopped_rows",
+          ),
+          pytest.param(
+              [
+                  None,
+                  {"index": 0, "errors": [None, {}, {"message": "  "}]},
+                  {
+                      "index": 1,
+                      "errors": [
+                          {
+                              "reason": "invalid",
+                              "location": "score",
+                              "message": " Invalid value ",
+                          }
+                      ],
+                  },
+              ],
+              "3 row(s) rejected: invalid score Invalid value",
+              id="skip_empty_and_malformed_errors",
+          ),
+          pytest.param(
+              [
+                  {"errors": [{"reason": "stopped", "message": "first row"}]},
+                  {"errors": [{"reason": "stopped", "message": "second row"}]},
+              ],
+              "2 row(s) rejected: stopped first row",
+              id="all_stopped",
+          ),
+          pytest.param(
+              [
+                  {"errors": [{}, {"message": "  "}]},
+                  {"errors": [{"reason": "stopped", "message": "second row"}]},
+              ],
+              "2 row(s) rejected: stopped second row",
+              id="all_stopped_after_empty_errors",
+          ),
+          pytest.param(
+              [
+                  {"errors": 42},
+                  {"errors": ({"reason": "stopped", "message": "second row"},)},
+              ],
+              "2 row(s) rejected: stopped second row",
+              id="all_stopped_after_malformed_errors_value",
+          ),
+          pytest.param(
+              [
+                  {"errors": [{"reason": "stopped", "message": "first row"}]},
+                  {"errors": [{"reason": "invalid", "location": "score"}]},
+              ],
+              "2 row(s) rejected: invalid score",
+              id="reason_and_location_without_message",
+          ),
+          pytest.param(
+              [{"index": 0, "errors": []}],
+              "1 row(s) rejected",
+              id="no_error_details",
+          ),
+          pytest.param(RuntimeError(""), "RuntimeError", id="empty_exception"),
+          pytest.param(
+              RuntimeError("invalid\x1bvalue\x00in\x07score"),
+              "invalid value in score",
+              id="control_characters",
+          ),
+          pytest.param(RuntimeError("x" * 500), "x" * 500, id="at_limit"),
+          pytest.param(
+              RuntimeError("x" * 501), "x" * 497 + "...", id="over_limit"
+          ),
+          pytest.param(
+              RuntimeError("streaming failed\n" + "x" * 600),
+              "streaming failed " + "x" * 480 + "...",
+              id="exception",
+          ),
+          pytest.param([], None, id="success"),
+      ],
+  )
+  def test_streaming_insert_error(self, failure, expected):
+    client = _mock_bq_client()
+    if isinstance(failure, Exception):
+      client.insert_rows_json.side_effect = failure
+    else:
+      client.insert_rows_json.return_value = failure
+    mat = OntologyMaterializer(
+        project_id="proj",
+        dataset_id="ds",
+        spec=_simple_spec(),
+        bq_client=client,
+    )
+
+    graph = ExtractedGraph(
+        name="test_graph",
+        nodes=[
+            ExtractedNode(
+                node_id=f"sess1:Alpha:alpha_id={a}", entity_name="Alpha"
+            )
+            for a in ("a1", "a2")
+        ],
+    )
+    result = mat.materialize_with_status(graph, ["sess1"])
+
+    status = result.table_statuses["p.d.alpha_table"]
+    assert status.insert_error == expected
+    assert status.insert_status == ("insert_failed" if failure else "inserted")
+
+
+@pytest.mark.parametrize(
+    "message, other_message, expected",
+    [
+        pytest.param(
+            "Query column score has type STRING instead of INT64",
+            "Processing aborted",
+            "Query column score has type STRING instead of INT64",
+            id="specific_top_level_error",
+        ),
+        pytest.param(
+            "Invalid integer value: errors[]",
+            "Processing aborted",
+            "Invalid integer value: errors[]",
+            id="rejected_value_contains_errors_collection_name",
+        ),
+        pytest.param(
+            "Invalid integer value: encountered too many errors",
+            "Processing aborted",
+            "Invalid integer value: encountered too many errors",
+            id="rejected_value_repeats_summary_words",
+        ),
+        pytest.param(
+            'Invalid integer value: "JSON table encountered too many errors"',
+            "Processing aborted",
+            'Invalid integer value: "JSON table encountered too many errors"',
+            id="rejected_value_repeats_full_summary",
+        ),
+        pytest.param(
+            'Invalid integer value: "Too many errors encountered."',
+            "Processing aborted",
+            'Invalid integer value: "Too many errors encountered."',
+            id="rejected_value_repeats_legacy_summary",
+        ),
+        pytest.param(
+            'Invalid value: "a. Please look into the errors[] collection for'
+            ' more details. File: gs://b/f.json"',
+            "Processing aborted",
+            'Invalid value: "a. Please look into the errors[] collection for'
+            ' more details. File: gs://b/f.json"',
+            id="rejected_value_repeats_load_hint",
+        ),
+        pytest.param(
+            "Error while reading data, error message: JSON processing"
+            " encountered too many errors, giving up. Rows: 1; errors: 1.",
+            "No such field: score",
+            "No such field: score",
+            id="processing_summary",
+        ),
+        pytest.param(
+            "Too many errors encountered.",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary",
+        ),
+        pytest.param(
+            "Too many errors encountered",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_without_period",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 0.",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 0. Field: score",
+            "No such field: score",
+            "Too many errors encountered. Limit is: 0. Field: score",
+            id="specific_error_starts_with_legacy_summary_with_limit",
+        ),
+        pytest.param(
+            "Too many errors encountered. Limit is: 100",
+            "No such field: score",
+            "No such field: score",
+            id="legacy_summary_with_multi_digit_limit_without_period",
+        ),
+        pytest.param(
+            "Too many errors encountered. Field: score has type STRING",
+            "No such field: score",
+            "Too many errors encountered. Field: score has type STRING",
+            id="specific_error_starts_with_legacy_summary",
+        ),
+        pytest.param(
+            "Error while reading table: p.d.ext, error message: JSON table"
+            " encountered too many errors, giving up. Rows: 1; errors: 1."
+            " Please look into the errors[] collection for more details.",
+            "No such field: score",
+            "No such field: score",
+            id="summary_hint",
+        ),
+        pytest.param(
+            "Error while reading table: p.d.ext, error message: JSON table"
+            " encountered too many errors, giving up. Rows: 1; errors: 1."
+            " Please look into the errors[] collection for more details."
+            " File: gs://b/f.json",
+            "No such field: score",
+            "No such field: score",
+            id="summary_hint_with_file",
+        ),
+        pytest.param(
+            5,
+            "No such field: score",
+            "No such field: score",
+            id="non_string_top_message",
+        ),
+        pytest.param(
+            "JSON table encountered too many errors",
+            "\x00\x1b",
+            "400 JSON table encountered too many errors",
+            id="control_only_detail",
+        ),
+    ],
+)
+def test_format_job_insert_error(message, other_message, expected):
+  job = MagicMock(
+      error_result={"message": message},
+      errors=[{"message": other_message}],
+  )
+  assert _format_insert_error(BadRequest(str(message)), job) == expected
+
+
+def test_format_job_insert_error_reads_details_for_empty_result():
+  job = MagicMock(error_result={}, errors=[{"message": "No such field: score"}])
+  assert (
+      _format_insert_error(BadRequest("job failed"), job)
+      == "No such field: score"
+  )
+
+
+def test_format_job_insert_error_ignores_non_list_errors():
+  job = MagicMock(
+      error_result={"message": "JSON table encountered too many errors"},
+      errors=({"message": "No such field: score"},),
+  )
+  assert _format_insert_error(BadRequest("job failed"), job) == "400 job failed"
+
+
+@pytest.mark.parametrize(
+    "reason, location, message, expected",
+    [
+        (
+            "accessDenied",
+            "target",
+            "No access to target",
+            "accessDenied target No access to target",
+        ),
+        (
+            "accessDenied",
+            "target",
+            "accessDenied: No access to target",
+            "accessDenied target No access to target",
+        ),
+        ("accessDenied", "target", "accessDenied", "accessDenied target"),
+        (
+            "invalid",
+            "score",
+            "invalid value for field",
+            "invalid score invalid value for field",
+        ),
+        ("invalid", "", "invalid value for field", "invalid value for field"),
+        (
+            "invalid",
+            "",
+            "invalidated value",
+            "invalid invalidated value",
+        ),
+        ("r" * 600, "", "r" * 600 + " value", "r" * 64 + " value"),
+        ("invalid", "", "invalid ::1", "invalid ::1"),
+        ("invalid", "score", "invalid: ::1", "invalid score ::1"),
+        ("invalid", "score", "invalid:::1", "invalid score ::1"),
+        ("invalid", "  ", "invalid value for field", "invalid value for field"),
+        (
+            "r" * 600,
+            "score",
+            "Invalid value",
+            "r" * 64 + " score Invalid value",
+        ),
+        (
+            "invalid",
+            "l" * 600,
+            "Invalid value",
+            "invalid " + "l" * 128 + " Invalid value",
+        ),
+    ],
+    ids=[
+        "plain",
+        "reason_prefix",
+        "reason_only",
+        "leading_word",
+        "leading_word_without_location",
+        "partial_word_without_location",
+        "long_leading_word_without_location",
+        "leading_colons_after_space",
+        "leading_colons_after_separator_colon",
+        "leading_colons_after_separator_colon_without_space",
+        "leading_word_with_blank_location",
+        "long_reason",
+        "long_location",
+    ],
+)
+def test_format_specific_job_error_with_metadata(
+    reason, location, message, expected
+):
+  job = MagicMock(
+      error_result={
+          "reason": reason,
+          "location": location,
+          "message": message,
+      },
+      errors=[{"reason": "stopped", "message": "Processing aborted"}],
+  )
+  assert _format_insert_error(BadRequest(message), job) == expected
+
+
+class TestBatchLoadStaging:
+  """The staging load must hold every row before the target is touched."""
+
+  _TABLE = "p.d.alpha_table"
+
+  def _load(self, client, rows):
+    mat = OntologyMaterializer(
+        project_id="p",
+        dataset_id="d",
+        spec=_simple_spec(),
+        bq_client=client,
+        write_mode="batch_load",
+    )
+    return mat._batch_load_table(self._TABLE, rows, ["sess1"])
+
+  @pytest.mark.parametrize(
+      "bad_row",
+      [
+          {"alpha_id": "a2", "score": "not a number"},
+          {"alpha_id": "a2", "score": 0.5, "unknown_column": 1},
+      ],
+      ids=["bad_value", "unknown_column"],
+  )
+  def test_tolerant_client_defaults_do_not_reach_the_staging_load(
+      self, bad_row
+  ):
+    client = bigquery.Client(
+        project="p",
+        credentials=AnonymousCredentials(),
+        default_load_job_config=bigquery.LoadJobConfig(
+            max_bad_records=1, ignore_unknown_values=True
+        ),
+    )
+    configs = []
+
+    def run_load(data_file, destination, *, job_config, **kwargs):
+      # Reject rows the way BigQuery does for the merged job config.
+      configs.append(job_config)
+      job = MagicMock(output_rows=2)
+      rejected = "unknown_column" not in bad_row or (
+          not job_config.ignore_unknown_values
+      )
+      if rejected:
+        job.output_rows = 1
+        if not job_config.max_bad_records:
+          job.result.side_effect = BadRequest("row 2 rejected")
+      return job
+
+    with (
+        patch.object(
+            client, "load_table_from_file", side_effect=run_load
+        ) as load,
+        patch.object(client, "get_table", return_value=MagicMock(schema=[])),
+        patch.object(client, "query") as query,
+        patch.object(client, "delete_table") as delete_table,
+    ):
+      status = self._load(client, [{"alpha_id": "a1", "score": 0.9}, bad_row])
+
+    (config,) = configs
+    assert config.max_bad_records == 0
+    assert config.ignore_unknown_values is False
+    query.assert_not_called()
+    staging_ref = str(load.call_args.args[1])
+    assert staging_ref.startswith(f"{self._TABLE}_staging_")
+    delete_table.assert_called_once_with(staging_ref, not_found_ok=True)
+    assert status.insert_status == "insert_failed"
+    assert (status.rows_attempted, status.rows_inserted) == (2, 0)
+    assert "row 2 rejected" in status.insert_error
+
+  @pytest.mark.parametrize("staged", [0, 1, 3, None])
+  def test_staged_row_count_mismatch_keeps_the_target(self, staged, caplog):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = staged
+
+    status = self._load(client, [{"alpha_id": "a1"}, {"alpha_id": "a2"}])
+
+    client.query.assert_not_called()
+    staging_ref = client.load_table_from_json.call_args.args[1]
+    assert staging_ref.startswith(f"{self._TABLE}_staging_")
+    client.delete_table.assert_called_once_with(staging_ref, not_found_ok=True)
+    assert status.insert_status == "insert_failed"
+    assert (status.rows_attempted, status.rows_inserted) == (2, 0)
+    assert f"staged {staged} of 2 rows" in caplog.text
+    assert status.insert_error == (
+        f"staged {staged} of 2 rows; target left unchanged"
+    )
+
+  def test_insert_from_staging_failure_reports_reason(self):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = 1
+    client.query.side_effect = [
+        MagicMock(),
+        MagicMock(result=MagicMock(side_effect=RuntimeError("insert denied"))),
+    ]
+
+    status = self._load(client, [{"alpha_id": "a1"}])
+
+    assert status.cleanup_status == "deleted"
+    assert status.insert_status == "insert_failed"
+    assert status.insert_error == "insert denied"
+
+  def test_complete_staging_load_replaces_the_target_rows(self):
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = 2
+
+    status = self._load(client, [{"alpha_id": "a1"}, {"alpha_id": "a2"}])
+
+    delete_sql, insert_sql = [c.args[0] for c in client.query.call_args_list]
+    assert "DELETE" in delete_sql
+    assert insert_sql.startswith(f"INSERT INTO `{self._TABLE}`")
+    assert status.insert_status == "inserted"
+    assert status.rows_inserted == 2
+    assert status.insert_error is None

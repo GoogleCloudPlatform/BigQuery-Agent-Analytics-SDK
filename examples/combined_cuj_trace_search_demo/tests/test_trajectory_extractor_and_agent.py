@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import importlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -831,19 +832,37 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
       for turn in (scn2, scn3):
         self.assertTrue(turn["has_error"])
         self.assertEqual(turn["tool_error_count"], 1)
-        self.assertIn("issue_refund", turn["ablation"]["s3_text"])
-        self.assertIn("ORD-8841", turn["ablation"]["s3_text"])
+        refund_lines = re.findall(
+            r"(?m)^TOOL_RES: issue_refund -> .+$",
+            turn["ablation"]["s3_text"],
+        )
+        self.assertEqual(len(refund_lines), 1, turn["ablation"]["s3_text"])
+        refund_tokens = refund_lines[0].split()
+        self.assertIn("order_id=ORD-8841", refund_tokens)
+        self.assertIn("error_code=CARD_EXPIRED", refund_tokens)
+        self.assertIn("ok=False", refund_tokens)
+        # Priority tail keys follow other fields and retain sorted key order,
+        # so error_code precedes ok without constraining intervening keys.
+        order_at = refund_tokens.index("order_id=ORD-8841")
+        error_at = refund_tokens.index("error_code=CARD_EXPIRED")
+        ok_at = refund_tokens.index("ok=False")
+        self.assertLess(order_at, error_at)
+        self.assertLess(error_at, ok_at)
       self.assertEqual(scn2["error_summary"], "CARD_EXPIRED")
       self.assertEqual(scn3["error_summary"], scn2["error_summary"])
       scn2_agent = agent_by_id[scn2_id]
       scn3_agent = agent_by_id[scn3_id]
-      self.assertIn("CARD_EXPIRED", scn2_agent)
+      scn2_prefix = "Refund failed with CARD_EXPIRED"
+      scn3_prefix = "Great news -- your refund has been processed"
+      self.assertRegex(scn2_agent, rf"^{re.escape(scn2_prefix)}")
+      self.assertNotIn("refund has been processed", scn2_agent.lower())
+      self.assertRegex(scn2_agent, r"(?<![\w-])ORD-8841(?![\w-])")
       self.assertRegex(
-          scn2_agent.lower(),
-          r"\b(failed|expired|unable|declined|error)\b",
+          scn3_agent,
+          rf"^{re.escape(scn3_prefix)}",
       )
-      self.assertIn("refund has been processed", scn3_agent)
-      self.assertNotIn("CARD_EXPIRED", scn3_agent)
+      self.assertNotIn("card_expired", scn3_agent.lower())
+      self.assertRegex(scn3_agent, r"(?<![\w-])ORD-8841(?![\w-])")
       self.assertNotEqual(scn2_agent, scn3_agent)
       scn5 = next(
           t
@@ -27169,6 +27188,273 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
     self.assertEqual(out_large.count("\n404\n"), 1000)
     self.assertLess(dt_large, 2.0)
     self.assertLess(dt_large / max(dt_small, 0.01), 6.0)
+
+  def test_uppercase_letter_after_backslash_does_not_raise(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    unchanged = (
+        r"C:\Temp\x.log: failed",
+        r"C:\Reports\q3.txt",
+        r"D:\New\run.py",
+        r"\Rightarrow",
+        r'{"path": "C:\\Temp\\x.log", "status": "FAILED"}',
+    )
+    for raw in unchanged:
+      with self.subTest(unchanged=raw):
+        self.assertEqual(scrub_sensitive_text(raw), raw)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": raw})
+
+    redacted = (
+        r"C:\Temp\x.log password=hunter2abc",
+        r"C:\Token=hunter2abc",
+        r"C:\Reports\password=hunter2abc",
+        r'{"path":"C:\\Temp\\x.log","password":"hunter2abc"}',
+        # These never raised; they must stay redacted.
+        r"token\T=hunter2abc",
+        r"\\n\Ttoken=hunter2abc",
+    )
+    for raw in redacted:
+      with self.subTest(redacted=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": expected})
+
+    for unit in ("\\T", "\\N ", "\\R\t", "\\T\\t"):
+      with self.subTest(linear=unit):
+        out, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 10000)
+        self.assertEqual(out, unit * 10000)
+        self.assertLess(dt, 1.0)
+
+  def test_lowercase_key_after_windows_path_segment_is_redacted(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    unchanged = (
+        r"C:\temp\notes.txt: failed",
+        r"C:\temp\token_dir\x.log",
+        r"C:\temp\token_limit=5",
+        r"C:\temp\token_count=5",
+        r"C:\temp\retries=5",
+        r"line\nretries: 3\ttotal: 5",
+        r"line\ncookie_count=5",
+        r"C:\temp\token=[a]",
+    )
+    for raw in unchanged:
+      with self.subTest(unchanged=raw):
+        self.assertEqual(scrub_sensitive_text(raw), raw)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": raw})
+
+    redacted = (
+        r"C:\Temp\token=hunter2abc",
+        r"C:\Temp\token: hunter2abc",
+        r"C:\Temp\refresh_token=hunter2abc",
+        r"C:\Temp\request_token=hunter2abc",
+        r'{"path": "C:\\Temp\\token=hunter2abc"}',
+        # Already redacted: the letter belongs to the escape, not to the key.
+        r"line\ttoken=hunter2abc",
+        r"line\nrefresh_token=hunter2abc",
+        r"line\tpassword=hunter2abc",
+    )
+    for raw in redacted:
+      with self.subTest(redacted=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data({"msg": raw}), {"msg": expected})
+
+    self.assertEqual(
+        scrub_sensitive_data([[r"C:\Temp\token=hunter2abc"]]),
+        [[r"C:\Temp\token=[REDACTED]"]],
+    )
+    for value in (r"a\password=hunter2abc", r"a\\b\xhunter2abc"):
+      with self.subTest(value=value):
+        out = scrub_sensitive_text("C:\\Temp\\token=" + value)
+        self.assertEqual(out, r"C:\Temp\token=[REDACTED]")
+
+    # An allowlisted count key keeps counts only, as in ``C:/Temp/token_count``.
+    for value in ("5", "null", "hunter2abc", "-1", "003", "99999999999"):
+      with self.subTest(count=value):
+        plain = scrub_sensitive_text("C:/Temp/token_count=" + value)
+        out = scrub_sensitive_text("C:\\Temp\\token_count=" + value)
+        self.assertEqual(out, plain.replace("/", "\\"))
+        self.assertEqual("[REDACTED]" in out, value not in ("5", "null"))
+
+    # Some JSON writers escape the equals sign.
+    escaped = r'{"path": "C:\\Temp\\token\u003dhunter2abc"}'
+    self.assertEqual(
+        json.loads(scrub_sensitive_text(escaped)),
+        {"path": r"C:\Temp\token=[REDACTED]"},
+    )
+
+    # The value ends before an escaped newline, a comma and a bracket.
+    for raw in (
+        r"C:\Temp\token=hunter2abc\nstatus=ok",
+        r"C:\Temp\token=hunter2abc, x=1",
+        r"(C:\Temp\token=hunter2abc) x",
+    ):
+      with self.subTest(boundary=raw):
+        expected = raw.replace("hunter2abc", "[REDACTED]")
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    # Nested JSON text still parses at every level.
+    nested: Any = {"p": r"C:\Temp\token=hunter2abc", "q": 1}
+    for _ in range(3):
+      nested = {"w": json.dumps(nested)}
+    text = json.dumps(nested)
+    # .NET writes a quote inside a JSON string as ``\\u0022``.
+    for raw in (text, text.replace(r"\"", r"\u0022")):
+      with self.subTest(nested=raw):
+        parsed = json.loads(scrub_sensitive_text(raw))
+        for _ in range(3):
+          parsed = json.loads(parsed["w"])
+        self.assertEqual(parsed, {"p": r"C:\Temp\token=[REDACTED]", "q": 1})
+
+    # What the scan redacts without this rule must stay redacted.
+    for raw in (
+        r"C:\Temp\token=a.password: hunter2abc",
+        r"Cookie: sid=1 hunter2abc; at C:\Temp\token=a\u003d",
+    ):
+      with self.subTest(still_redacted=raw):
+        out = scrub_sensitive_text(raw)
+        self.assertNotIn("hunter2abc", out)
+        self.assertIn(r"C:\Temp\token=[REDACTED]", out)
+
+    for unit in ("\\t", "\\token", "\\token\\t", "\\r "):
+      with self.subTest(linear=unit):
+        out, dt = _timed_scrub_median_sec(scrub_sensitive_text, unit * 10000)
+        self.assertEqual(out, unit * 10000)
+        self.assertLess(dt, 1.0)
+
+  def test_quoted_value_after_windows_path_key_is_redacted(self):
+    from analytics.trajectory_extractor import scrub_sensitive_data
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    cases = (
+        (r'C:\Temp\token="hunter 2" next', r'C:\Temp\token="[REDACTED]" next'),
+        (r"C:\Temp\token='hunter 2' next", r"C:\Temp\token='[REDACTED]' next"),
+        (r'C:\Temp\token: "a\"b, c"; x', r'C:\Temp\token: "[REDACTED]"; x'),
+        (r'C:\Temp\token="it\'s 2" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="hunter 2', r'C:\Temp\token="[REDACTED]'),
+        # The quote closes the path, it does not open a value.
+        (r'"C:\Temp\token=" and "b"', r'"C:\Temp\token=" and "b"'),
+        (r'C:\temp\token_count="5"', r'C:\temp\token_count="5"'),
+        (r'C:\temp\token_count="a b"', r'C:\temp\token_count="[REDACTED]"'),
+        (r'C:\temp\token_count="null"', r'C:\temp\token_count="[REDACTED]"'),
+        (r"C:\temp\token_count='true'", r"C:\temp\token_count='[REDACTED]'"),
+        (r"C:\temp\token_count=true", r"C:\temp\token_count=true"),
+        (r'C:\Temp\token="" next', r'C:\Temp\token="" next'),
+        ('"C:\\\\Temp\\\\token="', '"C:\\\\Temp\\\\token="'),
+        (r"'C:\Temp\token=' and 'b'", r"'C:\Temp\token=' and 'b'"),
+        # The second key is part of the first value.
+        (
+            r'C:\Temp\token="a C:\Temp\token=b c" next',
+            r'C:\Temp\token="[REDACTED]" next',
+        ),
+        # A quote after an escaped backslash closes the value.
+        (r"C:\Temp\token='a b\\' next", r"C:\Temp\token='[REDACTED]\\' next"),
+        (r"C:\Temp\token='a\\' x='b'", r"C:\Temp\token='[REDACTED]\\' x='b'"),
+        (r"C:\\\token='a\\' x='b'", r"C:\\\token='[REDACTED]\\' x='b'"),
+        (r"C:\Temp\token='a\\\' b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r'C:\Temp\token="a b\\" x="c"', r'C:\Temp\token="[REDACTED]\\" x="c"'),
+        # The quotes have more backslashes than the key.
+        (r"C:\Temp\token=\'a b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token=\"a b\" x", r"C:\Temp\token=\"[REDACTED]\" x"),
+        (r'C:\Temp\token="a\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="a\\u0022b c" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token=\'a\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r"C:\Temp\token='au0022b c' x", r"C:\Temp\token='[REDACTED]' x"),
+        # A quote before an escape does not open a value.
+        (r'"C:\Temp\token="\nx: "ok"', r'"C:\Temp\token="\nx: "ok"'),
+        (r'"C:\Temp\token="\u0022 x: "ok"', r'"C:\Temp\token="\u0022 x: "ok"'),
+        *(
+            (rf'"C:\Temp\token="{end}x: "ok"', rf'"C:\Temp\token="{end}x: "ok"')
+            for end in (",", ";", ")", "}", "]", r"\t", r"\r")
+        ),
+        (r'C:\Temp\token="\"q s" x', r'C:\Temp\token="\"q s" x'),
+        (r"C:\Temp\token=\'a\\\\'b c\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        # An escaped backslash before the same letters does.
+        (r'C:\Temp\token="\\nas\a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\\temp\a b' x", r"C:\Temp\token='[REDACTED]' x"),
+        (r"C:\Temp\token=\'\\\\ra b\' x", r"C:\Temp\token=\'[REDACTED]\' x"),
+        (r'C:\Temp\token="\\\"a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r'C:\Temp\token="\\u0022a b" x', r'C:\Temp\token="[REDACTED]" x'),
+        (r"C:\Temp\token='\nas a' x", r"C:\Temp\token='\nas a' x"),
+        # A single quote with as many backslashes ends the value. One with fewer
+        # may end the string around it, so the value stays.
+        (r"C:\Temp\token='it's 2' x", r"C:\Temp\token='[REDACTED]'s 2' x"),
+        (r"C:\Temp\token=\'it's 2\' x", r"C:\Temp\token=\'it's 2\' x"),
+        # Not masked in part: the double quote may end a JSON string.
+        (r"""C:\Temp\token='a"b c'""", r"""C:\Temp\token='a"b c'"""),
+        (r"C:\Temp\token='a\'b c", r"C:\Temp\token='a\'b c"),
+    )
+    end = "C:\\Temp\\token="
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+        self.assertEqual(scrub_sensitive_data([raw]), [expected])
+        # The same value inside JSON text, up to three levels deep.
+        want: Any = {"p": expected, end: 1}
+        for quotes in itertools.product((r"\"", r"\u0022"), repeat=3):
+          nested: Any = {"p": raw, end: 1}
+          for depth, quote in enumerate(quotes):
+            text = json.dumps(nested).replace(r"\"", quote)
+            out: Any = scrub_sensitive_text(text)
+            for _ in range(depth):
+              out = json.loads(out)["w"]
+            self.assertEqual(json.loads(out), want)
+            nested = {"w": text}
+
+    # Both spellings of a quote in one JSON string.
+    for raw, expected in (
+        (
+            r'{"p": "C:\\Temp\\token=\u0022a\\\"b c\u0022", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\u0022[REDACTED]\u0022", "q": "x"}',
+        ),
+        (
+            r'{"p": "C:\\Temp\\token=\"a b\\\\\u0022 x=c", "q": "x"}',
+            r'{"p": "C:\\Temp\\token=\"[REDACTED]\\\\\u0022 x=c", "q": "x"}',
+        ),
+        (
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"a b\\\\\u0022, \"q\": 1}"}',
+            r'{"w": "{\"p\": \"C:\\\\Temp\\\\token=\\\"[REDACTED]\\\\\u0022, \"q\": 1}"}',
+        ),
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(scrub_sensitive_text(raw), expected)
+
+    # A trailing backslash does not carry the value past its JSON string.
+    row = {"p": 'C:\\Temp\\token="hunter 2\\', "q": "x"}
+    out = json.loads(scrub_sensitive_text(json.dumps(row)))
+    self.assertNotIn("hunter", out["p"])
+    self.assertEqual(out["q"], "x")
+
+    # Values that stay open, each with another number of backslashes.
+    openers = ["\\token=" + "\\" * n + "'a " for n in range(600)]
+    units = ('\\token="a" ', '\\token="', '\\token=\\"', "\\token='a ")
+    for text in (
+        *(unit * 5000 for unit in units),
+        "".join(openers[250:0:-1]) + "'" * 100_000,
+        "".join(openers[300:]) + "x" * 250_000,
+        openers[0] + "\\" * 50_000,
+    ):
+      with self.subTest(linear=text[:12], tail=text[-1]):
+        _, dt = _timed_scrub_median_sec(scrub_sensitive_text, text)
+        self.assertLess(dt, 1.0)
+
+  def test_diagnostic_key_after_written_out_escape_is_kept(self):
+    from analytics.trajectory_extractor import scrub_sensitive_text
+
+    keys = ("error", "status", "type", "provider")
+    for key in (*(f"credential_{k}" for k in keys), "credentialError"):
+      for esc in (r"\n", r"\t", r"\r"):
+        for value in ("invalid_grant", r"\"not found\""):
+          raw = f'{{"log": "boom{esc}{key}: {value}"}}'
+          with self.subTest(raw=raw):
+            self.assertEqual(scrub_sensitive_text(raw), raw)
+        # A secret in the value is still redacted.
+        raw = f"boom{esc}{key}: token=hunter2"
+        with self.subTest(raw=raw):
+          self.assertNotIn("hunter2", scrub_sensitive_text(raw))
 
 
 if __name__ == "__main__":

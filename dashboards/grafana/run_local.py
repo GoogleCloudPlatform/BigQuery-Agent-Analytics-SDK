@@ -61,6 +61,8 @@ import urllib.request
 # Grafana pin and reintroduce the same failure.
 GRAFANA_VERSION = "12.3.0"
 PLUGIN_ID = "grafana-bigquery-datasource"
+# When this pin moves, recheck the Grafana range in the listing README and
+# in dashboards/grafana/README.md against the plugin's grafanaDependency.
 PLUGIN_VERSION = "3.3.1"
 DASHBOARD_UID = "bqaa-dashboard"
 DATASOURCE_UID = "bqaa-bigquery"

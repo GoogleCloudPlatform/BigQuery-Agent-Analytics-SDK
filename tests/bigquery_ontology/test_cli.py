@@ -35,6 +35,7 @@ import textwrap
 import threading
 import types
 
+import click
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -2727,6 +2728,30 @@ def test_import_dataplex_glossary_bad_project_or_location_is_usage_error(
   assert result.stderr.startswith(
       "<cli>:0:0: cli-usage \u2014 Invalid glossary resource name"
   )
+
+
+def test_import_dataplex_glossary_help_explains_link_option_validation():
+  result = _RUNNER.invoke(
+      app,
+      ["import-dataplex-glossary", "--help"],
+      env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"},
+      terminal_width=200,
+  )
+
+  assert result.exit_code == 0
+  help_text = " ".join(click.unstyle(result.output).replace("│", " ").split())
+  lookup_scope = (
+      "Affects only lookups made with --include-links or "
+      "--include-definitions."
+  )
+  assert (
+      f"{lookup_scope} On every run, the limit must be a positive integer "
+      "or the import exits with code 2."
+  ) in help_text
+  assert (
+      f"{lookup_scope} On every run, each location must be a lowercase "
+      "location ID or the import exits with code 2."
+  ) in help_text
 
 
 def test_root_help_lists_import_dataplex_glossary():

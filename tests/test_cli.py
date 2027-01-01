@@ -824,6 +824,254 @@ class TestEvaluate:
     assert "metric=context_cache_hit_rate" in captured.err
     assert "cache_state=cold_start" in captured.err
 
+  @staticmethod
+  def _unscored_judge_report(scores, feedback="No score in the reply."):
+    return EvaluationReport(
+        dataset="test",
+        evaluator_name="correctness_judge",
+        total_sessions=1,
+        passed_sessions=0,
+        failed_sessions=1,
+        created_at=_NOW,
+        session_scores=[
+            SessionScore(
+                session_id="bad",
+                scores=scores,
+                passed=False,
+                details={},
+                llm_feedback=feedback,
+            ),
+        ],
+    )
+
+  @pytest.mark.parametrize(
+      "threshold_args, threshold_text",
+      [([], "threshold=0.5"), (["--threshold=0"], "threshold=0")],
+  )
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_evaluate_exit_code_names_an_unscored_judge_criterion(
+      self, mock_build, threshold_args, threshold_text
+  ):
+    """A judge criterion with no score gets its own ``unscored`` FAIL line.
+
+    Without it, the session only gets the bare safety-net line, which
+    names neither the criterion nor why it failed.
+    """
+    client = MagicMock()
+    client.evaluate.return_value = self._unscored_judge_report({})
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            "--criterion=correctness",
+            "--exit-code",
+            *threshold_args,
+        ],
+    )
+    assert result.exit_code == 1
+    combined = (result.stderr or "") + (result.output or "")
+    assert (
+        f"  FAIL session=bad metric=correctness unscored {threshold_text}"
+        ' feedback="No score in the reply."'
+    ) in combined
+    assert "no per-metric detail available" not in combined
+
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_evaluate_exit_code_scored_judge_criterion_is_not_unscored(
+      self, mock_build
+  ):
+    client = MagicMock()
+    client.evaluate.return_value = self._unscored_judge_report(
+        {"correctness": 0.2}, feedback="Wrong answer."
+    )
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            "--criterion=correctness",
+            "--exit-code",
+        ],
+    )
+    assert result.exit_code == 1
+    combined = (result.stderr or "") + (result.output or "")
+    assert "FAIL session=bad metric=correctness score=0.2" in combined
+    assert "unscored" not in combined
+
+  def test_emit_evaluate_failures_names_each_unscored_criterion(self, capsys):
+    report = self._unscored_judge_report(
+        {"correctness": 0.2, "helpfulness": 0.9}, feedback=None
+    )
+
+    _emit_evaluate_failures(
+        report,
+        judge_thresholds={
+            "correctness": 0.5,
+            "helpfulness": 0.5,
+            "safety": 0.7,
+        },
+    )
+
+    fail_lines = self._fail_lines(capsys.readouterr().err)
+    # helpfulness scored 0.9 against 0.5, so it passed and gets no line.
+    assert fail_lines == [
+        "  FAIL session=bad metric=correctness score=0.2 threshold=0.5",
+        "  FAIL session=bad metric=safety unscored threshold=0.7",
+    ]
+
+  def test_emit_evaluate_failures_unjudged_session_keeps_the_fallback(
+      self, capsys
+  ):
+    report = self._unscored_judge_report({}, feedback=None)
+    report.session_scores[0].details = {"evaluation_error": "trace failed"}
+
+    _emit_evaluate_failures(report, judge_thresholds={"correctness": 0.5})
+
+    err = capsys.readouterr().err
+    assert "  FAIL session=bad (no per-metric detail available)" in err
+    assert "unscored" not in err
+
+  def test_emit_evaluate_failures_reads_recorded_unscored_criteria(
+      self, capsys
+  ):
+    report = self._unscored_judge_report({"correctness": 0.9}, feedback=None)
+    report.session_scores[0].details = {"unscored_criteria": ["helpfulness"]}
+
+    _emit_evaluate_failures(report)
+    assert self._fail_lines(capsys.readouterr().err) == [
+        # Without the judge's thresholds, 0.9 still reads as a possible
+        # failure, as it does for any metric with no threshold.
+        "  FAIL session=bad metric=correctness score=0.9",
+        "  FAIL session=bad metric=helpfulness unscored",
+    ]
+
+    _emit_evaluate_failures(
+        report, judge_thresholds={"correctness": 0.5, "helpfulness": 0.7}
+    )
+    assert self._fail_lines(capsys.readouterr().err) == [
+        "  FAIL session=bad metric=helpfulness unscored threshold=0.7",
+    ]
+
+  @staticmethod
+  def _fail_lines(err):
+    return [line for line in err.splitlines() if "FAIL" in line]
+
+  @pytest.mark.parametrize(
+      "scores, thresholds, expected",
+      [
+          # A passing criterion at, or above, its threshold gets no line.
+          (
+              {"correctness": 0.0, "helpfulness": 0.2},
+              {"correctness": 0.0, "helpfulness": 0.5},
+              ["  FAIL session=bad metric=helpfulness score=0.2 threshold=0.5"],
+          ),
+          (
+              {"correctness": 0.5, "helpfulness": 0.49},
+              {"correctness": 0.5, "helpfulness": 0.5},
+              [
+                  "  FAIL session=bad metric=helpfulness score=0.49"
+                  " threshold=0.5"
+              ],
+          ),
+          # A criterion the judge doesn't know keeps the old 1.0 rule.
+          (
+              {"correctness": 0.2, "extra": 0.9},
+              {"correctness": 0.5},
+              [
+                  "  FAIL session=bad metric=correctness score=0.2"
+                  " threshold=0.5",
+                  "  FAIL session=bad metric=extra score=0.9",
+              ],
+          ),
+          # A threshold that isn't a finite number isn't used.
+          (
+              {"correctness": 0.9},
+              {"correctness": float("nan")},
+              ["  FAIL session=bad metric=correctness score=0.9"],
+          ),
+          (
+              {"correctness": 0.9},
+              {"correctness": True},
+              ["  FAIL session=bad metric=correctness score=0.9"],
+          ),
+      ],
+      ids=["zero-threshold", "boundary", "unknown-metric", "nan", "bool"],
+  )
+  def test_emit_evaluate_failures_checks_scored_judge_criteria_against_thresholds(
+      self, capsys, scores, thresholds, expected
+  ):
+    report = self._unscored_judge_report(scores, feedback=None)
+
+    _emit_evaluate_failures(report, judge_thresholds=thresholds)
+
+    assert self._fail_lines(capsys.readouterr().err) == expected
+
+  @pytest.mark.parametrize(
+      "threshold",
+      [float("nan"), float("inf"), True],
+      ids=["nan", "inf", "bool"],
+  )
+  def test_emit_evaluate_failures_unscored_line_skips_an_unusable_threshold(
+      self, capsys, threshold
+  ):
+    report = self._unscored_judge_report({}, feedback=None)
+
+    _emit_evaluate_failures(report, judge_thresholds={"correctness": threshold})
+
+    assert self._fail_lines(capsys.readouterr().err) == [
+        "  FAIL session=bad metric=correctness unscored",
+    ]
+
+  def test_emit_evaluate_failures_unscored_only_session_has_no_fallback(
+      self, capsys
+  ):
+    report = self._unscored_judge_report({}, feedback="No score.")
+
+    _emit_evaluate_failures(report, judge_thresholds={"correctness": 0.5})
+
+    assert capsys.readouterr().err.splitlines() == [
+        "",
+        "--exit-code: 1 session(s) failed (of 1 evaluated)",
+        "  FAIL session=bad metric=correctness unscored threshold=0.5"
+        ' feedback="No score."',
+    ]
+
+  def test_emit_evaluate_failures_recorded_unscored_names_are_deduplicated(
+      self, capsys
+  ):
+    report = self._unscored_judge_report({}, feedback=None)
+    report.session_scores[0].details = {
+        "unscored_criteria": ["helpfulness", "correctness", "helpfulness"],
+        "evaluation_error": None,
+    }
+
+    _emit_evaluate_failures(report)
+
+    assert self._fail_lines(capsys.readouterr().err) == [
+        "  FAIL session=bad metric=helpfulness unscored",
+        "  FAIL session=bad metric=correctness unscored",
+    ]
+
+  def test_emit_evaluate_failures_without_judge_keeps_the_fallback(
+      self, capsys
+  ):
+    report = self._unscored_judge_report({}, feedback=None)
+
+    _emit_evaluate_failures(report)
+
+    err = capsys.readouterr().err
+    assert "  FAIL session=bad (no per-metric detail available)" in err
+    assert "unscored" not in err
+
   @patch("bigquery_agent_analytics.cli._build_client")
   def test_evaluate_exit_code_on_pass(self, mock_build):
     client = MagicMock()
@@ -1173,6 +1421,52 @@ class TestAllEvaluators:
         ],
     )
     assert result.exit_code == 0
+
+  @pytest.mark.parametrize("value", ["-1", "1.1", "7", "nan", "inf", "-inf"])
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_llm_judge_rejects_invalid_threshold(self, mock_build, value):
+    """A threshold outside 0-1 must not decide the --exit-code gate."""
+    client = MagicMock()
+    client.evaluate.return_value = _mock_report(10, 10)
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            f"--threshold={value}",
+            "--exit-code",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "Error: --threshold must be a finite value in [0.0, 1.0]" in (
+        result.output
+    )
+    mock_build.assert_not_called()
+
+  @pytest.mark.parametrize("value", ["0.0", "1.0"])
+  @patch("bigquery_agent_analytics.cli._build_client")
+  def test_llm_judge_accepts_boundary_thresholds(self, mock_build, value):
+    client = MagicMock()
+    client.evaluate.return_value = _mock_report(10, 10)
+    mock_build.return_value = client
+
+    result = runner.invoke(
+        app,
+        [
+            "evaluate",
+            "--project-id=proj",
+            "--dataset-id=ds",
+            "--evaluator=llm-judge",
+            f"--threshold={value}",
+        ],
+    )
+    assert result.exit_code == 0
+    judge = client.evaluate.call_args.kwargs["evaluator"]
+    assert [c.threshold for c in judge._criteria] == [float(value)]
 
 
 # ------------------------------------------------------------------ #

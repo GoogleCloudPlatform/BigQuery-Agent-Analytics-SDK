@@ -16,12 +16,14 @@
 
 from datetime import datetime
 from datetime import timezone
+import enum
 import io
 import json
 import sys
 
 import pytest
 
+from bigquery_agent_analytics.eval_suite import EvalCategory
 from bigquery_agent_analytics.evaluators import EvaluationReport
 from bigquery_agent_analytics.formatter import format_output
 from bigquery_agent_analytics.trace import Span
@@ -145,6 +147,105 @@ class TestFormatTable:
     assert "b" in lines[0]
     # Second data row should show value for "b"
     assert "3" in lines[3]
+
+  def test_header_longer_than_value_cap_keeps_columns_aligned(self):
+    long_key = "average_latency_ms_for_successful_tool_calls"  # 44 chars
+    data = [{long_key: 12.5, "agent": "planner"}]
+    lines = format_output(data, "table").split("\n")
+    header, separator, row = lines
+    assert header.startswith(long_key + "  ")
+    assert len(header) == len(separator) == len(row)
+    assert header.index("agent") == row.index("planner")
+
+  def test_long_value_under_a_long_header_is_cut_to_the_header_width(self):
+    long_key = "average_latency_ms_for_successful_tool_calls"  # 44 chars
+    lines = format_output([{long_key: "x" * 60}], "table").split("\n")
+    assert lines[0] == long_key
+    assert lines[1] == "-" * len(long_key)
+    assert lines[2] == "x" * len(long_key)
+
+  def test_long_values_are_still_cut_at_40_characters(self):
+    lines = format_output([{"v": "x" * 60}], "table").split("\n")
+    assert lines[2] == "x" * 40
+
+  def test_line_breaks_in_a_value_stay_on_its_row(self):
+    data = [
+        {"error": "line one\nline two", "tool": "search"},
+        {"error": "tab\there\r\nend", "tool": "fetch"},
+    ]
+    lines = format_output(data, "table").split("\n")
+    assert len(lines) == 4  # header + separator + 2 rows
+    assert lines[2].startswith("line one line two")
+    assert lines[3].startswith("tab here  end")
+    assert lines[0].index("tool") == lines[2].index("search")
+    assert lines[0].index("tool") == lines[3].index("fetch")
+
+  def test_line_breaks_in_a_flat_dict_value_stay_on_its_line(self):
+    out = format_output({"error": "line one\nline two", "n": 1}, "table")
+    assert out.split("\n") == ["error  line one line two", "n      1"]
+
+  @pytest.mark.parametrize(
+      "brk",
+      ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+  )
+  def test_other_line_breaks_in_a_value_stay_on_its_row(self, brk):
+    data = [{"error": f"one{brk}two", "tool": "search"}]
+    lines = format_output(data, "table").splitlines()
+    assert len(lines) == 3  # header + separator + 1 row
+    assert lines[2].startswith("one two")
+    assert lines[0].index("tool") == lines[2].index("search")
+    flat = format_output({"error": f"one{brk}two"}, "table")
+    assert flat.splitlines() == ["error  one two"]
+
+  def test_line_breaks_in_keys_stay_on_the_header_line(self):
+    lines = format_output([{"a\nb": 1, "c": 2}], "table").split("\n")
+    assert len(lines) == 3
+    assert lines[0] == "a b  c"
+    assert lines[2].index("2") == lines[0].index("c")
+    flat = format_output({"a\nb": 1, "c": 2}, "table")
+    assert flat.split("\n") == ["a b  1", "c    2"]
+
+  def test_keys_with_the_same_label_keep_their_own_columns(self):
+    # "a\nb" and "a b" both display as "a b"; each column keeps its own
+    # values even when the keys come in a different order in a later row.
+    rows = [{"a\nb": 1, "a b": 2}, {"a b": 3, "a\nb": 4}]
+    lines = format_output(rows, "table").split("\n")
+    assert lines[0] == "a b  a b"
+    assert lines[2].split() == ["1", "2"]
+    assert lines[3].split() == ["4", "3"]
+
+  def test_line_breaks_in_scalar_list_items_stay_on_one_line(self):
+    out = format_output(["one\ntwo", "three\u2028four"], "table")
+    assert out.splitlines() == ["one two", "three four"]
+
+  def test_str_enum_key_header_shows_its_value(self):
+    lines = format_output([{EvalCategory.CAPABILITY: 3}], "table").split("\n")
+    assert lines[0] == "capability"
+
+  def test_str_enum_key_in_a_flat_dict_shows_its_value(self):
+    # Same label as the list-of-dicts header above.
+    out = format_output({EvalCategory.CAPABILITY: 3, "x": 1}, "table")
+    assert out.split("\n") == ["capability  3", "x           1"]
+
+  def test_str_enum_key_with_a_line_break_in_a_flat_dict(self):
+    class Label(str, enum.Enum):
+      TWO_LINES = "a\nb"
+
+    assert format_output({Label.TWO_LINES: 1}, "table") == "a b  1"
+
+  def test_plain_enum_key_in_a_flat_dict_keeps_its_name(self):
+    class Kind(enum.Enum):
+      TOOL = "tool"
+
+    assert format_output({Kind.TOOL: 1}, "table") == "Kind.TOOL  1"
+
+  def test_non_string_keys_in_a_flat_dict(self):
+    out = format_output({1: 2, None: 3}, "table")
+    assert out.split("\n") == ["1     2", "None  3"]
+
+  def test_non_string_keys_in_a_list_of_dicts(self):
+    lines = format_output([{1: 2}], "table").split("\n")
+    assert lines == ["1", "-", "2"]
 
   def test_empty_list(self):
     out = format_output([], "table")

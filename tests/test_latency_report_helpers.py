@@ -37,6 +37,7 @@ try:
   from latency_report import _build_json_output  # noqa: E402
   from latency_report import _extract_text
   from latency_report import _span_label
+  from latency_report import _write_md_report
   from latency_report import format_ms
   from latency_report import render_summary_table
   from latency_report import render_timing_tree
@@ -321,6 +322,26 @@ class TestBuildJsonOutput:
     assert "agent_a" in result["per_agent"]
     assert "agent_b" in result["per_agent"]
 
+  def test_zero_latency_counts_but_missing_latency_does_not(self):
+    traces = [
+        _FakeTrace(
+            [_FakeSpan("TOOL_COMPLETED", {}, agent="worker", latency_ms=ms)],
+            total_latency_ms=ms,
+            session_id=f"s{i}",
+        )
+        for i, ms in enumerate((0, 0, 90, None))
+    ]
+    result = _build_json_output(traces)
+    assert result["summary"] == {
+        "sessions": 4,
+        "avg_ms": 30,
+        "p50_ms": 0,
+        "p95_ms": 90,
+        "min_ms": 0,
+        "max_ms": 90,
+    }
+    assert result["per_agent"]["worker"] == {"count": 3, "avg_ms": 30}
+
   def test_colliding_session_ids_retain_identity_and_scope(self):
     identity_a = TraceIdentity(
         session_id="shared", user_id="alice", root_agent_name="root"
@@ -396,6 +417,56 @@ class TestRenderSummaryTable:
     assert "Summary" in result
     assert "Avg" in result
     assert "P50" in result
+    assert "Sessions with measured latency" not in result
+
+  def test_partial_session_latency_coverage(self, tmp_path, monkeypatch):
+    traces = [
+        _FakeTrace([], total_latency_ms=ms, session_id=f"s{i}")
+        for i, ms in enumerate((0.0, None, 80.0))
+    ]
+    result = render_summary_table(traces)
+    assert "Sessions: 3" in result
+    assert "Sessions with measured latency: 2" in result
+    assert "Avg:  40ms" in result
+    assert "Min:  0ms" in result
+    assert "P95:  80ms" in result
+
+    monkeypatch.setattr("latency_report._script_dir", str(tmp_path))
+    report = _write_md_report(traces, "project", "dataset", "table", "US")
+    with open(report, encoding="utf-8") as f:
+      assert result in f.read()
+
+  def test_zero_latency_is_reported(self):
+    trace = _FakeTrace(
+        [
+            _FakeSpan("AGENT_STARTING", {}, agent="worker", latency_ms=None),
+            _FakeSpan("TOOL_COMPLETED", {}, agent="worker", latency_ms=0.0),
+        ],
+        total_latency_ms=0.0,
+    )
+    result = render_summary_table([trace, _FakeTrace([], session_id="s2")])
+    assert "Sessions with measured latency: 1" in result
+    assert "Avg:  0ms" in result
+    assert "worker" in result and "0ms  (n=1)" in result
+
+  def test_agent_latencies_without_session_totals(self):
+    traces = [
+        _FakeTrace(
+            [_FakeSpan("TOOL_COMPLETED", {}, agent="worker", latency_ms=ms)],
+            total_latency_ms=None,
+            session_id=f"s{i}",
+        )
+        for i, ms in enumerate((0.0, 80.0, None))
+    ]
+    result = render_summary_table(traces)
+    assert "Sessions: 3" in result
+    assert "worker" in result and "40ms  (n=2)" in result
+    assert "No session latency data" in result
+    for label in ("Avg:", "P50:", "P95:", "Min:", "Max:"):
+      assert label not in result
+    output = _build_json_output(traces)
+    assert output["summary"] == {"sessions": 3}
+    assert output["per_agent"]["worker"] == {"count": 2, "avg_ms": 40}
 
   def test_no_latency_data(self):
     t1 = _FakeTrace([], total_latency_ms=None, session_id="s1")

@@ -22,7 +22,7 @@ import logging
 import math
 import numbers
 import re
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 import warnings
 
 from ._ci_log import escape_log_text
@@ -121,6 +121,36 @@ class _JudgeCriterion:
   threshold: float = 0.5
 
 
+def _empty_reply_reason(response) -> str:
+  """Why a Gemini API reply has no text: block or finish reason.
+
+  With no candidates at all, the prompt itself was usually blocked;
+  otherwise the finish reason says why the reply stopped (for example
+  ``MAX_TOKENS`` when thinking used up the output cap).
+  """
+  candidates = getattr(response, "candidates", None)
+  if not candidates:
+    block_reason = getattr(
+        getattr(response, "prompt_feedback", None), "block_reason", None
+    )
+    if block_reason is not None:
+      return f"block_reason={block_reason}"
+  try:
+    finish_reason = candidates[0].finish_reason
+  except (AttributeError, IndexError, TypeError):
+    finish_reason = None
+  return f"finish_reason={finish_reason}"
+
+
+class _FailedCallScore(float):
+  """The 0.0 that ``LLMAsJudge._judge_criterion`` returns when the call raises.
+
+  It fails the criterion at any threshold. A float subclass keeps the
+  method's two-value ``(score, feedback)`` result, which existing
+  wrappers of the method return.
+  """
+
+
 class LLMAsJudge:
   """Legacy criterion-based evaluator using the Gemini API per session.
 
@@ -135,11 +165,30 @@ class LLMAsJudge:
   def __init__(
       self,
       name: str = "llm_judge",
-      criteria: Optional[list[_JudgeCriterion]] = None,
+      criteria: Optional[Iterable[_JudgeCriterion]] = None,
       model: Optional[str] = None,
   ) -> None:
+    """Creates a judge.
+
+    Args:
+        name: Evaluator name.
+        criteria: Criteria to judge. Each needs a different name. The
+            judge keeps its own copy.
+        model: LLM model to use for judging.
+
+    Raises:
+        ValueError: If two criteria have the same name.
+    """
+    # Copy so a generator is read only once and later changes to the
+    # caller's list (or add_criterion here) don't reach the other side.
+    criteria_list = list(criteria) if criteria is not None else []
+    seen: set[str] = set()
+    for criterion in criteria_list:
+      if criterion.name in seen:
+        raise ValueError(f"Duplicate criterion name {criterion.name!r}.")
+      seen.add(criterion.name)
     self.name = name
-    self._criteria: list[_JudgeCriterion] = criteria or []
+    self._criteria: list[_JudgeCriterion] = criteria_list
     self.model = model or DEFAULT_ENDPOINT
 
   @property
@@ -160,22 +209,37 @@ class LLMAsJudge:
   ) -> LLMAsJudge:
     """Adds a custom evaluation criterion.
 
+    The judge's reply should give the score under ``score_key`` as a
+    number from 0 to 10. It is divided by 10 before it is compared with
+    ``threshold``, so a threshold of 0.7 needs a score of at least 7.
+
     Args:
-        name: Criterion name.
+        name: Criterion name. It must differ from the names of the
+            criteria already added, since scores are reported by name.
         prompt_template: Prompt with {trace_text} and
             {final_response} placeholders.
-        score_key: JSON key in LLM response containing score.
+        score_key: JSON key in LLM response containing the score
+            (0-10 scale).
         threshold: Pass/fail threshold (0-1 scale).
 
     Returns:
         Self for chaining.
+
+    Raises:
+        ValueError: If threshold is not a finite number in [0.0, 1.0],
+            or a criterion with this name was already added.
     """
+    if any(c.name == name for c in self._criteria):
+      raise ValueError(f"Duplicate criterion name {name!r}.")
+    validated_threshold = PerformanceEvaluator._validated_threshold(
+        threshold, "threshold", unit_interval=True
+    )
     self._criteria.append(
         _JudgeCriterion(
             name=name,
             prompt_template=prompt_template,
             score_key=score_key,
-            threshold=threshold,
+            threshold=validated_threshold,
         )
     )
     return self
@@ -192,7 +256,12 @@ class LLMAsJudge:
         final_response: Final agent response.
 
     Returns:
-        SessionScore with LLM-judged scores.
+        SessionScore with LLM-judged scores. A criterion whose reply has
+        no usable score (empty, unreadable or out of range) is left out
+        of ``scores`` and fails the session at any threshold, as on the
+        BigQuery judge paths. A judge call that raises (an API error, a
+        timeout, or ``google-genai`` not installed) is recorded as a
+        failed ``0.0`` score, and also fails at any threshold.
     """
     scores: dict[str, float] = {}
     feedback_parts: list[str] = []
@@ -204,10 +273,14 @@ class LLMAsJudge:
           trace_text,
           final_response,
       )
-      scores[criterion.name] = score
       if feedback:
         feedback_parts.append(f"{criterion.name}: {feedback}")
-      if score < criterion.threshold:
+      if score is None:
+        passed = False
+        continue
+      call_failed = isinstance(score, _FailedCallScore)
+      scores[criterion.name] = 0.0 if call_failed else score
+      if call_failed or score < criterion.threshold:
         passed = False
 
     return SessionScore(
@@ -222,8 +295,16 @@ class LLMAsJudge:
       criterion: _JudgeCriterion,
       trace_text: str,
       final_response: str,
-  ) -> tuple[float, str]:
-    """Evaluates one criterion via LLM call."""
+  ) -> tuple[Optional[float], str]:
+    """Evaluates one criterion via LLM call.
+
+    Returns ``(score, feedback)``, the same two values as before, so code
+    that wraps this method keeps working. The score is ``None`` when the
+    reply has no usable score, so the caller can tell it apart from a
+    real 0. When the call itself raises, the score is a
+    ``_FailedCallScore`` of ``0.0``, so the criterion fails at any
+    threshold.
+    """
     prompt = criterion.prompt_template.format(
         trace_text=trace_text,
         final_response=final_response or "No response.",
@@ -243,30 +324,46 @@ class LLMAsJudge:
           ),
       )
 
-      text = response.text.strip()
+      text = (response.text or "").strip()
+      if not text:
+        reason = _empty_reply_reason(response)
+        logger.warning(
+            "LLM judge: the model returned no text (%s).",
+            escape_log_text(reason),
+        )
+        return None, f"The judge model returned no text ({reason})."
       result = _parse_json_from_text(text)
 
-      if result and criterion.score_key in result:
+      if isinstance(result, dict) and criterion.score_key in result:
+        invalid = "Invalid judge score: expected a number from 0 to 10"
         value = result[criterion.score_key]
         if isinstance(value, bool):
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
-        raw = float(value)
+          return None, invalid
+        try:
+          raw = float(value)
+        except (TypeError, ValueError, OverflowError) as e:
+          # A score that isn't a number is a bad reply, not a failed call:
+          # leave the criterion unscored. The error quotes the reply, so
+          # escape it for the CLI's stderr as below.
+          logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
+          return None, str(e)
         if not math.isfinite(raw) or not 0 <= raw <= 10:
-          return 0.0, "Invalid judge score: expected a number from 0 to 10"
-        score = raw / 10.0  # Normalize 1-10 to 0-1
+          return None, invalid
+        score = raw / 10.0  # Normalize 0-10 to 0-1
         justification = result.get("justification", "")
         return score, justification
 
-      return 0.0, text
+      return None, text
 
     except ImportError:
       logger.warning("google-genai not installed, skipping LLM judge.")
-      return 0.0, "google-genai not installed"
+      return _FailedCallScore(0.0), "google-genai not installed"
     except Exception as e:
       # The error can quote the judge's reply, and the CLI prints SDK
       # warnings to stderr, which a CI runner parses for commands.
-      logger.warning("LLM judge failed: %s", escape_log_text(str(e)))
-      return 0.0, str(e)
+      message = str(e) or type(e).__name__
+      logger.warning("LLM judge failed: %s", escape_log_text(message))
+      return _FailedCallScore(0.0), message
 
   # ---- Pre-built evaluators ---- #
 
@@ -379,6 +476,7 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT
@@ -576,13 +674,15 @@ session_traces AS (
   WHERE {where}
   GROUP BY session_id
   HAVING LENGTH(trace_text) > 10
+  ORDER BY MAX(timestamp) DESC, session_id
   LIMIT @trace_limit
 )
 SELECT
   session_id,
   trace_text,
   final_response,
-  ml_generate_text_llm_result AS evaluation
+  ml_generate_text_llm_result AS evaluation,
+  ml_generate_text_status AS gen_status
 FROM ML.GENERATE_TEXT(
   MODEL `{model}`,
   (
