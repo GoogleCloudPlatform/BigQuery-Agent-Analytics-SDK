@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterator, Sequence
 import csv
 from dataclasses import dataclass
@@ -67,23 +69,43 @@ _CLOSING = {
     "«": "»",
     "‹": "›",
 }
+# Quotes of one style, which can be mistaken for each other.
+_STYLE = {
+    quote: style
+    for style in ("'‘‚’", '"“”„', "`", "«»", "‹›")
+    for quote in style
+}
 # Text beside the opening and closing quotes of a complete string. A string
 # prefix such as r or fr can come before the opening quote.
-_BEFORE_OPENING = re.compile(
-    r"(?:^|[\s([{,:;=|<>+*/-])(?:[bfru]|[bf]r|r[bf])?$"
-)
+_PREFIX = r"(?:[bfru]|[bf]r|r[bf])?"
+_BEFORE_OPENING = re.compile(rf"(?:^|[\s([{{,:;=|<>+*/-]){_PREFIX}$")
 _AFTER_OPENING = re.compile(r"[^\s,.:;!?)\]}|=<>+*-]|\.[0-9]")
 _AFTER_CLOSING = re.compile(r"[\s,.:;!?)\]}|\"']|$")
 _QUOTED_FRACTION = re.compile(
     r"\.[0-9]+(?:,[0-9]{3})*(?:e[+-]?[0-9]+)?(?: ?(?:%|[^\W\d_]+))?"
 )
-# A word that can also be the prefix of the next string, as in r".75".
-_SHORT_WORD = re.compile(r"(?<!\w)[a-z]{1,2}$")
-# An apostrophe in a contraction or after a single letter, as in didn't or
-# O'Brien. Any other quote can delimit a string, as in r'total' or IN'total'.
+# A list such as ".75,100" starts with a fraction only after a space. In
+# key:".500,600", the quote can close a label.
+_BEFORE_LIST = re.compile(rf"(?:^|\s){_PREFIX}$")
+# A word that a string can follow, as in r".75", IN'total' or NUMERIC".75".
+_KEYWORDS = (
+    "all and any between case contains distinct else escape except from glob "
+    "having ilike intersect into like limit not over print qualify regexp "
+    "return rlike select set some then union using values when where with "
+    "yield bigdecimal bignumeric bytes date datetime decimal double float "
+    "float64 int64 integer interval json jsonb money numeric range real "
+    "string time timestamp timestamptz"
+)
+_STRING_WORD = rf"(?:[a-z]{{1,2}}|{_KEYWORDS.replace(' ', '|')})"
+_ENDS_STRING_WORD = re.compile(rf"(?<!\w){_STRING_WORD}$")
+# An operator shows that the text is code and not a label.
+_OPERATOR = re.compile(r"[=<>%|;*+]")
+# An apostrophe in prose, as in didn't or O'Brien. Any other quote can
+# delimit a string, as in IN's='.500' or L'key:'.500'.
 _APOSTROPHE = re.compile(
-    r"(?<=[^\W\d_])(?<!\b[befnrtux])(?<!\b[bft]r)(?<!\br[bft])['’]"
-    r"(?:(?<=\b\w.)(?=[^\W\d_])|(?=(?:[dmst]|ll|re|ve)\b))"
+    rf"(?<!\w)((?:(?!{_STRING_WORD}['’])[^\W\d_]+|i|he|it|we)"
+    r"(?=['’](?:[dmst]|ll|re|ve)(?:[\s.,;!?)\"”]|$))|"
+    r"o(?=['’][^\W\d_]{2,}(?:['’]s)?(?:[\s.,;!?)\"”]|$)))['’]"
 )
 # An apostrophe before a space cannot open a string, as in the users' files.
 _TRAILING_APOSTROPHE = re.compile(r"['’](?=\s)")
@@ -94,8 +116,6 @@ _JOINED = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9-]|_")
 _SEPARATE_AMOUNT = re.compile(
     rf"(?<![a-z0-9_])(?<![0-9][-/:])(?:{_AMOUNT.pattern})"
 )
-# A cell after other words that the next cell can continue, as in "Total €5".
-_AMOUNT_IN_PROSE = re.compile(r"\s\S*[0-9]\Z")
 _DATE_OR_TIME = re.compile(
     # A comma can precede a time or separate digits in a ratio (1,000:1).
     r"(?<![0-9.:/-])(?!(?<=,)[0-9]{3}[:/-])"
@@ -414,33 +434,50 @@ def _quote_readings(text: str) -> dict[int, tuple[str, ...]]:
   for cell in re.finditer(r"[^\n]+", text):
     pairs = []
     opened: list[int] = []
-    unclear: set[str] = set()
+    nested: Counter[str] = Counter()
+    # The pairs of each style that can be marks inside a longer string.
+    unclear: dict[str, set[int]] = defaultdict(set)
     for quote in _QUOTE.finditer(text, *cell.span()):
       end = quote.start()
+      style = _STYLE.get(quote[0], "")
       if opened and quote[0] in _CLOSING.get(text[opened[-1]], ""):
         pairs.append((opened.pop(), end))
+        nested[style] -= 1
       elif not opened and _TRAILING_APOSTROPHE.match(text, end):
-        unclear.update("'‘‚’")
+        unclear[style].add(-1)
       else:
         opened.append(end)
+        if nested[style]:
+          unclear[style].add(-1)
+        nested[style] += 1
     if opened or not all(_is_quoted(text, *pair) for pair in pairs):
       continue
     for start, end in pairs:
-      if text[end] in unclear:
-        continue
-      first, last = text[start + 1], text[end - 1]
-      if _QUOTED_FRACTION.fullmatch(text, start + 1, end):
-        readings[start] = (".",)
-      # A quote in "pipe 6", 'the users', or 'em can also be a mark inside
-      # a longer string, so a later quote might close that string instead.
-      if (
-          last.isnumeric()
-          or (text[end] in "'’" and last.isalnum())
-          or (text[start] == "'" and first.isalnum())
+      # A quote in "pipe 6", 'the users', or 'em can also be an inch mark or
+      # apostrophe, and the quotes around it can then pair differently.
+      style = _STYLE[text[end]]
+      if text[end - 1].isnumeric() or (
+          style == _STYLE["'"]
+          and (text[start + 1].isalnum() or text[end - 1].isalnum())
       ):
-        unclear.update(text[start] + _CLOSING[text[start]])
-      # A string prefix such as r or fr can also introduce a fraction.
-      elif _ends_label(last) and not _SHORT_WORD.search(text, end - 2, end):
+        unclear[style].add(start)
+    for start, end in pairs:
+      marks = unclear[_STYLE[text[end]]]
+      # Another pair of this style can shift the quotes, before or after it.
+      if not marks <= {start}:
+        continue
+      if _QUOTED_FRACTION.fullmatch(text, start + 1, end) and (
+          "," not in text[start:end]
+          or _BEFORE_LIST.search(text, max(0, start - 3), start)
+      ):
+        readings[start] = (".",)
+      # A string prefix or keyword can also introduce a fraction.
+      if (
+          not marks
+          and _ends_label(text[end - 1])
+          and not _OPERATOR.search(text, start, end)
+          and not _ENDS_STRING_WORD.search(text, max(0, end - 12), end)
+      ):
         readings[end] = ("",)
   return readings
 
@@ -498,7 +535,7 @@ def _amounts(
   and 500 when ``split`` is set. For .75,100 the group is 75,100, which
   is not evidence of 100. In a private CSV row, a newline separates cells.
   """
-  text = _APOSTROPHE.sub(" ", text)
+  text = _APOSTROPHE.sub(r"\1 ", text)
   if private:
     text = _DATE_OR_TIME.sub(" ", text)
   # Keep the field or cell after a range or identifier, as in row12,500.
@@ -551,7 +588,7 @@ def _amounts(
           for i, field in enumerate(parts):
             if "," not in field:
               # In .75,500,600 the 500 reads as 75,500, as it does in .75,500.
-              first = fraction and i == 0 and len(field) == 3
+              first = fraction and i == 0
               for number in _numbers(field):
                 yield number, f"{fraction},{field}" if first else group
             elif row:
@@ -583,22 +620,33 @@ def _has_spaced_header(text: str) -> bool:
   return bool(re.match(r"[^\r\n]*[^\S\r\n]", text))
 
 
+def _splits_amount(cell: str) -> bool:
+  """Whether the next cell can continue an amount, as in Total €5 or Rs.5."""
+  # A bare number such as 101 or - 101 can be a field of its own.
+  cell = cell.strip().lstrip("- ")
+  before = cell.rstrip(string.digits)
+  return before != cell and (
+      bool(re.search(r"\s|[^\W\d_]\.$", before))
+      or any(unicodedata.category(char) == "Sc" for char in before)
+  )
+
+
 def _join_prose(row: list[str]) -> list[str]:
   """Rejoin an amount in prose, as in "Total €5,000" below Paris, France."""
-  cells = row[:1]
-  for cell in row[1:]:
-    if re.match(r"000(?![0-9A-Za-z_])", cell) and _AMOUNT_IN_PROSE.search(
-        cells[-1]
-    ):
-      cells[-1] += f",{cell}"
+  cells: list[list[str]] = []
+  joining = False
+  for cell in row:
+    if joining and re.match(r"000(?![0-9A-Za-z_])", cell):
+      cells[-1].append(cell)
     else:
-      cells.append(cell)
-  return cells
+      cells.append([cell])
+    joining = (joining and cell == "000") or _splits_amount(cell)
+  return [",".join(parts) for parts in cells]
 
 
 def _csv_rows(text: str) -> list[list[str]]:
   """Return the cells of each row when the header identifies columns."""
-  text = text.removeprefix("\ufeff")
+  text = text.lstrip("\ufeff")
   if not re.search(r"[\r\n]", text) or "," not in text:
     return []
   spaced = _has_spaced_header(text)
@@ -611,8 +659,11 @@ def _csv_rows(text: str) -> list[list[str]]:
     table = []
     for row in rows:
       cells = _join_prose(row) if spaced else row
-      # Keep an irregular row together if the header cannot separate it.
-      if len(header) not in (len(row), len(cells)):
+      if 1 < len(cells) < len(header) <= len(row):
+        # Some of the joined cells are fields, as in Order 101,000,ok.
+        cells = row
+      elif len(cells) != len(header):
+        # Keep the row together if the header cannot separate it.
         cells = [",".join(row)]
       table.append([_normalized_quote(cell).casefold() for cell in cells])
     return table
@@ -636,14 +687,16 @@ def _add_amounts(
     amounts: dict[Decimal | str, set[str]],
 ) -> None:
   """Add the private amounts in each CSV cell, or in the complete text."""
-  text = text.removeprefix("\ufeff")
+  text = text.lstrip("\ufeff")
   rows = _csv_rows(text)
   spaced = _has_spaced_header(text)
   if spaced or not rows:
     # "Paris, France" can be a header or prose, so read a row like
     # 101,500 below it as one amount and as two fields.
     names = re.split(r"[\r\n]", text)[0].split(",")
-    split = len(names) > 1 and all(n.strip().isidentifier() for n in names)
+    split = bool(rows) or (
+        len(names) > 1 and all(n.strip().isidentifier() for n in names)
+    )
     for value, group in _amounts(
         _normalized_quote(text).casefold(), private=True, split=split
     ):

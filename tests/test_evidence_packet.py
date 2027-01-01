@@ -13,6 +13,7 @@
 # limitations under the License.
 """Offline tests for portable failure evidence."""
 
+import csv
 import dataclasses
 import decimal
 import json
@@ -767,7 +768,7 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("Quote ‘a:' key:'.500’ ok", "Observed 500"),
         # A leading apostrophe or a cut string can shift the pairs.
         ("Paid $500", "In the '80s, x=':key:'.500' wide"),
-        ("Paid $500", "In the ‘80s, x=’:key:’.500’ wide"),
+        ("Paid $500", "In the ‘80s, x=’:key:‘.500’ wide"),
         ("Paid $500", """c LIKE ' "%' AND x=":key:".500,6" wide"""),
         ("Paid $500", 'key:".500,6" wide'),
         ("0.75", """c LIKE ' "%' AND x>r".75 "/2 OR d LIKE 'x"'"""),
@@ -795,6 +796,91 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ("75 mm", "Compare ‘a’ and ‘.75’"),
         ("“pipe 6” and “label”.500", "Expected 0.5"),
         ("‘the users’ total: ‘.500’", "Observed 500"),
+        # An unclear pair can come later, enclose this one, or use another
+        # quote of the same style.
+        *(
+            row
+            for text in (
+                '{"msg": "key:\\".500\\", size=\\"6\\""}',
+                'key:".500", size="6"',
+                "key:'.500' | x = r'raw'",
+                "key:‘.500’ | x = ‘em’",
+                "In the ‘80s, x=‘.500’ in users’",
+                "“note: “.500” and 6”",
+                "“note: “.500” and x”",
+                "„note: „.500“ (x)“",
+                "‘(a): ‘.500’ (x)’",
+                "‚(a): ‚.500‘ (x)‘",
+                "«note: «.500» (x)»",
+                "‹note: ‹.500› (x)›",
+                "'(a)' x='.500' the users' (b)",
+                "‘the users’ x='.500' ok",
+                "'the users' x=‘.500’ ok",
+                "‚the users‘ x='.500' ok",
+                '“pipe 6” wide, ".500" ok',
+                '"pipe 6" wide, “.500” ok',
+                '„pipe 6“ wide, ".500" ok',
+                "See `pipe 6` and `.500` ok",
+                "In the ‚80s, x=’:key:‘.500’ wide",
+                "Check ‘em, x=’:key:‘.500’ wide",
+            )
+            for row in (("Paid $500", text), (text, "Observed 500"))
+        ),
+        # The first quote can close a label, so this is not a list.
+        ("Paid $500", 'key:".500,600" wide'),
+        ("500,600", 'key:".500,600" wide'),
+        ('key:".500,600" wide', "Total 500,600"),
+        *(
+            row
+            for text in (
+                "“label”.500 and “pipe 6”",
+                "«label».500 and «pipe 6»",
+                "‚the users‘ and ‚label‘.500",
+                "“Note “pipe 6” total”.500",
+                "“Note “(a)” total”.500",
+                'Note “pipe 6” "total".500 ok',
+                'Note "pipe 6" “total”.500 ok',
+                "In the ‘80s, total (USD)’.50",
+            )
+            for row in (("0.5", text), (text, "Expected 0.5"))
+        ),
+        # Code before the second quote shows that it can open a string.
+        ("0.75", '"% AND x=NUMERIC".75'),
+        ("0.75", '"% AND x LIKE".75'),
+        ('"% AND x=NUMERIC".75', "Expected 0.75"),
+        *(("0.75", f'"total{op}(a)".75') for op in "=<>%|;*+"),
+        # A quote after a keyword or a short word can open a string.
+        *(
+            row
+            for text in (
+                *(
+                    f"WHERE x IN'{end}='.500'"
+                    for end in ("s", "t", "m", "d", "ll", "re", "ve")
+                ),
+                "IN's='.500'; SELECT 'a' FROM t; x = r'raw'",
+                "IN's:'.500'",
+                "IN's, '.500'",
+                "IN's '.500'",
+                "LIKE's '.500'",
+                "IN’s=’.500’",
+                "IN’s ‘.500’",
+                "L'key:'.500'",
+                "q'key:'.500'",
+                "O'key:'.500'",
+                "O'key='.500'",
+                "O's '.500'",
+                "Field's:'.500'",
+                "Field's='.500'",
+                "col_a's:'.500'",
+                "col_a's '.500'",
+            )
+            for row in (("Paid $500", text), (text, "Observed 500"))
+        ),
+        # A quote after a unit can close a string.
+        *(
+            ("0.75", f"a='(1)'.75{end}")
+            for end in (" m's", "mm's", " m'mm", "cm't", "m’s", "inch's")
+        ),
         # Any quote can be escaped.
         ("$500", r"Field ‘a\u2019 key:‘.500’ ok"),
         ("$500", r"Field “a\u201d key:“.500” ok"),
@@ -836,6 +922,42 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ('store_id, delta, note, code\n42,000.50,"x 1,2",000', "Store 42"),
         ('store_id, delta, note, code\n42,000.50,"x 1,2",000', "Delta 0.5"),
         ("item, code\nPart 5,000a", "Step 5 failed"),
+        # Words before a field do not join it to the next one.
+        *(
+            (f"a, b, c\n{row}", quote)
+            for row, quote in (
+                ("Order 101,000,ok", "Order ID 101"),
+                ("Order 101,000,ok", "Read ID 101"),
+                ("Store 42,000.50,ok", "In Store 42"),
+                ("Store 42,000.50,ok", "Delta 0.5"),
+                ("Order 101,000,Total 5,000", "Order ID 101"),
+                ("Total €5,000,000", "Total 5,000,000"),
+            )
+        ),
+        # A price without quotes is one cell, and a bare number is not.
+        *(
+            (f"order_id, amount, total\n101,000,{price}", "Order ID 101")
+            for price in (
+                "$5,000",
+                "-$5,000",
+                "$-5,000",
+                "($5,000)",
+                "€5,000.00",
+                "€ 5,000",
+                "Rs.5,000",
+                "$5,000,000",
+                "$5,000 ok",
+            )
+        ),
+        ("Order ID 101", "order_id, amount, total\n101,000,$5,000"),
+        ("a, b\n- 101,000", "Order ID 101"),
+        ("a, b\n\t101,000", "Order ID 101"),
+        ("a, b\n\u00a0101,000", "Order ID 101"),
+        # The columns can be quoted below a header with spaces.
+        ('"order_id", amount\n101,500,600', "Order 101"),
+        ('"order_id", amount\n101,500,600', "Step 600 failed"),
+        ("\ufeff\ufefforder_id,amount\n101,000", "Order ID 101"),
+        ('say "hi"', '\ufeff\ufeffnote,code\n"say ""hi""",1'),
         # A quoted header or a byte order mark does not hide the columns.
         ('"order_id", amount\n101,500.25', "Paid 500.250"),
         ('"order_id", amount\n101,500.25', "Order ID 101"),
@@ -913,6 +1035,15 @@ def test_private_amount_after_punctuation(reference, quote):
         (".75,100_id", "Expected 0.75", "Paid 75,100"),
         ("day,rain\n.75,100", "Expected 0.75", "Paid 75,100"),
         ('Returned r".75,100"', "Expected 0.75", "Paid 75,100"),
+        # A byte order mark is not text before the quote.
+        *(
+            case
+            for mark in ("\ufeff", "\ufeff\ufeff")
+            for case in (
+                (f"{mark}'.75'", "Expected 0.75", "Check 75 rows"),
+                (f'{mark}".75,100"', "Expected 0.75", "Paid 75,100"),
+            )
+        ),
         ("0.50", "Expected .5", "Paid ₹.5000"),
         ("0.50", "Expected .5", "Paid ₹.5,000"),
         ("0.50", "Expected .5", "Paid ₹.5,500 USD"),
@@ -1074,6 +1205,39 @@ def test_private_amount_after_punctuation(reference, quote):
             "Expected 0.5",
         ),
         ("75 mm", "Read 75.0 mm", 'Row "rain": ".75%" is dry'),
+        # An apostrophe in prose does not make the quotes unclear.
+        *(
+            ("75 mm", "Read 75.0 mm", text)
+            for text in (
+                "O'Brien's rate '.75'",
+                "O’Brien’s rate ‘.75’",
+                "The model's answer '.75'",
+                "I'm at '.75'",
+                "He's at '.75'",
+                "It's at '.75'",
+                "We're at '.75'",
+                "I'd say '.75'",
+                "They've read '.75'",
+                "She'll read '.75'",
+                "Didn't, didn't. Didn't; didn't! Didn't? Read '.75'",
+                "(It didn't) \"It didn't\" “It didn’t” '.75'",
+                "Read '.75', it didn't",
+                "(O'Brien) O'Neil, O'Hara. O'Dea; O'Shea! O'Toole? '.75'",
+                "\"O'Brien\" “O’Brien” read '.75' for O'Brien",
+            )
+        ),
+        # These quotes form complete strings of their own style.
+        ("75 mm", "Read 75.0 mm", 'Read u".75" in the “pipe”'),
+        ("75 mm", "Read 75.0 mm", "Read „.75” ok"),
+        ("75 mm", "Read 75.0 mm", "Read ‚.75‘ ok"),
+        ("75 mm", "Read 75.0 mm", "Read ‚.75’ ok"),
+        *(
+            ("75 mm", "Read 75.0 mm", f'Read {prefix}".75" ok')
+            for prefix in ("b", "f", "r", "u", "br", "fr", "rb", "rf")
+        ),
+        ("75 mm", "Read 75.0 mm", "Use 'pipe 6' at \".75\""),
+        ("75 mm", "Read 75.0 mm", '".75,100" ok'),
+        ("0.50", "Expected .5", 'Field "the plan".500'),
         ("Paid 75,500", "Total 75,500", '{"csv": "day,rain\\n.75,500"}'),
         ("$75", "Paid 75.0", '{"note": "ok\\n.75"}'),
         ("Paris, France\nTotal €5,000.00", "Read 5,000 mm", "Step 5 failed"),
@@ -1087,6 +1251,29 @@ def test_private_amount_after_punctuation(reference, quote):
             "Read 5,000 mm",
             "Step 5 failed",
         ),
+        *(
+            (f"Paris, France\n{price}", "Paid 5,000", "Step 5 failed")
+            for price in ("€5,000.00", "-€5,000.00", "€ 5,000", "Rs.5,000.00")
+        ),
+        ("a, b, c\nTotal €5,000,000", "Paid 5,000,000", "Step 5 failed"),
+        ("Paris, France\n5,000,000", "Paid 5,000,000", "Step 5 failed"),
+        (
+            "order_id, amount, total\n101,000,$5,000",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
+        (
+            "Paris, France\nTotal €1,000 and €5,000",
+            "Paid 5,000",
+            "Step 5 failed",
+        ),
+        (
+            "a, b, c, d\nTotal €5,000 mm,000,101,000",
+            "Order ID 101",
+            "Step 5 failed",
+        ),
+        ("a, b, c, d\nx,Total €5,000", "Paid 5,000", "Step 5 failed"),
+        ("a, b, c\n1.5,000,$5,000", "Read 1.50 mm", "Step 5 failed"),
         # The 000 before a range is not a field either.
         (
             "Paris, France\nRange 1,000-2,500",
@@ -1137,6 +1324,62 @@ def test_long_text_with_many_quotes_is_scanned_once(monkeypatch):
   )
   assert json.loads(raw)["fix"]["test_steps"] == steps
   assert len(scans) == 1
+
+
+def test_long_grouped_amount_is_joined_once(monkeypatch):
+  cells = []
+  splits_amount = evidence_packet._splits_amount
+
+  def scan(cell):
+    cells.append(cell)
+    return splits_amount(cell)
+
+  monkeypatch.setattr(evidence_packet, "_splits_amount", scan)
+  steps = "a, b\nTotal €5" + ",000" * 5000
+  raw, _ = build_evidence_packet(
+      [_example(reference_answer="$9")], test_steps=steps
+  )
+  assert json.loads(raw)["fix"]["test_steps"] == steps
+  # Checking the joined text after each cell would take quadratic time.
+  assert cells and sum(map(len, cells)) < len(steps)
+
+
+@pytest.mark.parametrize("mark", ["", "\ufeff", "\ufeff\ufeff"])
+@pytest.mark.parametrize("header", ["id, amount, note", "id,amount,note"])
+def test_csv_cell_over_the_parser_limit_is_read_as_text(mark, header):
+  reference = f'{mark}{header}\n101,500,"{"x" * 200}"'
+  limit = csv.field_size_limit(100)
+  try:
+    raw, _ = build_evidence_packet(
+        [_example(reference_answer=reference)],
+        title="Order 101",
+        test_steps="Order 102",
+    )
+  finally:
+    csv.field_size_limit(limit)
+  packet = json.loads(raw)
+  assert packet["issue"]["title"] == "withheld"
+  assert packet["fix"]["test_steps"] == "Order 102"
+
+
+def test_keyword_before_a_quote_can_introduce_a_fraction():
+  keywords = """
+      all and any between case contains distinct else escape except from glob
+      having ilike in intersect into is like limit not on or over print qualify
+      regexp return rlike select set some then union using values when where
+      with yield bigdecimal bignumeric bytes date datetime decimal double float
+      float64 int64 integer interval json jsonb money numeric range real string
+      time timestamp timestamptz
+  """
+  for keyword in keywords.split():
+    for reference, title in (
+        ("0.75", f'"a {keyword}".75'),
+        ("$500", f"{keyword.upper()}'s '.500'"),
+    ):
+      raw, _ = build_evidence_packet(
+          [_example(reference_answer=reference)], title=title
+      )
+      assert json.loads(raw)["issue"]["title"] == "withheld", title
 
 
 @pytest.mark.parametrize("rate", [".75", "0.75"])
