@@ -251,7 +251,10 @@ significant. A private `1,234.50` matches `1,234.5`, while `1234567`
 does not match `1,234,567`. For CSV with a header, the check compares
 amounts in each cell, including quoted cells spanning multiple lines
 and CSV inside JSON strings. The fields in `.75,100` can match `0.75`
-and `100` in a list without implying an amount of `75,100`.
+and `100` in a list without implying an amount of `75,100`. The judge
+may collapse CSV rows into a single line. To cover this case, the check
+also considers `101,500 USD` as two fields, while a measurement such as
+`5,000 mm` stays grouped.
 
 Punctuation can be ambiguous. The check treats `रु.500` and `₹.500`
 as 500 and keeps the group in `₹.5,100` intact. It also checks

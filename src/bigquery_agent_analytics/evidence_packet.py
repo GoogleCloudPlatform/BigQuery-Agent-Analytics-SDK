@@ -53,7 +53,11 @@ _AMOUNT = re.compile(
     r"(?:\.[0-9]+)*(?:e[+-]?[0-9]+)?"
 )
 _STRING_PREFIX = re.compile(r"(?:^|[\s([{,:=])(?:[rfbu]|[fb]r|r[bf])$")
-_UNIT = re.compile(r"\s*[a-z]+\b")
+# An ordinary word after a comma list ("101,500,333 matched") is not a
+# measurement. Currency columns also occur in whitespace-flattened CSV.
+_UNIT = re.compile(
+    r"\s*(?:[kcmuμ]?[mgl]|[mun]?s|ft|lb|oz|rows?|items?|files?|entries)\b"
+)
 _JOINED = re.compile(r"[-/:]\.?[0-9]|[a-z]+[0-9-]|_")
 _DATE_OR_TIME = re.compile(
     # A comma can precede a time or separate digits in a ratio (1,000:1).
@@ -209,7 +213,7 @@ def _example(example: EvidenceExample) -> dict[str, str]:
 def _literals(
     text: str, *, embedded: int = _EMBEDDED_JSON_DEPTH
 ) -> Iterator[tuple[str, bool]]:
-  """Yield literals and flag JSON whose decoded contents follow separately."""
+  """Flag JSON and streams whose individual values follow separately."""
   # A quote can repeat either 1234.50 from the source or 1234.5 after parsing.
   numbers: set[str] = set()
 
@@ -220,11 +224,12 @@ def _literals(
   try:
     pending = [json.loads(text, parse_float=parse_float)]
   except (ValueError, RecursionError):
-    yield text, False
+    # For a stream, compare amounts in the individual records below.
+    yield text, "\n" in text
     # Try complete JSON documents first so pretty-printed arrays and
     # objects stay intact. A stream can also have one record per line.
     if "\n" in text:
-      for line in text.split("\n"):
+      for line in text.splitlines():
         if line.strip():
           yield from _literals(line, embedded=embedded)
     return
@@ -305,26 +310,38 @@ def _numbers(text: str) -> Iterator[Decimal]:
       continue
 
 
-def _decimal_prefixes(text: str, start: int, token: str) -> tuple[str, ...]:
+def _closing_quotes(text: str) -> set[int]:
+  """Pair unescaped ASCII quotes once, ignoring apostrophes inside words."""
+  opened: set[str] = set()
+  closing: set[int] = set()
+  for match in re.finditer(r"""\\.|(?<!\w)'|'(?!\w)|["]""", text):
+    quote = match[0]
+    if len(quote) > 1:
+      continue
+    if quote in opened:
+      closing.add(match.start())
+      opened.remove(quote)
+    else:
+      opened.add(quote)
+  return closing
+
+
+def _decimal_prefixes(
+    text: str, start: int, token: str, closing: set[int]
+) -> tuple[str, ...]:
   """A dot can end a label (रु.500) or start a fraction (.75)."""
   if not start or text[start - 1] != ".":
     return ("",)
   prefix = text[start - 2] if start > 1 else " "
   category = unicodedata.category(prefix)
-  if prefix in "'\"" or category in ("Pi", "Pf"):
-    before = text[start - 3] if start >= 3 else " "
-    # A label can end in punctuation ("key:".500) even when another
-    # quote follows the amount. Check the opening delimiter first.
-    opening = {"”": "“", "’": "‘"}.get(prefix, prefix)
-    left = text.rfind(opening, 0, start - 2)
-    if (
-        left >= 0
-        and (
-            left == 0 or text[left - 1].isspace() or text[left - 1] in "([{,:="
-        )
-        and any(c.isalnum() for c in text[left + 1 : start - 2])
-    ):
+  if category == "Pi":
+    return (".",)
+  if prefix in "'\"" or category == "Pf":
+    # Check the actual quote pair even when the label ends in a
+    # delimiter, as in |"key:".500|. Prior quoted labels do not count.
+    if start - 2 in closing:
       return ("",)
+    before = text[start - 3] if start >= 3 else " "
     # A string prefix such as r or fr can introduce a quoted fraction.
     if _STRING_PREFIX.search(text, max(0, start - 5), start - 2):
       return (".",)
@@ -380,6 +397,7 @@ def _amounts(
   following = 0
   if private:
     text = _DATE_OR_TIME.sub(" ", text)
+  closing = _closing_quotes(text) if '".' in text or "'." in text else set()
   pos = 0
   while match := _AMOUNT.search(text, pos):
     start, pos = match.span()
@@ -399,7 +417,7 @@ def _amounts(
       continue
     if private and start and text[start - 1] in string.ascii_letters + "_":
       continue
-    prefixes = _decimal_prefixes(text, start, token)
+    prefixes = _decimal_prefixes(text, start, token, closing)
     if "," in token:
       first = token.partition(",")[0]
       if "" in prefixes:
@@ -415,7 +433,7 @@ def _amounts(
             # Test for a decimal point before stripping trailing zeroes.
             # _numbers skips padded tails such as 000 in 5,000.00 mm.
             fields = group
-            if _UNIT.match(text, pos):
+            if "." in prefixes or _UNIT.match(text, pos):
               fields = group.rpartition(",")[2] if "." in token else ""
             for field in _numbers(fields):
               yield field, group
@@ -447,7 +465,7 @@ def _amounts(
 
 
 def _csv_cells(text: str) -> set[tuple[str, str]]:
-  """Return cells and their left neighbors when the header identifies columns."""
+  """Return CSV cells and their left neighbors for rows with a header."""
   if "\n" not in text or "," not in text:
     return set()
   cells: set[tuple[str, str]] = set()
@@ -548,11 +566,13 @@ def _withhold_repetitions(
             private.update(_forms(part))
           # Look for amounts in decoded fields, so the n of an escaped
           # newline cannot become a label in front of .75,500.
-          if encoded or literal in csv_lines:
+          if literal in csv_lines:
             continue
           columns = _csv_cells(literal)
           if columns:
             csv_lines.update(literal.splitlines())
+          elif encoded:
+            continue
           sources = columns or {
               (_normalized_quote(part).casefold(), "") for part in parts
           }
