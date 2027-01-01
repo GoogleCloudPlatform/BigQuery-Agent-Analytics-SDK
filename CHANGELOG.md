@@ -161,6 +161,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SystemEvaluator` fails a session on a score it can't trust (#961)** — a
+  custom metric that returned `NaN` or `inf` was scored 1.0 and passed, `True`
+  and a numeric string such as `"0.9"` were read as scores, and `-inf` or
+  `False` passed at `threshold=0.0`. A score that is a boolean, a string,
+  `NaN` or infinite is now 0.0 and fails at any threshold. The pre-built
+  gates fail a boolean or `-inf` observation instead of passing it.
+  `context_cache_hit_rate` fails a session when a count it reads
+  (`input_tokens`, `cached_tokens` or `cache_telemetry_events`) is a boolean,
+  `NaN`, infinite or too large for a float, or when the ratio overflows;
+  several of these used to pass. Telemetry is still missing, not corrupt,
+  when `cache_telemetry_events` is `0` or `None`, or when it is absent and
+  `cached_tokens` is absent or `None` too; a summary that has a
+  `cached_tokens` value but no `cache_telemetry_events` key is still read as
+  having telemetry. `aggregate_scores` leaves non-finite scores out of an
+  average, where one `NaN` made the whole average `NaN`, and omits a metric
+  that has no finite score.
+- **`SystemEvaluator` checks thresholds and budgets when built (#961)** —
+  these were accepted and now raise `ValueError`, so `bq-agent-sdk evaluate`
+  exits 2 before any query: an `add_metric()` `threshold` outside `[0, 1]`,
+  or one that is a boolean or a string, and a `budget` that is not a finite
+  number; an `error_rate(max_error_rate=...)` outside `[0, 1]`, so
+  `--evaluator=error_rate --threshold=5` is rejected; a negative or
+  non-finite budget for `latency`, `ttft` or `cost_per_session`, or
+  `input_cost_per_1k` or `output_cost_per_1k` rate for `cost_per_session`;
+  and a `turn_count(max_turns=...)` or `token_efficiency(max_tokens=...)`
+  that is not a non-negative integer. That includes an integral float such as
+  `10.0` passed from Python; for these two the CLI still converts
+  `--threshold` to an integer.
+- **`report.dataset` names the table a `SystemEvaluator` read (#961)** —
+  `Client.evaluate(dataset="staging_events", evaluator=...)` with a
+  `SystemEvaluator` read `staging_events` but labelled the report with the
+  client's default table. `report.dataset` now names the table that was read.
 - **Hardened LangSmith export latency, scalar, JSON, and config handling (#1030)** —
   `_map_row()` now ignores negative, non-finite, and overflowing `latency_ms`
   values (leaving `end_time` unset) instead of aborting exports with
