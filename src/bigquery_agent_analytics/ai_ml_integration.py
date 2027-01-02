@@ -66,8 +66,10 @@ import json
 import logging
 import math
 import numbers
+import re
 from typing import Any, Optional
 
+from google.api_core.exceptions import BadRequest
 from google.cloud import bigquery
 from pydantic import BaseModel
 from pydantic import Field
@@ -81,6 +83,10 @@ from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
+from .evaluators import _judge_cut_sql
+from .evaluators import _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
+from .evaluators import _JUDGE_EVENT_TEXT_SQL
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _whole_int
 from .feedback import _validate_source_table
 from .feedback import _validate_table_name
@@ -1735,17 +1741,19 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
 
   _DEFAULT_ENDPOINT = "gemini-3.8-flash"
 
-  _BATCH_EVALUATION_QUERY = """
-  WITH session_traces AS (
+  # The transcript follows the same rule as the ``LLMAsJudge`` queries, so the
+  # scores for tool usage and task completion can rest on what the tools were
+  # given and returned and on the agent's replies.
+  _BATCH_EVALUATION_QUERY = (
+      """
+  WITH full_traces AS (
     SELECT
       session_id,
       STRING_AGG(
         CONCAT(event_type, ': ',
-          COALESCE(
-            JSON_EXTRACT_SCALAR(
-              content, '$.text_summary'
-            ), ''
-          )
+          """
+      + _JUDGE_EVENT_TEXT_SQL
+      + """
         ),
         '\\n' ORDER BY timestamp
       ) AS trace_text
@@ -1753,16 +1761,29 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     WHERE timestamp > TIMESTAMP_SUB(
       CURRENT_TIMESTAMP(), INTERVAL @days DAY
     )
+      AND session_id IS NOT NULL
       AND event_type IN (
         'USER_MESSAGE_RECEIVED',
+        'LLM_RESPONSE',
         'TOOL_STARTING',
         'TOOL_COMPLETED',
+        'TOOL_ERROR',
+        'A2A_INTERACTION',
+        'AGENT_RESPONSE',
         'AGENT_COMPLETED'
       )
     GROUP BY session_id
     HAVING LENGTH(trace_text) > 10
     ORDER BY MAX(timestamp) DESC, session_id
     LIMIT @limit
+  ),
+  session_traces AS (
+    SELECT
+      session_id,
+      """
+      + _judge_cut_sql("trace_text", _JUDGE_MAX_TRACE_CHARS)
+      + """ AS trace_text
+    FROM full_traces
   )
   SELECT
     session_id,
@@ -1787,6 +1808,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     FROM session_traces
   )
   """
+  )
 
   def __init__(
       self,
@@ -1846,6 +1868,41 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
         self._warned_unlabeled_client = True
     return self._client
 
+  def _has_attributes(
+      self, client: bigquery.Client, job_config: bigquery.QueryJobConfig
+  ) -> bool:
+    """Whether the events table has the ``attributes`` column.
+
+    The ADK plugin leaves it out of a table that it creates with
+    ``payload_column_denylist=["attributes"]``. A dry run checks that without
+    reading data, also for a wildcard ``table_id``. It selects no other column,
+    because the caller may not be allowed to read all of them. The filter is
+    for tables that only accept queries with one on the partition column.
+
+    If the dry run fails for another reason, the column counts as present, so
+    that the caller reports the error it already has.
+
+    Args:
+        client: BigQuery client to run the query with.
+        job_config: Labeled dry-run config, built in the caller's thread.
+    """
+    try:
+      client.query(
+          "SELECT attributes FROM"
+          f" `{self.project_id}.{self.dataset_id}.{self.table_id}`"
+          " WHERE timestamp > CURRENT_TIMESTAMP()",
+          job_config=job_config,
+      )
+    except BadRequest as e:
+      return not re.search(
+          r"Unrecognized name:\s*(?:`attributes`|attributes\b)",
+          str(e),
+          re.IGNORECASE,
+      )
+    except Exception:
+      return True
+    return True
+
   async def evaluate_recent_sessions(
       self,
       days: int = 1,
@@ -1860,15 +1917,20 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     Returns:
         List of BatchEvaluationResult objects.
     """
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("days", "INT64", days),
-            bigquery.ScalarQueryParameter("limit", "INT64", limit),
-        ]
-    )
-    job_config = with_sdk_labels(
-        job_config, feature="ai-ml", ai_function="ai-generate"
-    )
+
+    def make_job_config() -> bigquery.QueryJobConfig:
+      # LabeledBigQueryClient writes its labels to the config it is given and
+      # warns if they are already there, so each query needs its own.
+      return with_sdk_labels(
+          bigquery.QueryJobConfig(
+              query_parameters=[
+                  bigquery.ScalarQueryParameter("days", "INT64", days),
+                  bigquery.ScalarQueryParameter("limit", "INT64", limit),
+              ]
+          ),
+          feature="ai-ml",
+          ai_function="ai-generate",
+      )
 
     loop = asyncio.get_event_loop()
     try:
@@ -1887,13 +1949,28 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           table=self.table_id,
           endpoint=_escape_sql_quoted(endpoint),
       )
-      query_job = await loop.run_in_executor(
-          None,
-          lambda: client.query(query, job_config=job_config),
-      )
-      results = await loop.run_in_executor(
-          None, lambda: list(query_job.result())
-      )
+
+      def run(sql: str, job_config: bigquery.QueryJobConfig) -> list[Any]:
+        return list(client.query(sql, job_config=job_config).result())
+
+      try:
+        results = await loop.run_in_executor(
+            None, run, query, make_job_config()
+        )
+      except BadRequest:
+        dry_run_config = with_sdk_labels(
+            bigquery.QueryJobConfig(dry_run=True), feature="ai-ml"
+        )
+        if await loop.run_in_executor(
+            None, self._has_attributes, client, dry_run_config
+        ):
+          raise
+        query = query.replace(
+            _JUDGE_EVENT_TEXT_SQL, _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
+        )
+        results = await loop.run_in_executor(
+            None, run, query, make_job_config()
+        )
 
       evaluations = []
       for row in results:

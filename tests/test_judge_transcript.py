@@ -28,12 +28,23 @@ from datetime import timezone
 import json
 import re
 import sqlite3
+import threading
 from types import MappingProxyType
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import Forbidden
+from google.api_core.exceptions import ServiceUnavailable
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
 
+from bigquery_agent_analytics import ai_ml_integration
 from bigquery_agent_analytics import evaluators
+from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
+from bigquery_agent_analytics._telemetry import with_sdk_labels
+from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
 from bigquery_agent_analytics.client import _judge_event_text
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.system_evaluator import SessionScore
@@ -277,8 +288,10 @@ _TEMPLATES = pytest.mark.parametrize(
 )
 
 
-@_TEMPLATES
-def test_bigquery_judge_transcript_lines(connection, template):
+def _transcript_lines(
+    connection, template, events, where="TRUE", has_attributes=True
+):
+  """The lines that *template* writes for the *events* that match *where*."""
   line_sql = re.search(
       r"STRING_AGG\((.*?),\s*'\\n' ORDER BY timestamp", template, re.DOTALL
   )[1]
@@ -295,20 +308,328 @@ def test_bigquery_judge_transcript_lines(connection, template):
               error,
               None if attributes is None else json.dumps(attributes),
           )
-          for event_type, content, error, attributes in _EVENTS
+          for event_type, content, error, attributes in events
       ],
   )
+  if not has_attributes:
+    connection.execute("ALTER TABLE agent_events DROP COLUMN attributes")
   rows = connection.execute(
-      f"SELECT {line_sql} FROM agent_events ORDER BY rowid"
+      f"SELECT {line_sql} FROM agent_events WHERE {where} ORDER BY rowid"
   )
-  assert [line for (line,) in rows] == _LINES
+  return [line for (line,) in rows]
+
+
+@_TEMPLATES
+def test_bigquery_judge_transcript_lines(connection, template):
+  assert _transcript_lines(connection, template, _EVENTS) == _LINES
+
+
+def _batch_evaluation_query():
+  """The query that ``BatchEvaluator`` sends to BigQuery."""
+  client = MagicMock(location="US")
+  client.query.return_value.result.return_value = []
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  return client.query.call_args.args[0]
+
+
+def test_batch_evaluator_transcript_lines(connection):
+  lines = _transcript_lines(connection, _batch_evaluation_query(), _EVENTS)
+  assert lines == _LINES
+
+
+def test_batch_evaluator_reads_tools_errors_and_replies(connection):
+  query = _batch_evaluation_query()
+  where = re.search(r"AND (event_type IN \(.*?\))\s*GROUP BY", query, re.DOTALL)
+  events = [
+      ("USER_MESSAGE_RECEIVED", {"text_summary": "Price?"}, None, None),
+      ("LLM_REQUEST", {"prompt": "Price?"}, None, None),
+      ("LLM_RESPONSE", {"response": "call: get_order"}, None, None),
+      ("TOOL_STARTING", {"tool": "get_order", "args": {"id": 7}}, None, None),
+      ("TOOL_ERROR", {"tool": "get_order"}, "Not found", None),
+      ("TOOL_COMPLETED", {"tool": "find", "result": {"id": 8}}, None, None),
+      (
+          "A2A_INTERACTION",
+          {"artifacts": [{"parts": [{"text": "Ships."}]}]},
+          None,
+          None,
+      ),
+      ("AGENT_RESPONSE", {"response": {"total": "$87.50"}}, None, None),
+      ("AGENT_COMPLETED", {"text_summary": "Done."}, None, None),
+      ("INVOCATION_COMPLETED", None, None, None),
+  ]
+  assert _transcript_lines(connection, query, events, where[1]) == [
+      "USER_MESSAGE_RECEIVED: Price?",
+      "LLM_RESPONSE: call: get_order",
+      'TOOL_STARTING: {"tool":"get_order","args":{"id":7}}',
+      'TOOL_ERROR: {"tool":"get_order"} error: Not found',
+      'TOOL_COMPLETED: {"tool":"find","result":{"id":8}}',
+      "A2A_INTERACTION: Ships.",
+      'AGENT_RESPONSE: {"total":"$87.50"}',
+      "AGENT_COMPLETED: Done.",
+  ]
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["LLM_RESPONSE", "AGENT_RESPONSE", "A2A_INTERACTION", "TOOL_ERROR"],
+)
+def test_batch_evaluator_skips_events_without_a_session(connection, event_type):
+  # The filter has to run before the query groups, limits and scores.
+  where = re.search(
+      r"INTERVAL @days DAY\s*\)\s*AND (.*?)\s*GROUP BY session_id",
+      _batch_evaluation_query(),
+      re.DOTALL,
+  )
+  connection.execute("CREATE TABLE agent_events (session_id, event_type)")
+  connection.executemany(
+      "INSERT INTO agent_events VALUES (?, ?)",
+      [("s1", event_type), (None, event_type)],
+  )
+  sessions = connection.execute(
+      "SELECT session_id FROM agent_events"
+      f" WHERE {where[1]} GROUP BY session_id"
+  )
+  client = MagicMock(location="US")
+  client.query.return_value.result.return_value = [
+      {
+          "session_id": session_id,
+          "task_completion": 9,
+          "efficiency": 8,
+          "tool_usage": 7,
+      }
+      for (session_id,) in sessions
+  ]
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
+def _events_table_client(columns, denied=()):
+  """A client that checks a query, or a dry run, against the table's columns.
+
+  It rejects one for ``attributes`` if the table lacks it, and one that reads a
+  *denied* column, as BigQuery does for a policy tag the caller has no access
+  to. Column names are case-insensitive.
+  """
+  names = {name.lower() for name in columns}
+
+  def query(sql, job_config):
+    read = {name.lower() for name in re.findall(r"\w+", sql)}
+    if "SELECT *" in sql:
+      read |= names
+    if "attributes" in read - names:
+      raise BadRequest("Unrecognized name: attributes at [8:28]")
+    for name in read.intersection(denied):
+      raise Forbidden(f"Access Denied: no permission on column {name}")
+    if job_config.dry_run:
+      return SimpleNamespace(
+          schema=[bigquery.SchemaField(name, "STRING") for name in columns]
+      )
+    scores = {"task_completion": 9, "efficiency": 8, "tool_usage": 7}
+    return MagicMock(result=lambda: [{"session_id": "s1", **scores}])
+
+  client = MagicMock(location="US")
+  client.query.side_effect = query
+  return client
+
+
+_COLUMNS = ["timestamp", "session_id", "event_type", "content", "error_message"]
+
+
+@pytest.mark.parametrize("has_attributes", [True, False])
+def test_batch_evaluator_reads_a_table_with_or_without_attributes(
+    connection, has_attributes
+):
+  client = _events_table_client(
+      _COLUMNS + ["attributes"] if has_attributes else _COLUMNS
+  )
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+  # Without the column any tool event could be a credential request.
+  expected = [
+      f"{event_type}: {content['tool']}"
+      if event_type.startswith("TOOL_") and not has_attributes
+      else line
+      for (event_type, content, _, _), line in zip(_EVENTS, _LINES)
+  ]
+  query = client.query.call_args.args[0]
+  lines = _transcript_lines(
+      connection, query, _EVENTS, has_attributes=has_attributes
+  )
+  assert lines == expected
+  assert "s3cret" not in "".join(lines)
+
+
+def _run_rejected_evaluation(client, dry_run):
+  """Runs a batch whose query BigQuery rejects, and returns its query count.
+
+  *dry_run* answers the query that checks for the ``attributes`` column.
+  """
+
+  def query(sql, job_config):
+    if not job_config.dry_run:
+      raise BadRequest("Invalid endpoint")
+    return dry_run(sql, job_config)
+
+  client.query.side_effect = query
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  assert asyncio.run(evaluator.evaluate_recent_sessions()) == []
+  return sum(
+      not call.kwargs["job_config"].dry_run
+      for call in client.query.call_args_list
+  )
+
+
+@pytest.mark.parametrize("name", ["attributes", "ATTRIBUTES"])
+def test_batch_evaluator_does_not_retry_another_bad_request(caplog, name):
+  client = _events_table_client(_COLUMNS + [name])
+  assert _run_rejected_evaluation(client, client.query.side_effect) == 1
+  assert "Batch evaluation failed: 400 Invalid endpoint" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        [SimpleNamespace(schema=None)],
+        Forbidden("Access Denied"),
+        ServiceUnavailable("Try again"),
+        BadRequest("Unrecognized name: timestamp at [1:62]"),
+        BadRequest("Unrecognized name: attributes_extra at [1:8]"),
+        BadRequest("Unrecognized name: my_attributes at [1:8]"),
+    ],
+    ids=repr,
+)
+def test_batch_evaluator_reports_the_error_of_its_own_query(caplog, answer):
+  # What the dry run answers must not replace the error the user has to see.
+  dry_run = MagicMock(side_effect=answer)
+  assert _run_rejected_evaluation(MagicMock(location="US"), dry_run) == 1
+  dry_run.assert_called_once()
+  assert "Batch evaluation failed: 400 Invalid endpoint" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "POST https://bigquery.googleapis.com/bigquery/v2/projects/proj/jobs:"
+        " Unrecognized name: attributes at [1:8]",
+        "Unrecognized name: attributes; Did you mean attribute? at [1:8]",
+        "Unrecognized name: `attributes` at [1:8]",
+        "Unrecognized name: ATTRIBUTES at [1:8]",
+    ],
+)
+def test_batch_evaluator_recognizes_the_missing_column_error(message):
+  client = _events_table_client(_COLUMNS)
+  answer = client.query.side_effect
+
+  def query(sql, job_config):
+    if job_config.dry_run:
+      raise BadRequest(message)
+    return answer(sql, job_config)
+
+  client.query.side_effect = query
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
+@pytest.mark.parametrize("denied", ["user_id", "content_parts"])
+def test_batch_evaluator_needs_no_access_to_columns_it_does_not_read(denied):
+  client = _events_table_client(_COLUMNS + [denied], denied=[denied])
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions())
+  assert [result.session_id for result in results] == ["s1"]
+
+
+def test_batch_evaluator_checks_for_attributes_with_a_labeled_dry_run():
+  client = _events_table_client(_COLUMNS)
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  _, dry_run, _ = client.query.call_args_list
+  # Without the filter, a table that requires one would reject the dry run.
+  assert dry_run.args[0] == (
+      "SELECT attributes FROM `proj.ds.agent_events`"
+      " WHERE timestamp > CURRENT_TIMESTAMP()"
+  )
+  job_config = dry_run.kwargs["job_config"]
+  assert job_config.dry_run
+  assert job_config.labels["sdk_feature"] == "ai-ml"
+
+
+def test_batch_evaluator_labels_every_query_before_it_changes_threads(
+    monkeypatch,
+):
+  threads = []
+
+  def label(job_config, **labels):
+    threads.append(threading.current_thread())
+    return with_sdk_labels(job_config, **labels)
+
+  monkeypatch.setattr(ai_ml_integration, "with_sdk_labels", label)
+  client = _events_table_client(_COLUMNS)
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  asyncio.run(evaluator.evaluate_recent_sessions())
+  assert threads == [threading.current_thread()] * 3
+
+
+def test_batch_evaluator_gives_each_query_its_own_job_config(
+    caplog, monkeypatch
+):
+  table = _events_table_client(_COLUMNS)
+  job_configs = []
+
+  def query(self, sql, job_config):
+    job_configs.append(job_config)
+    return table.query(sql, job_config=job_config)
+
+  monkeypatch.setattr(bigquery.Client, "query", query)
+  client = LabeledBigQueryClient(
+      project="proj", credentials=AnonymousCredentials(), location="US"
+  )
+  evaluator = BatchEvaluator("proj", "ds", client=client)
+  results = asyncio.run(evaluator.evaluate_recent_sessions(days=3, limit=7))
+  assert [result.session_id for result in results] == ["s1"]
+  # The client adds its labels to the config, and warns if it finds them there.
+  assert "reserved SDK label keys" not in caplog.text
+  first, _, second = job_configs
+  assert first is not second
+  assert first.to_api_repr() == second.to_api_repr()
+  parameters = {p.name: p.value for p in second.query_parameters}
+  assert parameters == {"days": 3, "limit": 7}
+
+
+def _total_limit_sql(query):
+  """The SQL that cuts the whole transcript, which the model has to read."""
+  cte = re.search(
+      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)\s*\)",
+      query,
+      re.DOTALL,
+  )
+  # Reading ``full_traces`` after the cut would skip the limit.
+  assert re.findall(r"FROM (\w+_traces)", query[cte.end() :]) == [
+      "session_traces"
+  ]
+  return cte[1]
+
+
+def test_batch_evaluator_transcript_has_a_total_limit(connection):
+  cut_sql = _total_limit_sql(_batch_evaluation_query())
+  connection.execute("CREATE TABLE full_traces (session_id, trace_text)")
+  connection.executemany(
+      "INSERT INTO full_traces VALUES (?, ?)",
+      [("long", "y" * 200_001), ("short", "y" * 200_000)],
+  )
+  assert connection.execute(cut_sql).fetchall() == [
+      ("long", _cut("y" * 200_001, 200_000)),
+      ("short", "y" * 200_000),
+  ]
 
 
 @_TEMPLATES
 def test_bigquery_judge_transcript_has_a_total_limit(connection, template):
-  cut_sql = re.search(
-      r"session_traces AS \(\s*(SELECT.*?FROM full_traces)", template, re.DOTALL
-  )[1]
+  cut_sql = _total_limit_sql(template)
   connection.execute(
       "CREATE TABLE full_traces (session_id, trace_text, final_response)"
   )
