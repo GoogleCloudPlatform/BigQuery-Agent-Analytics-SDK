@@ -617,6 +617,37 @@ the CLI prints threshold failures as `FAIL session=...` and unevaluated
 sessions as `UNEVALUATED session=...` on stderr. See
 `examples/evalbench_score_gate.sh` for the CI gate form.
 
+A judge criterion that scored below its threshold prints its score and
+threshold:
+
+```
+  FAIL session=s1 metric=correctness score=0.3 threshold=0.5 feedback="..."
+```
+
+A criterion whose judge reply had no readable score prints `unscored`
+instead of a score:
+
+```
+  FAIL session=s1 metric=correctness unscored threshold=0.5 feedback="..."
+```
+
+That covers a reply that isn't a JSON object or has no number for the
+criterion, on the BigQuery judge and on its Gemini API fallback, and a score
+outside 0-10 on `ML.GENERATE_TEXT` and the API fallback (`AI.GENERATE` clamps
+it into range instead). Only an API judge call that raises, such as a timeout
+or a missing `google-genai`, is still recorded as `score=0`. At
+`--threshold 0` that score passes its own check, so the session gets the
+session-level line instead:
+
+```
+  FAIL session=s1 feedback="..."
+```
+
+A judge row whose BigQuery call returned an error status isn't scored at all.
+It prints as `UNEVALUATED session=...`. A session whose trace evaluation
+raised before the judge ran prints
+`FAIL session=... (no per-metric detail available)`.
+
 `examples/evalbench_mvp_e2e.sh` runs the three commands above in order on
 one job (import → failed-sessions → score), following one failed
 support-agent session ("How many widgets are in stock?", never answered)
