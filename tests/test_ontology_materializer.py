@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 from google.api_core.exceptions import BadRequest
 from google.auth.credentials import AnonymousCredentials
+from google.auth.exceptions import MutualTLSChannelError
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery
 import pytest
@@ -1777,6 +1778,25 @@ class TestTablesTogether:
     assert len(ready) == 1
     assert ready_at_request == [True] * 3
 
+  def test_failed_certificate_setup_sends_nothing(self, monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+    client = bigquery.Client(
+        project="p",
+        credentials=AnonymousCredentials(),
+        client_options={
+            "client_cert_source": MagicMock(side_effect=OSError("no cert"))
+        },
+    )
+    mat = self._materializer(bq_client=client)
+    with patch.object(AuthorizedSession, "request") as request:
+      for _ in range(2):  # The second call must not reuse the failed session.
+        with pytest.raises(MutualTLSChannelError, match="no cert"):
+          mat.create_tables()
+        assert client._http_internal is None
+      with pytest.raises(MutualTLSChannelError, match="no cert"):
+        mat.materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])
+    request.assert_not_called()
+
   def test_client_needs_no_http_session(self):
     all_running = threading.Barrier(3, timeout=5)
 
@@ -1788,21 +1808,41 @@ class TestTablesTogether:
     created = self._materializer(bq_client=client).create_tables()
     assert list(created) == ["Alpha", "Beta", "AlphaToBeta"]
 
-  def test_client_that_cannot_be_made_fails_each_table(self):
+  @pytest.mark.parametrize("write_mode", ["batch_load", "streaming"])
+  def test_client_that_cannot_be_made_fails_each_table(self, write_mode):
     with patch(
         "bigquery_agent_analytics.ontology_materializer.make_bq_client",
         side_effect=RuntimeError("no credentials"),
     ):
       assert self._materializer().create_tables() == {}
-      result = self._materializer().materialize_with_status(
-          TestMaterialize()._make_graph(), ["sess1"]
-      )
+      result = self._materializer(
+          write_mode=write_mode
+      ).materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])
 
     assert result.row_counts == {}
     assert [
         (status.table_ref, status.insert_status, status.insert_error)
         for status in result.table_statuses.values()
     ] == [(table, "insert_failed", "no credentials") for table in self._TABLES]
+
+  def test_client_made_on_the_second_try_is_shared(self):
+    clients = iter([RuntimeError("try again"), _mock_bq_client()])
+
+    def make_client(*_, **__):
+      client = next(clients)
+      time.sleep(0.05)
+      if isinstance(client, Exception):
+        raise client
+      return client
+
+    with patch(
+        "bigquery_agent_analytics.ontology_materializer.make_bq_client",
+        side_effect=make_client,
+    ) as make:
+      created = self._materializer().create_tables()
+
+    assert make.call_count == 2
+    assert list(created) == ["Alpha", "Beta", "AlphaToBeta"]
 
   def test_at_most_eight_tables_at_once(self):
     client = _mock_bq_client()

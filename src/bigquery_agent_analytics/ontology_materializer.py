@@ -766,14 +766,21 @@ class OntologyMaterializer:
     if not tables:
       return {}
     workers = min(_TABLE_WORKERS, len(tables))
+    # Create the client and its HTTP session once, before the threads share
+    # them. The client makes the session on first use, without a lock.
     try:
-      # Create the client and its HTTP session once, before the threads share
-      # them. The client makes the session on first use, without a lock.
       client = self.bq_client
-      if isinstance(client, bigquery.Client):
-        client._http
     except Exception:
       workers = 1  # Nothing to share: each table tries again and reports it.
+    else:
+      if isinstance(client, bigquery.Client):
+        try:
+          client._http
+        except Exception:
+          # The client keeps a session whose certificate setup failed, and
+          # would send the next request without the certificate.
+          client._http_internal = None
+          raise
     with ThreadPoolExecutor(workers) as pool:
       return dict(zip(tables, pool.map(fn, tables, tables.values())))
 
