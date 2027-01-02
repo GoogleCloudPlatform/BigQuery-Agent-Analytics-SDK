@@ -1743,6 +1743,44 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
             for other in others
             for pair in ((text, other), (other, text))
         ),
+        # A prefix price and a suffix price can be separate columns.
+        *(
+            (row, quote)
+            for row in (
+                "a,b,c\n$5,101,000,250 USD,100-$2,500",
+                "a, b, c\n1.234,56 €,$5,101,000 USD",
+                "a, b, c\n85,92,$5,101,000 USD",
+            )
+            for quote in ("Total $5", "Order 101")
+        ),
+        ("a,b,c,d\n100-$2,500,ERR500,€5,101,000,250 USD", "Total $5"),
+        ("price,range,total\n$5,000-2,101,000 USD", "Total $5"),
+        ("price,range,total\n$5,000-2,101,000", "Total $5"),
+        ("a,b,c\n-$5,000 -.5,101,000 USD", "Total $5"),
+        *(
+            (f"a,b\nx,$5,000-$7,000,{end}", "Total $7")
+            for end in ("000-2", "000 x5", "000 $9")
+        ),
+        ("a,b\n36,$5,000 USD - $7,000,000 x5", "Total $7"),
+        ('a, b\n"say \\"hi\\", $5,000-2"', "Paid 5,000"),
+        ('a,b\n"$5,000-2 \\"net\\""', "Paid 5,000"),
+        ("a, b\n$5,250,000US$(net),x", "Count 250"),
+        ("a,b\n$5,000.50US$(net),x", "Total $5"),
+        *(
+            (f"a,b\n$5,000 {end},x", "Total $5")
+            for end in (
+                "1e+3",
+                "1E+3",
+                "1e-2",
+                "USD - 7 fee",
+                "USD —7 fee",
+                "$ (7 fee)",
+                "Rs. (7 fee)",
+                "7 9",
+            )
+        ),
+        ("a,b\n$5,000,250 $(7 fee)", "Total $5"),
+        ("a,b\n$5,000,250 7 9", "Total $5"),
         ("Order 101", "a, b, c\n1,2,SKU101,000"),
         ("Order 101", "a, b, c\nSKU101,000,$5,000"),
         ("Rated by O'Brien", "See rated by O'Brien"),
@@ -2294,6 +2332,13 @@ def test_private_amount_after_punctuation(reference, quote):
         ),
         ("a, b\nx,$5,000.50-$7,000", "Paid 5,000.50", "Step 5 failed"),
         ("a,b\n101,000 USD-$7,000", "Paid 7,000", "Step 7 failed"),
+        ("a, b\n$5,000,000-$7,000,x", "Paid 5,000,000", "Step 5 failed"),
+        ("a, b\n$5,000,000-$7,000,x", "Paid 7,000", "Step 7 failed"),
+        (
+            'Paris, France\n"say \\"hi\\", rate \\".75\\""',
+            "Delta 0.75",
+            "Check 75 rows",
+        ),
         # Other capitals before a number are part of an identifier.
         *(
             (name + number, f"Got {name}{number}", f"Step {number} failed")
@@ -2318,6 +2363,12 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
   assert packet["issue"]["title"] == "withheld"
   assert packet["fix"]["test_steps"] == other
   assert amount not in md and json.dumps(other, ensure_ascii=False) in md
+
+
+def test_range_does_not_join_a_zero_group_across_another_column():
+  rows = evidence_packet._csv_rows("a,b\nx,$5,000-$7,000,250,000")
+  assert ["x", "$5,000-$7,000", "250", "000"] in rows
+  assert all("250,000" not in row for row in rows)
 
 
 def test_long_text_with_many_quotes_is_scanned_once(monkeypatch):
