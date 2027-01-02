@@ -680,7 +680,8 @@ class TestIssue609:
         "AGENT_ERROR", status="ERROR", error_message="quota...[TRUNCATED]"
     )
     d = dossier_from_events(session.rows)
-    assert d.text.count("...[TRUNCATED]") == 5
+    # A failed tool's message is shown once, as its error message.
+    assert d.text.count("...[TRUNCATED]") == 4
     quoted = _quoted(d)
     assert "exit code 0\n12.5" in quoted
     assert "boom" in quoted and "quota" in quoted

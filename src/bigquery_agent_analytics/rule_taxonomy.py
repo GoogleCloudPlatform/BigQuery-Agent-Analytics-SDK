@@ -262,7 +262,9 @@ class ToolStep:
   row when there is none), and the end row (None when none was logged).
   ``invocation_id`` is the invocation the call belongs to.
   ``is_truncated`` is True when the producer flagged either row as clipped
-  or redacted.
+  or redacted. ``result`` is the logged result; the diagnostic of a failed
+  call is in ``error_message``, and in ``result`` only if the writer put it
+  there.
   """
 
   index: int
@@ -785,7 +787,7 @@ def _rule_finalization(facts: SessionFacts) -> Optional[RuleFailureLabel]:
       )
   if reference is not None and not _answer_holds(answer or "", reference):
     for step in facts.compute_steps:
-      if _reference_seen_in(_output(step, facts.profile), reference):
+      if _printed(step, facts.profile, reference):
         outcome = (
             "the run ended without a final response"
             if answer is None
@@ -1070,11 +1072,8 @@ def _pair_tool_calls(
     else:
       call = calls[start]
       paired.add(start)
-    result = content.get("result")
-    if result is None and span.event_type == "TOOL_ERROR":
-      result = _error_text(span.error_message)
     call["tool"] = call["tool"] or tool
-    call["result"] = _text(result)
+    call["result"] = _text(content.get("result"))
     call["status"] = "ERROR" if _is_error(span) else "OK"
     call["error_message"] = _error_text(span.error_message)
     call["span_id"] = call["span_id"] or span_id
@@ -1148,6 +1147,23 @@ def _output(step: ToolStep, profile: ToolProfile) -> str:
   if profile.output_filter is None:
     return step.result
   return profile.output_filter(step.result)
+
+
+def _printed(
+    step: ToolStep, profile: ToolProfile, reference: _Reference
+) -> bool:
+  """Did the call print the reference value?
+
+  The diagnostic of a failed tool is not printed output, and some writers
+  log it as the result too. So a failed tool's result counts only when its
+  error is logged apart and does not show the value itself.
+  """
+  if _tool_failed(step, profile) and (
+      step.error_message is None
+      or _reference_seen_in(step.error_message, reference)
+  ):
+    return False
+  return _reference_seen_in(_output(step, profile), reference)
 
 
 def _summarize_error(text: Optional[str]) -> Optional[str]:

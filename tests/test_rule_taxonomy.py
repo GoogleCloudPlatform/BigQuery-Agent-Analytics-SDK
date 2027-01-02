@@ -20,6 +20,7 @@ BigQuery.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -1209,6 +1210,47 @@ class TestFinalization:
     session.answer(answer)
     labels = _rules(session, reference_answer=reference)
     assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  @pytest.mark.parametrize(
+      "result, fields",
+      [
+          # The ADK plugin logs a failed tool without a result.
+          (None, {"event_type": "TOOL_ERROR", "error_message": "HTTP 404"}),
+          # The bundled tracing writer also keeps the failed response.
+          ({"error": "HTTP 404"}, {"error_message": "HTTP 404"}),
+          ("HTTP 404", {"status": "ERROR"}),
+          ("ERROR: HTTP 404", {}),  # tool_error_pattern
+      ],
+  )
+  def test_seen_ignores_the_diagnostic_of_a_failed_tool(self, result, fields):
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    session.rows[-1].update(fields)
+    session.tool("run_code", {"code": "y"}, "no rows")
+    session.answer("unknown")
+    profile = dataclasses.replace(_PROFILE, output_filter=None)
+    assert _rules(session, reference_answer=404, profile=profile) == ()
+
+  def test_seen_reads_what_a_failed_tool_printed(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    session.rows[-1]["error_message"] = "sandbox lost after 120 s"
+    session.tool("run_code", {"code": "y"}, "exit code 0\nno rows")
+    session.answer("unknown")
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  def test_seen_reads_what_failed_code_printed(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 1\n812.45\nKeyError")
+    session.answer("unknown")
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  def test_a_tool_error_without_a_result_has_none(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "HTTP 404", error=True)
+    (step,) = _steps(session)
+    assert (step.result, step.error_message) == ("", "HTTP 404")
 
   def test_seen_needs_a_reference_answer(self):
     session = _Session().start()

@@ -198,6 +198,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   final response: a number, a string, or every item of a list.
   `FIN-IN-ANSWER` is unchanged, so such a session may have no `finalization`
   label.
+- **The rules no longer read a failed tool's diagnostic as its output (#600)** —
+  a request that failed with `HTTP 404` gave `FIN-SEEN-NOT-REPORTED` for the
+  reference `404`. A failed tool's result now counts as output only when its
+  error is logged apart from it and doesn't show the value itself.
+  `ToolStep.result` is empty for a `TOOL_ERROR` row without a result, so read
+  `ToolStep.error_message` in `checks`, and a dossier shows the message once.
+  This changes the `digest` of the dossier of such a session.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
