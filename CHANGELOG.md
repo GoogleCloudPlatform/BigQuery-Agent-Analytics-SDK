@@ -177,6 +177,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session memory counts a streamed model call once** — with streaming on, ADK
+  logs one `LLM_RESPONSE` per chunk on the call's span, and
+  `BigQuerySessionMemory.get_recent_context()` (and
+  `BigQueryMemoryService.get_session_context()`) applied `LIMIT @max_events` to
+  every chunk, crowding out the session's user message and earlier sessions.
+  The query now collapses `LLM_RESPONSE` rows per `(session_id, trace_id,
+  span_id)` before `LIMIT`, keeping the newest row with text (breaking equal
+  timestamps by text length). Rows without a `trace_id` or `span_id` still
+  count separately. Callers now also need read access to the `trace_id` and
+  `span_id` columns.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
