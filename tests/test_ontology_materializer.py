@@ -1778,41 +1778,63 @@ class TestTablesTogether:
     assert len(ready) == 1
     assert ready_at_request == [True] * 3
 
-  @pytest.mark.parametrize("write_mode", ["batch_load", "streaming"])
-  @pytest.mark.parametrize("failed_tries", [0, 1, 2])
+  @pytest.mark.parametrize("tables", [1, 3])
+  @pytest.mark.parametrize(
+      "operation, tries_per_table",
+      [("create", 1), ("batch_load", 2), ("streaming", 2)],
+  )
   def test_failed_certificate_setup_sends_nothing(
-      self, monkeypatch, failed_tries, write_mode
+      self, monkeypatch, operation, tries_per_table, tables
   ):
     monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
-    client = bigquery.Client(
-        project="p",
-        credentials=AnonymousCredentials(),
-        client_options={
-            "client_cert_source": MagicMock(side_effect=OSError("no cert"))
-        },
-    )
-    graph = TestMaterialize()._make_graph()
-    for write in (
-        lambda mat: mat.create_tables(),
-        lambda mat: mat.materialize_with_status(graph, ["sess1"]),
-    ):
+    spec = _simple_spec()
+    if tables == 1:
+      spec = ResolvedGraph(
+          name="g", entities=spec.entities[:1], relationships=()
+      )
+
+    def write(mat):
+      if operation == "create":
+        mat.create_tables()
+      else:
+        mat.materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])
+
+    # The client is made on the first try, or on any later one up to the last.
+    for failed_tries in range(1 + tables * tries_per_table):
+      client = bigquery.Client(
+          project="p",
+          credentials=AnonymousCredentials(),
+          client_options={
+              "client_cert_source": MagicMock(side_effect=OSError("no cert"))
+          },
+      )
+      mat = OntologyMaterializer(
+          project_id="p",
+          dataset_id="d",
+          spec=spec,
+          write_mode="streaming" if operation == "create" else operation,
+      )
       tries = [RuntimeError("no credentials")] * failed_tries + [client]
-      mat = self._materializer(write_mode=write_mode)
       with (
           patch(
               "bigquery_agent_analytics.ontology_materializer.make_bq_client",
               side_effect=tries,
-          ),
+          ) as make,
           patch.object(AuthorizedSession, "request") as request,
-          patch.object(AuthorizedSession, "close") as close,
+          patch.object(
+              AuthorizedSession, "close", side_effect=OSError("close failed")
+          ) as close,
       ):
         for _ in range(2):  # The second call must not reuse the session.
           # google-auth versions differ in which of the two they raise.
-          with pytest.raises((MutualTLSChannelError, OSError)):
+          with pytest.raises((MutualTLSChannelError, OSError)) as error:
             write(mat)
+          assert "close failed" not in str(error.value)
           assert client._http_internal is None
+      assert make.call_count == failed_tries + 1
       request.assert_not_called()
-      assert close.call_count >= 2
+      if failed_tries == 0:  # Each call stops at once, before any table.
+        assert close.call_count == 2
 
   def test_client_needs_no_http_session(self):
     all_running = threading.Barrier(3, timeout=5)
@@ -1830,8 +1852,9 @@ class TestTablesTogether:
     with patch(
         "bigquery_agent_analytics.ontology_materializer.make_bq_client",
         side_effect=RuntimeError("no credentials"),
-    ):
+    ) as make:
       assert self._materializer().create_tables() == {}
+      assert make.call_count == 1 + len(self._TABLES)
       result = self._materializer(
           write_mode=write_mode
       ).materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])

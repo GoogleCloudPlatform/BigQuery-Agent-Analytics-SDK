@@ -49,6 +49,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import dataclasses
 import datetime
 import logging
@@ -637,9 +638,11 @@ class OntologyMaterializer:
       except Exception:
         # The client keeps a session whose certificate setup failed, and would
         # send the next request without the certificate.
-        session, client._http_internal = client._http_internal, None
+        session = getattr(client, "_http_internal", None)
+        client._http_internal = None
         if session is not None:
-          session.close()
+          with contextlib.suppress(Exception):
+            session.close()
         raise
     return client
 
@@ -776,26 +779,22 @@ class OntologyMaterializer:
     """
     if not tables:
       return {}
-
-    def has_client() -> bool:
-      try:
-        self.bq_client
-      except Exception:
-        if self._bq_client is not None:
-          raise  # Its HTTP session can't be set up: write no table at all.
-        return False
-      return True
-
-    # Create the client and its HTTP session before the threads share them.
-    if has_client():
+    try:
+      # Create the client and its HTTP session before the threads share them.
+      self.bq_client
+    except Exception:
+      if self._bq_client is not None:
+        raise  # Its HTTP session can't be set up: write no table at all.
+    else:
       with ThreadPoolExecutor(min(_TABLE_WORKERS, len(tables))) as pool:
         return dict(zip(tables, pool.map(fn, tables, tables.values())))
 
     # Nothing to share: each table in turn tries again and reports the failure.
     results = {}
     for table_ref, value in tables.items():
-      has_client()
       results[table_ref] = fn(table_ref, value)
+      if self._bq_client is not None:
+        self.bq_client  # Raises if *fn* got a client but no HTTP session.
     return results
 
   # ---- Materialization --------------------------------------------
