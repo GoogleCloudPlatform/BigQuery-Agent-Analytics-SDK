@@ -562,6 +562,32 @@ class TestSessionFacts:
     assert facts.repeats == (2,)
 
   @pytest.mark.parametrize(
+      "content, repeats",
+      [
+          ({"tool": "run_code", "args": {"code": "x"}}, (2, 3)),
+          ({"tool": "run_code", "args": {}}, (2, 3)),
+          ({"tool": "run_code"}, ()),
+          ({"tool": "run_code", "args": None}, ()),
+          ({"tool": "run_code", "args": "[REDACTED]"}, ()),
+          ({"tool": "run_code", "args": {"code": "[REDACTED]"}}, ()),
+          (
+              {"tool": "run_code", "args": {"c": "[REDACTED_SENSITIVE_TEXT]"}},
+              (),
+          ),
+          ({"tool": "run_code", "args": {"c": ["-H x: [REDACTED]"]}}, ()),
+          ({"args": {"code": "x"}}, ()),
+          ({"tool": "[REDACTED]", "args": {"code": "x"}}, ()),
+          (None, ()),
+      ],
+  )
+  def test_repeats_need_the_whole_call(self, content, repeats):
+    session = _Session().start()
+    for _ in range(3):
+      session.add("TOOL_STARTING", content, span_id=f"c{len(session.rows)}")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.repeats == repeats
+
+  @pytest.mark.parametrize(
       "second, duplicate",
       [
           ("Load the rain data file!", True),
@@ -1733,6 +1759,18 @@ class TestIncompleteEvidence:
         _steps(session)[0].span_id,
         "gap_after_span",
     )
+
+  @pytest.mark.parametrize(
+      "content", [None, {"args": {}}, {"tool": "[REDACTED]", "args": {}}]
+  )
+  def test_preview_only_needs_the_name_of_every_tool(self, content):
+    # The call may have been the computation.
+    session = _Session().start()
+    session.tool("preview", {"path": "a.csv"}, "x,y\n1,2")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n2")
+    for row in session.rows[-2:]:
+      row["content"] = content and json.dumps(content)
+    assert _rules(session.answer("2")) == ()
 
   def test_preview_only_needs_compute_tools(self):
     session = _Session().start()

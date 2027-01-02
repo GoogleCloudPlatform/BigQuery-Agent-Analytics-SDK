@@ -223,6 +223,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
   raised `ValueError`, and every other label was lost. Only that rule or check
   now gives no label. The error is still raised when no label is left.
+- **Calls with unknown arguments no longer count as exact repeats (#600)** —
+  calls whose arguments were not logged or were `[REDACTED]` all looked the
+  same, so seven different ones could give `TW-THRASH`. A call now counts as an
+  exact repeat only when its `TOOL_STARTING` row shows the tool and every
+  argument. Repeated calls with the same logged arguments, or with
+  `"args": {}`, still count. `IE-PREVIEW-ONLY` needs the name of every tool the
+  session called.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

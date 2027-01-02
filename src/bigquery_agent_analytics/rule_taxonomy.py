@@ -323,7 +323,8 @@ class SessionFacts:
     ``step``); ``wasted`` is their union, ``waste_ratio`` its share of
     ``run_steps``, and ``top_duplicate`` the run's most repeated purpose.
     Repeats and near-duplicates compare a call with earlier calls of the
-    run that have a TOOL_STARTING row.
+    run that have a TOOL_STARTING row. A call whose tool or arguments were
+    not logged or were redacted (``[REDACTED]``) is never a repeat.
 
   ``compute_steps`` and the rules that ask whether the agent ever called a
   tool, computed or saw a value read the whole session: a follow-up turn
@@ -622,12 +623,18 @@ def collect_session_facts(
   # An end row with no start has no arguments to compare.
   started = [s for s in run_steps if s.row != s.end_row]
   repeats = []
-  seen_calls: set[tuple[Optional[str], str]] = set()
+  seen_calls: set[str] = set()
   for step in started:
-    key = (
-        step.tool,
-        json.dumps(step.args, sort_keys=True, ensure_ascii=False, default=str),
+    key = json.dumps(
+        [step.tool, step.args], sort_keys=True, ensure_ascii=False, default=str
     )
+    # A call whose tool or arguments are unknown can't be known to repeat one.
+    if (
+        step.tool is None
+        or not isinstance(_content(spans[step.row]).get("args"), Mapping)
+        or _withheld(key)
+    ):
+      continue
     if key in seen_calls:
       repeats.append(step.index)
     seen_calls.add(key)
@@ -959,6 +966,8 @@ def _rule_incomplete_evidence(
     return None
   compute = facts.compute_steps
   if not compute:
+    if any(_withheld(s.tool) for s in facts.steps):
+      return None  # it may have been a computation
     return facts.label(
         INCOMPLETE_EVIDENCE,
         "IE-PREVIEW-ONLY",
@@ -1023,6 +1032,11 @@ def _rule_incomplete_evidence(
 
 def _content(span: Span) -> Mapping[str, Any]:
   return span.content if isinstance(span.content, Mapping) else {}
+
+
+def _withheld(text: Optional[str]) -> bool:
+  """Whether ``text`` was not logged, or has a part the writer redacted."""
+  return text is None or "[REDACTED" in text
 
 
 def _not_after(start: Optional[datetime], end: Optional[datetime]) -> bool:
