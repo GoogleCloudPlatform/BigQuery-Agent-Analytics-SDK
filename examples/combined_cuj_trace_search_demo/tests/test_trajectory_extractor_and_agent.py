@@ -23573,6 +23573,24 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           f_edq(fuzz_text, pos, in_escaped_json=esc_flag, edq_memo=None),
       )
 
+    # Every line of a multi-line text gives the same results as on its own.
+    line = r'a=\"1\" "b" c=\"2\" d'
+    alone = [f_edq(line, p, in_escaped_json=True) for p in range(len(line))]
+    for eol in ("\n", "\r\n"):
+      with self.subTest(edq_line_end=eol):
+        text = (line + eol) * 20
+        line_memo: dict[object, object] = {}
+        for base in range(0, len(text), len(line + eol)):
+          self.assertEqual(
+              [
+                  f_edq(
+                      text, base + p, in_escaped_json=True, edq_memo=line_memo
+                  )
+                  for p in range(len(line))
+              ],
+              [edq if edq == -1 else base + edq for edq in alone],
+          )
+
     # 8,000-span bisect timing across forward/reverse/random/interleave plus
     # multi-line 2k vs 8k forward O(N) scaling.
     for variant_8k, seg_8k in (
@@ -23637,7 +23655,9 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
               )
           self.assertLess(statistics.median(rep_times), 3.0)
 
-      ml_block = (seg_8k * 10) + "\n"
+      # Each call looks for the next "\r". Without one it reads to the end of the
+      # text, and that search would dominate the time: the ratio is then 6 to 10.
+      ml_block = (seg_8k * 10) + "\r\n"
       ml_2k = ml_block * 200
       ml_8k = ml_block * 800
       ml_pos_2k = [
@@ -23658,8 +23678,6 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           for p in positions:
             f_edq(line, p, in_escaped_json=True, edq_memo=memo)
 
-        # Each call looks for "\r" up to the end of the text, so the ratio is
-        # about 6 to 7.5 here instead of 4.
         _, _, med_m8, ratio = _timed_scaling(
             _edq_sweep, (ml_2k, ml_pos_2k), (ml_8k, ml_pos_8k)
         )
