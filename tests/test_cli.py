@@ -3901,10 +3901,6 @@ class TestOntologyBuild:
     assert result.exit_code == 1
     assert "Property Graph creation failed" in result.output
 
-  # ------------------------------------------------------------------ #
-  # binding-validate (issue #105 PR 2b)                                  #
-  # ------------------------------------------------------------------ #
-
   @pytest.mark.parametrize("graph", ["created", "failed", "skipped"])
   @pytest.mark.parametrize(
       "delete_error, insert_errors",
@@ -4006,6 +4002,11 @@ class TestOntologyBuild:
           ]
           + (["--skip-property-graph"] if graph == "skipped" else []),
       )
+
+
+# ------------------------------------------------------------------ #
+# binding-validate (issue #105 PR 2b)                                  #
+# ------------------------------------------------------------------ #
 
 
 class TestBindingValidate:

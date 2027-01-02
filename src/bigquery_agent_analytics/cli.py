@@ -1638,7 +1638,8 @@ def ontology_build(
             "Skip CREATE OR REPLACE PROPERTY GRAPH. Use when the caller "
             "owns their own property-graph DDL and only wants the SDK to "
             "populate base tables. CLI exits 0 with "
-            "property_graph_status='skipped:user_requested'."
+            "property_graph_status='skipped:user_requested' if every table "
+            "was written."
         ),
     ),
     validate_binding: bool = typer.Option(
