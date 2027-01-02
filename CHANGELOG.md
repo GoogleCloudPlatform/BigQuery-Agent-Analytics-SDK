@@ -342,6 +342,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   200,000. Credential requests, including the `TOOL_PAUSED` row that ADK logs
   with each one, show only the tool's name. Judge prompts get longer, so token
   use rises with the size of the tool results.
+- **`BatchEvaluator` sees what the agent's tools returned** — it scores tool
+  usage and task completion, but its transcript showed every tool call as an
+  empty line and left out the agent's replies and tool errors. It now follows
+  the same rule as `LLMAsJudge`, with the same limits and the same handling of
+  credential requests, and also reads `LLM_RESPONSE`, `AGENT_RESPONSE`,
+  `A2A_INTERACTION` and `TOOL_ERROR` rows. Its prompts get longer too. Events
+  without a session ID are left out: one of them made the whole batch return
+  no scores. On an events table without the `attributes` column
+  (`payload_column_denylist=["attributes"]`), a credential request can't be
+  told from other tool events, so they all show only the tool's name.
+  Callers now also need read access to the `attributes` and `error_message`
+  columns: if a policy tag denies either one, `evaluate_recent_sessions` logs
+  the error and returns no scores.
 - **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
   `bq-agent-sdk distribution` in the `frequently_asked` and
   `frequently_unanswered` modes added up only the `top_k` questions they
