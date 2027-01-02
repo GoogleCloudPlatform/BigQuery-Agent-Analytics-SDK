@@ -1781,6 +1781,252 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
         ),
         ("a,b\n$5,000,250 $(7 fee)", "Total $5"),
         ("a,b\n$5,000,250 7 9", "Total $5"),
+        *(
+            (f"{header}\n$5,000 {end},x", "Total $5")
+            for header in ("a,b", "a, b")
+            for end in ("7-9", "7 - 9", "7 1e+3")
+        ),
+        # The first group of a range can be a field of its own.
+        *(
+            (row, quote)
+            for row in (
+                "Order, Amount\n$5,101,000-7,000",
+                "Order, Amount\n$5,101,000-$7,000",
+                "Paris, France\n$5,101,000-$7,000",
+                "Order, Amount\n$5,101,000 USD - $7,000",
+                "a, b, c\nx,y,$5,101,000-$7,000",
+                "a,b\n$5,101,000-$7,000,250",
+                "a, b\n$5,101,000-$7,000,250",
+                "a,b,c\n$5,101,000-$7,000,250,x",
+                "a, b, c\n$5,101,000-$7,000,250 USD,x",
+            )
+            for quote in ("Total $5", "Order 101")
+        ),
+        ("Order, Amount\nx,$5,000, 000-$7,000", "Total $5"),
+        ("Order, Amount\nx,$5,000, 000-$7,000", "Total $7"),
+        # The last 000 can start another range.
+        *(
+            (f"{header}\n$5,000-$7,000,000-2", "Total $5")
+            for header in ("a,b", "a, b", "Order, Amount")
+        ),
+        ("a, b\n1,000-2,500.50", "Paid 500.50"),
+        # The number after a range can end in a unit.
+        *(
+            (f"a,b\n$5,000-{end},{group},000 USD", f"Count {group}")
+            for end in ("1000", "05", "0", "000", "1.2", ".5")
+            for group in ("101", "500")
+        ),
+        # The dot in Rs.2 is not a decimal point.
+        *(
+            (f"{header}\n100-{unit}2,500,10,20", quote)
+            for header in ("a,b,c", "a, b, c")
+            for unit in ("Rs.", "RS.", "Fr.", "kr.", "zł.", "руб.", "रु.")
+            for quote in ("Count 500", f"Total {unit}2")
+        ),
+        *(
+            (f"{header}\n$5,000-Rs.2,500,x", "Total Rs.2")
+            for header in ("a,b", "a, b")
+        ),
+        *((f"a,b\n100{dash}Rs.2,500,x", "Count 500") for dash in "–—−"),
+        ("a,b\n$5,000-USD.2,500,101,000 USD", "Count 500"),
+        ("a,b\n100-0.Rs.2,500,x", "Count 500"),
+        ("a,b\n100-5 fooRs.2,500,$7,000", "Total $7"),
+        ("a,b\n$5,000-$.2,500,x", "Total $5"),
+        ("a, b\n101,000 USD,$5,000-.5,500", "Order 101"),
+        ("a,b\n100-$.2,000-2,$5,000-$7,000", "Total $5"),
+        ("a,b\n$5,000-$7,500,100-200", "Total $5"),
+        ("a, b, c\n101,250,000-2,500.50,000", "Count 250"),
+        # A complete range does not take the next column.
+        *(
+            (f"{header}\n{row}", quote)
+            for header in ("a,b,c", "a, b, c")
+            for row, quote in (
+                ("$5,250,000 − $(.75),101,000", "Total $5"),
+                ("$5,250,000 — US$(7 fee),101,000", "Count 250"),
+                ("$5,250,000 - £(.75),101,000", "Count 250"),
+                ("$5,000.50 – $7 USD,101,000", "Total $5"),
+            )
+        ),
+        *(
+            (f"{header}\n{row},101,000 USD", "Total $5")
+            for header in ("a,b", "a, b")
+            for row in ("$5,000 / US$7 USD", "USD 5,000−CA$(-7)")
+        ),
+        # A short row can hold two prices beside a decimal comma.
+        *(
+            (f"{header}\n{cell},$5,101,{end}", quote)
+            for header in ("a,b,c", "a, b, c")
+            for cell in ("1.234,56 €", "85,92")
+            for end in ("250 USD", "000,250 USD", "000 US$", "000-$7,000")
+            for quote in ("Total $5", "Order 101")
+        ),
+        *(
+            (f"order_id,fee,note\n18,101,000 {unit},$5,250 {unit}", quote)
+            for unit in ("US$", "kr.", "USD")
+            for quote in ("Count 18", "Count 250")
+        ),
+        *(
+            (f"a,b,c\nx,$2,250,101 {unit}", "Total $2")
+            for unit in ("Rs.", "US$")
+        ),
+        # The comma in a place or a date does not separate fields.
+        *(
+            (f"a,b\n{text},$5,101,000 USD", quote)
+            for text in ("Paris, France", "Jan 1, 2026")
+            for quote in ("Total $5", "Order 101")
+        ),
+        # A range can have a price at its start only, as in $500-1,000.
+        *(
+            (f"{header}\n{row},$47,120", quote)
+            for header in ("price_range,fee,qty", "price_range, fee, qty")
+            for row in (
+                "$500-1,000",
+                "$500–1,000",
+                "$1.50 - 1,250",
+                "USD 500-1,000",
+                "Rs.500-1,000",
+                "500 USD-1,000",
+            )
+            for quote in ("Total $47", "Count 120")
+        ),
+        *(
+            (f"{header}\n5,250 US$,$47,120", quote)
+            for header in ("total,fee,qty", "total, fee, qty")
+            for quote in ("Total $47", "Count 120")
+        ),
+        # A date or an identifier is not such a range, so 000 can be a field.
+        *(
+            (f"a,b\n{text}-1,000,$47,120", quote)
+            for text in ("2026-01", "SKU100", "555-0100", "fooUSD 500", "9$5")
+            for quote in ("Total $47", "Count 120")
+        ),
+        *(
+            (f"{header}\n{text}-1,000,$47,120", quote)
+            for header in ("a,b", "price_range,fee")
+            for text in (
+                "2026-01-$5",
+                "2026-01-USD 5",
+                "2026/01/$5",
+                "2026–01–$5",
+                "kr5",
+                "rs5",
+                "fr5",
+                "Rs500",
+                "5US$500",
+                "foo$500",
+                "ITEM$500",
+                "0.USD 500",
+                "0.$500",
+                "0.-$500",
+                "USD.500",
+            )
+            for quote in ("Total $47", "Count 120")
+        ),
+        # A country prefix, a period, a space, or a sign can be in the price.
+        *(
+            (f"price_range,fee,qty\n{price}-1,000,$47,120", quote)
+            for price in (
+                "US$500",
+                "CA$500",
+                "USD$500",
+                "kr.5",
+                "Rs 500",
+                "-$500",
+                "$.50",
+            )
+            for quote in ("Total $47", "Count 120")
+        ),
+        # The letters right after the digits may not belong to the $.
+        *(
+            (f"{header}\n{row}", "Total $1")
+            for header in ("a,b", "a, b", "Paris, France")
+            for row in (
+                "$5,250,000US$,$1,234,567.89",
+                "$1,234,567.89,$5,101,000US$",
+                "$5,000US$,$1,234",
+                "101,000US$,$1,234",
+                "$5,000US$(net),$1,234",
+                "$5,250,000US$(net),$1,234,567.89",
+            )
+        ),
+        *(
+            (f"{header}\n{row}", "Total $5")
+            for header in ("a,b", "a, b", "Order, Amount")
+            for row in (
+                "$5,000US$,x",
+                "$5,000US$ net,x",
+                "$5,250US$,x",
+                "$5,000US$,000-2",
+                "$5,000US$,000-.5",
+                "$5,000US$,1,234 USD",
+                "$5,000US$,1,234 Rs.",
+                "$5,250,000US$,101,000 USD",
+                "$5,250,000US$,101,000€",
+                "$5,000foo$,x",
+                "$5,000 foo$,x",
+            )
+        ),
+        ("a,b\n$5,000,250foo$,x", "Count 250"),
+        *(
+            (
+                f"a, b, c\n000 7-9,000{unit},$5,000 USD - (7 fee),000-$2,000",
+                "Total $2",
+            )
+            for unit in ("US$", "foo$")
+        ),
+        # Text right after the dot is not part of a unit such as USD.
+        *(
+            (f"{header}\n$5,000 USD.{end},x", "Total $5")
+            for header in ("a,b", "a, b")
+            for end in ("x5", "foo", ".")
+        ),
+        *(
+            (
+                f"{header}\n100-$2,500,$1,234,567.89,$5,250,000US$",
+                "Total $1",
+            )
+            for header in ("a,b,c", "a, b, c")
+        ),
+        # A second number can have a sign, a fraction or an exponent.
+        *(
+            (f"{header}\n$5,000{end}", "Total $5")
+            for header in ("a,b", "a, b")
+            for end in (
+                " $ (-7 fee),x",
+                ",250 $(-7 fee)",
+                ",250 Rs. (-7 fee)",
+                ",250 Rs. (7 fee)",
+                ",250 USD —7 fee",
+                ",250 USD — 7 fee",
+                ",250 USD - (7 fee)",
+                " USD - (7 fee),x",
+                " USD — (7 fee),x",
+                " 1e–2,x",
+                " 7 -9,x",
+                " 7 .5,x",
+                ",250 7 1e+3",
+                ",250 7 -9",
+                ",250 7 .5",
+            )
+        ),
+        # The end of a range can be a decimal, or digits and a unit.
+        *(
+            (f"{header}\n$5,000-$7.5,000", "Total $5")
+            for header in ("a,b", "a, b")
+        ),
+        # The quoted cell can hold JSON or a line break.
+        *(
+            (f"{header}\n{json.dumps(cell)}", "Paid 5,000")
+            for header in ("a,b", "a, b")
+            for cell in (
+                '["$5,000-2"]',
+                '{"a": "$5,000-2"}',
+                "$5,000-2\n",
+                "$5,000-2\nok",
+                "ok\r\n$5,000-2",
+                'say "hi", $5,000-2\ndone',
+            )
+        ),
         ("Order 101", "a, b, c\n1,2,SKU101,000"),
         ("Order 101", "a, b, c\nSKU101,000,$5,000"),
         ("Rated by O'Brien", "See rated by O'Brien"),
@@ -2334,6 +2580,118 @@ def test_private_amount_after_punctuation(reference, quote):
         ("a,b\n101,000 USD-$7,000", "Paid 7,000", "Step 7 failed"),
         ("a, b\n$5,000,000-$7,000,x", "Paid 5,000,000", "Step 5 failed"),
         ("a, b\n$5,000,000-$7,000,x", "Paid 7,000", "Step 7 failed"),
+        ("Paris, France\n$5,000-7,000", "Paid 5,000", "Step 5 failed"),
+        ("Paris, France\n$5,000-7,500", "Paid 7,500", "Step 5 failed"),
+        ("a, b\n1,000-2,500 USD", "Paid 2,500", "Step 1 failed"),
+        ("Order, Amount\n101,000-2,500€", "Paid 2,500", "Order 101"),
+        # A date after a price is not a second price.
+        ("a,b\n$5,000 2026-01-02,x", "Paid 5,000", "Step 5 failed"),
+        # A unit can end in a dot or start with letters.
+        *(
+            (f"{header}\n{price},x", "Paid 5,000", "Step 5 failed")
+            for header in ("a,b", "a, b")
+            for price in (
+                "5,000 Rs.",
+                "5,000 kr.",
+                "$5,000 Rs.",
+                "$5,000 USD.",
+                "$5,000 US$",
+                "$5,000,000 US$",
+                "CA$5,000,000 CA$",
+            )
+        ),
+        *(
+            (f"{header}\nx,$5,000-$7,000 US$", "Paid 7,000", "Step 7 failed")
+            for header in ("a,b", "a, b")
+        ),
+        # A full row leaves no room to divide the price.
+        *(
+            (f"{header}\n{row}", amount, other)
+            for header in ("a,b", "a, b", "Order, Amount")
+            for row, amount, other in (
+                ("x,$5,101,000 USD", "Paid 5,101,000", "Step 5 failed"),
+                ("x,$5,101,000 USD", "Paid 5,101,000", "Order 101"),
+                ("£42,250,000€,x", "Paid 42,250,000", "Step 42 failed"),
+            )
+        ),
+        *(
+            (f"{header}\n{price},x", "Paid 5,250", "Step 5 failed")
+            for header in ("a,b", "a, b")
+            for price in ("$5,250 US$", "5,250 Rs.", "$5,250 kr.")
+        ),
+        *(
+            (f"{header}\n100-200,$5,000-$7,500", "Paid 7,500", "Step 5 failed")
+            for header in ("a,b", "a, b")
+        ),
+        # The 100-200 is a field after the 000 of a range.
+        *(
+            (f"{header}\n{row},100-200", "Paid 5,000", other)
+            for header in ("a,b", "a, b", "Order, Amount")
+            for row, other in (
+                ("$5,000-$7,000", "Step 5 failed"),
+                ("$5,000-$7,000,000", "Step 7 failed"),
+            )
+        ),
+        *(
+            (f"{header}\n$1,000-$2,000,100-200", "Paid 2,000", other)
+            for header in ("price_band,units", "price_band, units")
+            for other in ("Step 1 failed", "Step 2 failed")
+        ),
+        *(
+            (f"{header}\nannual,$1,250,000 USD", "Paid 1,250,000", other)
+            for header in ("item,amount", "item, amount")
+            for other in (
+                "Step 1 failed",
+                "Audit the first 250 rows",
+                "SELECT * FROM t LIMIT 250",
+            )
+        ),
+        *(
+            (f"{header}\nannual,$1,250,{end}", f"Paid 1,250,{end[:3]}", other)
+            for header in ("item,amount", "item, amount")
+            for end in ("500 USD", "000-$2,500,000")
+            for other in ("Step 1 failed", "Audit the first 250 rows")
+        ),
+        ("a,b\nx,$5,000 US$", "Paid 5,000", "Step 5 failed"),
+        ("a,b\nfee 5US$,$1,000", "Paid 1,000", "Step 1 failed"),
+        # Two complete cells fill the row, so the 47 and the 120 are not fields.
+        *(
+            (f"{header}\n$500-1,000,$47,120", "Paid 47,120", other)
+            for header in ("price_range,fee", "price_range, fee")
+            for other in ("Total $47", "Count 120")
+        ),
+        # The 000-2 can be a field, but the first range is complete.
+        *(
+            (
+                f"{header}\n$1,000-$2,000,$5,000-$7,000,000-2",
+                "Total $7",
+                other,
+            )
+            for header in ("a,b", "a, b")
+            for other in ("Step 1 failed", "Step 2 failed")
+        ),
+        *(
+            (
+                f"{header}\n$1,000-$2,000,$5,000 items 10-$7,000,000-2",
+                "Total $7",
+                other,
+            )
+            for header in ("a,b", "a, b")
+            for other in ("Step 1 failed", "Step 2 failed")
+        ),
+        *(
+            (f"{header}\n1,000-2,000 mm", "Paid 1,000", "Step 1 failed")
+            for header in ("a, b", "Order, Amount")
+        ),
+        *(
+            (
+                f"{header}\n250,000,$5,000-$7,000,100-200",
+                "Paid 7,000",
+                "Step 5 failed",
+            )
+            for header in ("a,b,c", "a, b, c")
+        ),
+        ("a,b\nx,101,000 kr.", "Paid 101,000", "Order 101"),
         (
             'Paris, France\n"say \\"hi\\", rate \\".75\\""',
             "Delta 0.75",
@@ -2472,6 +2830,15 @@ def test_quoted_fraction_after_table_separator(amount):
   )
   assert json.loads(raw)["issue"]["title"] == "withheld"
   assert json.dumps(title) not in md
+
+
+def test_quoted_fraction_in_a_csv_title_does_not_supply_its_digits():
+  title = 'Paris, France\n"say \\"hi\\", rate \\".75\\""'
+  raw, md = build_evidence_packet(
+      [_example(reference_answer="Check 75 rows")], title=title
+  )
+  assert json.loads(raw)["issue"]["title"] == title
+  assert json.dumps(title) in md
 
 
 def test_bare_reference_takes_precedence_over_unit():
