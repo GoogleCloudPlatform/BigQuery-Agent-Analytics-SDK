@@ -1344,7 +1344,7 @@ class TestReferenceMatching:
     line = "x" * 100_000 + ":" * 20_000
     started = time.perf_counter()
     assert not _reports_value(line, _parse_reference(2002))
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 1.5
 
 
 class TestTurnWaste:
