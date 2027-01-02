@@ -516,6 +516,17 @@ def _is_zero_dimensional_numpy_array(value: Any) -> bool:
   return isinstance(value, ndarray) and value.ndim == 0
 
 
+def _is_plain_empty_numpy_array(value: Any) -> bool:
+  """Returns whether value is a NumPy array of length 0, not a subclass."""
+  # Inspect the type to avoid touching a lazily loaded NumPy module.
+  cls = type(value)
+  return (
+      cls.__module__ == "numpy"
+      and cls.__name__ == "ndarray"
+      and value.shape[:1] == (0,)
+  )
+
+
 def _is_json_text(value: Any, converted: Any) -> bool:
   """Returns whether converted row input should use JSON text decoding."""
   if not isinstance(converted, str):
@@ -1531,6 +1542,8 @@ class Span:
       for key in ("text_summary", "response", "text", "raw"):
         value = content.get(key)
         if isinstance(value, empty_types) and not value:
+          continue
+        if _is_plain_empty_numpy_array(value):
           continue
         # The reader for error text also fits here: it gives None for a
         # missing value and never raises.
