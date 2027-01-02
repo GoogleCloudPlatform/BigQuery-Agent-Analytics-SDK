@@ -121,6 +121,10 @@ DENSE_SERIES_MIN = 20
 YEAR_RANGE = (1800, 2100)
 # ToolProfile patterns are searched in this much of each end of a result.
 PATTERN_SEARCH_CHARS = 4000
+_CUT_SEARCH_CHARS = 500
+# A letter, so that a word cut in two doesn't end here, and a NUL, so that a
+# line doesn't.
+_CUT_MARK = "\u16a0\0\n\0\u16a0"
 
 _CALL_LIMIT_RE = re.compile(r"Max number of llm calls|LlmCallsLimitExceeded")
 _CALL_LIMIT_SIZE_RE = re.compile(r"limit of `?(\d+)`? exceeded")
@@ -150,12 +154,7 @@ _STOPWORD_ANSWERS = frozenset(
     {"yes", "no", "true", "false", "nan", "none", "null"}
 )
 _TOOL_END_EVENTS = ("TOOL_COMPLETED", "TOOL_ERROR")
-_RUN_END_EVENTS = (
-    "INVOCATION_COMPLETED",
-    "INVOCATION_ERROR",
-    "AGENT_COMPLETED",
-    "AGENT_ERROR",
-)
+_INVOCATION_ENDS = ("INVOCATION_COMPLETED", "INVOCATION_ERROR")
 _TOOL_EVENTS = ("TOOL_STARTING",) + _TOOL_END_EVENTS
 _MISSING_ERROR_TEXT = frozenset({"nat"})
 
@@ -244,8 +243,9 @@ class ToolProfile:
     failed_call_pattern: regex; a compute result it matches means the
       agent's code ran but failed (for example a nonzero exit code).
       Both patterns are ``str`` and see only the first and the last
-      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a longer result, so a
-      match in its middle is missed.
+      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a long result, or a few
+      hundred more, as if the rest were not there. So a match in its middle
+      is missed.
     output_filter: maps a compute result to the part the agent's code
       printed (for example dropping an exit-code header or stderr).
   """
@@ -325,8 +325,9 @@ class SessionFacts:
     neither, the outermost agent of the last turn has an AGENT_COMPLETED row
     and every row from it onward is not an error. An error has ERROR status,
     an event type ending in _ERROR or a populated error message.
-  * ``call_limit_hit``: the run did not complete and a row since its last
-    INVOCATION_STARTING reports the LLM call limit.
+  * ``call_limit_row``: the first row since the run's last
+    INVOCATION_STARTING that reports the LLM call limit, if the run did not
+    complete; ``call_limit_hit`` says whether there is one.
   * ``abort_row``: the row of the error that stopped a run that neither
     completed nor hit the call limit. That is the first error, outside the
     tool rows, after the run's last model response, successful tool call
@@ -355,7 +356,7 @@ class SessionFacts:
   final_response: Optional[str]
   invocation_id: Optional[str]
   completed: bool
-  call_limit_hit: bool
+  call_limit_row: Optional[int]
   abort_row: Optional[int]
   reference_answer: Any
   profile: ToolProfile
@@ -364,6 +365,10 @@ class SessionFacts:
   near_duplicates: tuple[int, ...]
   wasted: tuple[int, ...]
   top_duplicate: Optional[tuple[str, int]]
+
+  @property
+  def call_limit_hit(self) -> bool:
+    return self.call_limit_row is not None
 
   @property
   def waste_ratio(self) -> float:
@@ -600,11 +605,13 @@ def collect_session_facts(
       attempt = []
     attempt.append(i)
   completed = _run_completed([spans[i] for i in attempt])
-  call_limit_hit = not completed and any(
-      _CALL_LIMIT_RE.search(_message(spans[i])) for i in attempt
-  )
+  call_limit_row = None
+  if not completed:
+    call_limit_row = next(
+        (i for i in attempt if _CALL_LIMIT_RE.search(_message(spans[i]))), None
+    )
   abort_row = None
-  if not completed and not call_limit_hit:
+  if not completed and call_limit_row is None:
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
     # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
@@ -689,7 +696,7 @@ def collect_session_facts(
       final_response=final_response,
       invocation_id=invocation_id,
       completed=completed,
-      call_limit_hit=call_limit_hit,
+      call_limit_row=call_limit_row,
       abort_row=abort_row,
       reference_answer=reference_answer,
       profile=profile,
@@ -723,54 +730,100 @@ def _run_order(
     spans: Sequence[Span],
     times: Sequence[Optional[datetime]],
 ) -> list[int]:
-  """``rows`` by time, with the starts and transfers of a tie put in place.
+  """``rows`` by time, and rows logged at one time by what they say.
 
   The session query breaks timestamp ties by ``event_type``, so an end or an
-  error can sort before the start it belongs to, and a transfer after the
-  agent it starts. In a tie, the starts go first, but after the last row that
-  ends what was already running: that start belongs to the next attempt or
-  turn. Other rows keep their order, and so do all rows when one has no
-  timestamp.
+  error can sort before the start it belongs to. All rows keep their order
+  when one has no timestamp.
   """
   if any(times[i] is None for i in rows):
     return list(rows)
   order: list[int] = []
-  running: set[tuple[str, Optional[str]]] = set()
-
-  def scope(i: int) -> tuple[str, Optional[str]]:
-    kind = str(spans[i].event_type).split("_")[0]
-    return kind, _usable_text(spans[i].agent) if kind == "AGENT" else None
-
-  def rank(i: int) -> int:
-    if _is_transfer(spans[i]):  # from the agent that is running, if any
-      return 2 if any(kind == "AGENT" for kind, _ in running) else 4
-    return {"INVOCATION_STARTING": 0, "TOOL_STARTING": 1}.get(
-        spans[i].event_type, 3
-    )
-
-  def ends(i: int) -> bool:
-    return spans[i].event_type in _RUN_END_EVENTS and scope(i) in running
-
+  running: set[Optional[str]] = set()  # agents
+  invocation_open = False
   for _, group in itertools.groupby(
       sorted(rows, key=times.__getitem__), key=times.__getitem__
   ):
     tied = list(group)
     if len(tied) > 1:
-      moved, rest = [], []
-      for i in tied:
-        start = str(spans[i].event_type).endswith("_STARTING")
-        (moved if start or _is_transfer(spans[i]) else rest).append(i)
-      cut = max((n for n, i in enumerate(rest, 1) if ends(i)), default=0)
-      tied = rest[:cut] + sorted(moved, key=rank) + rest[cut:]
+      rank = _tie_ranks(tied, spans, running, invocation_open)
+      tied.sort(key=rank.__getitem__)
     order += tied
     for i in tied:
-      if str(spans[i].event_type).startswith("INVOCATION_"):
+      event, agent = spans[i].event_type, _usable_text(spans[i].agent)
+      if event in ("INVOCATION_STARTING",) + _INVOCATION_ENDS:
         running.clear()
-      if spans[i].event_type in ("INVOCATION_STARTING", "AGENT_STARTING"):
-        running.add(scope(i))
-      elif spans[i].event_type in _RUN_END_EVENTS:
-        running.discard(scope(i))
+        invocation_open = event == "INVOCATION_STARTING"
+      elif event == "AGENT_STARTING":
+        running.add(agent)
+      elif event == "AGENT_COMPLETED" or _is_transfer(spans[i]):
+        running.discard(agent)  # who hands over logs no AGENT_COMPLETED
   return order
+
+
+def _tie_ranks(
+    tied: Sequence[int],
+    spans: Sequence[Span],
+    running: set[Optional[str]],
+    invocation_open: bool,
+) -> dict[int, int]:
+  """Where each row logged at one time goes; rows of one rank keep their order.
+
+  ``running`` and ``invocation_open`` say what started earlier and did not end.
+  What ends here and was running belongs to the last attempt or turn, so it
+  goes before the starts. Errors go after them: one that is read too early
+  would be lost.
+  """
+  first: dict[tuple[Optional[str], Optional[str]], int] = {}
+  for i in tied:
+    first.setdefault((spans[i].event_type, _usable_text(spans[i].agent)), i)
+  starts = {
+      a: i for (event, a), i in first.items() if event == "AGENT_STARTING"
+  }
+  ends = {a: i for (event, a), i in first.items() if event == "AGENT_COMPLETED"}
+  transfer = next((i for i in tied if _is_transfer(spans[i])), None)
+  resumed = any(spans[i].event_type == "INVOCATION_STARTING" for i in tied)
+
+  rank = dict.fromkeys(tied, 6)
+  for i in tied:
+    event = spans[i].event_type
+    if event == "INVOCATION_STARTING":
+      rank[i] = 1
+    elif event == "TOOL_STARTING":  # it names the agent of a transfer
+      rank[i] = 2
+    elif event == "AGENT_STARTING":
+      rank[i] = 3 if transfer is None else 5
+    elif _is_transfer(spans[i]):
+      rank[i] = 4
+    elif event == "AGENT_ERROR":  # after what led to it
+      rank[i] = 7
+    elif event in _INVOCATION_ENDS:
+      rank[i] = 8
+  if transfer is not None and starts:
+    # The agent that hands over starts before, the others after the transfer.
+    sender = _usable_text(spans[transfer].agent)
+    if sender in starts:
+      rank[starts[sender]] = 3
+    elif not running:
+      rank[next(iter(starts.values()))] = 3
+  if starts or resumed:
+    for agent in running & ends.keys():
+      rank[ends[agent]] = 0
+  if resumed and invocation_open:
+    end = next(
+        (i for i in tied if spans[i].event_type in _INVOCATION_ENDS), None
+    )
+    if end is not None:
+      rank[end] = 0
+      # The agent's error is the invocation's error, logged twice.
+      for i in tied:
+        if (
+            spans[i].event_type == "AGENT_ERROR"
+            and spans[end].event_type == "INVOCATION_ERROR"
+            and _message(spans[i]) == _message(spans[end])
+        ):
+          rank[i] = 0
+  return rank
 
 
 def _run_completed(run: Sequence[Span]) -> bool:
@@ -785,30 +838,26 @@ def _run_completed(run: Sequence[Span]) -> bool:
   sub-agents. After ``transfer_to_agent`` only the agent that took over logs
   AGENT_COMPLETED, so from there that one counts.
   """
-  ends = [
-      s
-      for s in run
-      if s.event_type in ("INVOCATION_COMPLETED", "INVOCATION_ERROR")
-  ]
+  ends = [s for s in run if s.event_type in _INVOCATION_ENDS]
   if ends:
     return not _is_error(ends[-1])
   completed = False
   outer: Optional[str] = None  # also None when its row has no name
   outer_open = False  # it started and did not complete yet
   below: set[Optional[str]] = set()  # the agents that started under it
-  target: Optional[str] = None  # of the last call of transfer_to_agent
+  target: Optional[str] = None  # of a transfer_to_agent call that is running
   for span in run:
     agent = _usable_text(span.agent)
     content = _content(span)
+    transfer_call = content.get("tool") == "transfer_to_agent"
     if _is_transfer(span):
       # Without a target, the first agent to start from here takes over.
-      outer = _usable_text(content.get("to_agent")) or target
+      outer = target if transfer_call else _usable_text(content.get("to_agent"))
       completed, outer_open, below = False, outer is not None, set()
-    elif span.event_type == "TOOL_STARTING":
-      if content.get("tool") == "transfer_to_agent":
-        args = content.get("args")
-        args = args if isinstance(args, Mapping) else {}
-        target = _usable_text(args.get("agent_name"))
+    if transfer_call:
+      args = content.get("args") if span.event_type == "TOOL_STARTING" else None
+      args = args if isinstance(args, Mapping) else {}
+      target = _usable_text(args.get("agent_name"))
     elif span.event_type == "AGENT_STARTING":
       if outer_open and agent != outer:
         below.add(agent)
@@ -976,15 +1025,7 @@ def _waste_summary(facts: SessionFacts) -> str:
 def _rule_turn_waste(facts: SessionFacts) -> Optional[RuleFailureLabel]:
   steps = facts.run_steps
   if facts.call_limit_hit:
-    message = next(
-        (
-            _message(s)
-            for s in reversed(facts.spans)  # the last attempt's
-            if facts.in_run(_usable_text(s.invocation_id))
-            and _CALL_LIMIT_RE.search(_message(s))
-        ),
-        "",
-    )
+    message = _message(facts.spans[facts.call_limit_row])
     size = _CALL_LIMIT_SIZE_RE.search(message)
     cap = f"{size.group(1)}-call" if size else "LLM call"
     confidence = 0.85 if facts.waste_ratio >= CALL_CAP_WASTE_RATIO else 0.65
@@ -1298,20 +1339,28 @@ def _matches(pattern: Optional[str], result: str) -> bool:
 
   ``re`` has no timeout, and ``.*failed`` takes minutes on one line of 500 KB.
   So only the ends of a long result are searched, where tools put an exit
-  code or an error. Where they were cut, ``^``, ``$`` and ``\\b`` can match by
-  mistake, so a match counts only if the whole result has it there too.
+  code or an error. They are searched as one text, so ``\\A`` and ``\\Z`` still
+  mean the ends of the result.
   """
-  if pattern is None:
-    return False
-  regex = re.compile(pattern)
-  tail = len(result) - PATTERN_SEARCH_CHARS
-  if tail <= PATTERN_SEARCH_CHARS:
-    return regex.search(result) is not None
-  ends = result[:PATTERN_SEARCH_CHARS] + "\n" + result[tail:]
-  # search() still sees what is before its start, but not what is after its end.
-  return regex.search(result, tail) is not None or any(
-      m.start() < PATTERN_SEARCH_CHARS and regex.match(result, m.start())
-      for m in regex.finditer(ends)
+  return pattern is not None and re.search(pattern, _ends(result)) is not None
+
+
+def _ends(text: str) -> str:
+  """``text``, or its two ends of at least PATTERN_SEARCH_CHARS if it is long.
+
+  They are cut at a line break or else a space, if one is near, so that no
+  word is split. The mark between them is no line break or word end.
+  """
+  size, near = PATTERN_SEARCH_CHARS, _CUT_SEARCH_CHARS
+  if len(text) <= 2 * (size + near):
+    return text
+  after, before = text[size : size + near], text[-size - near : -size]
+  head = [n + 1 for n in (after.find("\n"), after.find(" ")) if n >= 0]
+  tail = [n - near for n in (before.rfind("\n"), before.rfind(" ")) if n >= 0]
+  return (
+      text[: size + (head[0] if head else near)]
+      + _CUT_MARK
+      + text[-size + (tail[0] if tail else -near) :]
   )
 
 
@@ -1614,8 +1663,10 @@ def _answer_holds(answer: str, reference: _Reference) -> bool:
         _close_at(value, reference.value, reference.decimals)
         for value, _ in _numbers_in(_UNIT_GAP_RE.sub(" ", answer))
     )
-  # The choice "(A)" and the country "US" are common words in lower case.
   value = " ".join(_WORD_RE.findall(reference.value))
+  if not value:  # only punctuation, such as "+"
+    return bool(reference.value.strip()) and reference.value.strip() in answer
+  # The choice "(A)" and the country "US" are common words in lower case.
   short = len(value) <= 2 and value != value.lower()
   words = _WORD_RE.findall if short else _tokens
   value = " ".join(words(reference.value))

@@ -267,6 +267,17 @@ class TestOutcome:
     outcome = d.text[slice(*d.sections["outcome"])]
     assert "Max number of llm calls limit of `30` exceeded" in outcome
 
+  def test_call_limit_of_the_last_attempt(self):
+    message = "Max number of llm calls limit of `{}` exceeded"
+    session = Session().start()
+    session.add("INVOCATION_ERROR", error_message=message.format(10))
+    session.add("INVOCATION_STARTING")
+    session.add("INVOCATION_ERROR", error_message=message.format(30))
+    d = dossier_from_events(session.rows)
+    outcome = d.text[slice(*d.sections["outcome"])]
+    assert message.format(30) in outcome
+    assert message.format(10) not in outcome
+
   def test_abort_shows_error_message(self):
     session = Session().start().tool("t", {}, "r")
     session.add(

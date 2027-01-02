@@ -60,9 +60,7 @@ import re
 from typing import Any, Optional
 
 from .evalbench import _usable_text
-from .rule_taxonomy import _CALL_LIMIT_RE
 from .rule_taxonomy import _error_text
-from .rule_taxonomy import _message
 from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import SessionFacts
 from .rule_taxonomy import ToolProfile
@@ -765,15 +763,7 @@ def _outcome(facts: SessionFacts, limit: int) -> list[str]:
     lines.append("The run completed.\n")
   elif facts.call_limit_hit:
     lines.append("The run stopped at the LLM call limit:\n")
-    message = next(
-        (
-            span.error_message
-            for span in facts.spans
-            if facts.in_run(_usable_text(span.invocation_id))
-            and _CALL_LIMIT_RE.search(_message(span))
-        ),
-        None,
-    )
+    message = facts.spans[facts.call_limit_row].error_message
     lines.extend(_logged_block([_value(message)], limit, "(no message)"))
   elif facts.abort_row is not None:
     span = facts.spans[facts.abort_row]

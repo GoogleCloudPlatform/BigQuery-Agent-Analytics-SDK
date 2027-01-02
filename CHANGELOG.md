@@ -214,13 +214,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an invocation that was resumed still counted as completed from its first
   attempt's `INVOCATION_COMPLETED`, which hid the error that stopped it. Only
   rows since the last `INVOCATION_STARTING` count now, also for the LLM call
-  limit. Without an
+  limit, whose row is the new `SessionFacts.call_limit_row`. Without an
   `INVOCATION_COMPLETED` or `INVOCATION_ERROR` row, a sub-agent's
   `AGENT_COMPLETED` no longer completes the run while the agent above it is
   still open, except after `transfer_to_agent`. A last tool result that matches
   `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
   there, as a `TOOL_ERROR` row does, and a dossier shows that result under
-  Outcome.
+  Outcome. Rows logged at one time are read in the order they must have
+  happened, not by event type.
 - **`label_failed_session_rules()` keeps the other labels when one has no
   `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
   raised `ValueError`, and every other label was lost. Only that rule or check
@@ -237,11 +238,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the data file" on nine files gave `TW-THRASH`. Purposes are now compared only
   between calls with the same `ToolProfile.path_arg` value or, when neither
   call has one, the same tool.
-- **`ToolProfile` patterns can no longer hang on a long result (#600)** —
+- **`ToolProfile` patterns no longer search all of a long result (#600)** —
   `tool_error_pattern` and `failed_call_pattern` were searched in the whole
   result, where a pattern such as `.*failed` takes minutes on a 500 KB line.
-  They now see only the first and last 4,000 characters of a longer result, so
-  a match in its middle is missed. A bytes pattern raises `TypeError` when the
+  Of more than 9,000 characters they now see the first and the last 4,000, or
+  a few hundred more, so a match in the middle is missed. A bytes pattern raises `TypeError` when the
   profile is made, not at the first search.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
