@@ -136,6 +136,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`materialize-window` and `ontology-build` write the graph tables
+  together** — each table waited for every step of the one before it: a
+  staging load, delete and insert in `materialize-window`, and a delete and
+  streaming insert in `ontology-build`, which also creates the tables this
+  way. Up to eight tables now run at a time. The jobs, their order on each
+  table and the results are the same. If the client's HTTP session can't be
+  set up, for example because its certificate is missing, the error is now
+  raised before any table is written. Before, only the first request failed
+  and the rest were sent without the certificate.
+
 - **Vector-search numeric arguments are validated strictly (#898)** —
   `search(since_days=0)`, which previously omitted the recency filter, now
   raises `ValueError`, as do float or string values for `top_k` and

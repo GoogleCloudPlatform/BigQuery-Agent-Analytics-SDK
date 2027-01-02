@@ -47,11 +47,14 @@ Example usage::
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import dataclasses
 import datetime
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 import uuid
 
 from google.cloud import bigquery
@@ -80,6 +83,9 @@ def _ensure_resolved(spec):
 from .resolved_spec import ResolvedRelationship
 
 logger = logging.getLogger("bigquery_agent_analytics." + __name__)
+
+# Tables written at once. The BigQuery client keeps up to 10 connections.
+_TABLE_WORKERS = 8
 
 
 # ------------------------------------------------------------------ #
@@ -610,7 +616,7 @@ class OntologyMaterializer:
 
   @property
   def bq_client(self) -> bigquery.Client:
-    """Lazily initializes the BigQuery client."""
+    """Lazily initializes the BigQuery client and its HTTP session."""
     if self._bq_client is None:
       self._bq_client = make_bq_client(self.project_id, location=self.location)
     elif isinstance(self._bq_client, bigquery.Client) and not isinstance(
@@ -625,7 +631,20 @@ class OntologyMaterializer:
             "or pass a LabeledBigQueryClient directly."
         )
         self._warned_unlabeled_client = True
-    return self._bq_client
+    client = self._bq_client
+    if isinstance(client, bigquery.Client):
+      try:
+        client._http
+      except Exception:
+        # The client keeps a session whose certificate setup failed, and would
+        # send the next request without the certificate.
+        session = getattr(client, "_http_internal", None)
+        client._http_internal = None
+        if session is not None:
+          with contextlib.suppress(Exception):
+            session.close()
+        raise
+    return client
 
   def _table_ref(self, binding_source: str) -> str:
     """Resolve a binding source to a fully qualified table reference."""
@@ -726,16 +745,14 @@ class OntologyMaterializer:
     """
     table_ddl, table_names = self._merged_table_ddl()
 
-    created = {}
-    for table_ref, ddl in table_ddl.items():
+    def create(table_ref: str, ddl: str) -> bool:
       try:
         job_config = with_sdk_labels(
             bigquery.QueryJobConfig(), feature="ontology-build"
         )
         job = self.bq_client.query(ddl, job_config=job_config)
         job.result()
-        for name in table_names[table_ref]:
-          created[name] = table_ref
+        return True
       except Exception as e:
         logger.warning(
             "Failed to create table %s for %s: %s",
@@ -743,8 +760,42 @@ class OntologyMaterializer:
             table_names[table_ref],
             e,
         )
+        return False
 
+    created = {}
+    for table_ref, ok in self._per_table(create, table_ddl).items():
+      if ok:
+        for name in table_names[table_ref]:
+          created[name] = table_ref
     return created
+
+  def _per_table(
+      self, fn: Callable[[str, Any], Any], tables: dict[str, Any]
+  ) -> dict[str, Any]:
+    """Runs ``fn(table_ref, value)`` on every table, several at a time.
+
+    Results are in the order of *tables*. Each physical table must appear
+    once, so that no two threads write the same one.
+    """
+    if not tables:
+      return {}
+    try:
+      # Create the client and its HTTP session before the threads share them.
+      self.bq_client
+    except Exception:
+      if self._bq_client is not None:
+        raise  # Its HTTP session can't be set up: write no table at all.
+    else:
+      with ThreadPoolExecutor(min(_TABLE_WORKERS, len(tables))) as pool:
+        return dict(zip(tables, pool.map(fn, tables, tables.values())))
+
+    # Nothing to share: each table in turn tries again and reports the failure.
+    results = {}
+    for table_ref, value in tables.items():
+      results[table_ref] = fn(table_ref, value)
+      if self._bq_client is not None:
+        self.bq_client  # Raises if *fn* got a client but no HTTP session.
+    return results
 
   # ---- Materialization --------------------------------------------
 
@@ -886,6 +937,42 @@ class OntologyMaterializer:
         insert_error=insert_error,
     )
 
+  def _write_table(
+      self,
+      table_ref: str,
+      rows: list[dict],
+      session_ids: list[str],
+  ) -> TableStatus:
+    """Replaces the rows of *session_ids* in one table."""
+    if self.write_mode == "batch_load":
+      return self._batch_load_table(table_ref, rows, session_ids)
+
+    # Streaming insert path.
+    cleanup_status = self._delete_for_sessions(table_ref, session_ids)
+    insert_status = "insert_failed"
+    insert_error = None
+    rows_inserted = 0
+    try:
+      errors = self.bq_client.insert_rows_json(table_ref, rows)
+      if errors:
+        logger.error("Insert errors for %s: %s", table_ref, errors)
+        insert_error = _format_insert_error(errors)
+      else:
+        insert_status = "inserted"
+        rows_inserted = len(rows)
+    except Exception as e:
+      logger.warning("Failed to insert rows for %s: %s", table_ref, e)
+      insert_error = _format_insert_error(e)
+    return TableStatus(
+        table_ref=table_ref,
+        rows_attempted=len(rows),
+        rows_inserted=rows_inserted,
+        cleanup_status=cleanup_status,
+        insert_status=insert_status,
+        idempotent=cleanup_status in ("deleted", "skipped"),
+        insert_error=insert_error,
+    )
+
   def _materialize_impl(
       self,
       graph: ExtractedGraph,
@@ -939,42 +1026,14 @@ class OntologyMaterializer:
       )
 
     # One delete + one insert per physical table.
-    table_statuses: dict[str, TableStatus] = {}
-    inserted_tables: set[str] = set()
-
-    for table_ref, rows in table_rows.items():
-      if self.write_mode == "batch_load":
-        status = self._batch_load_table(table_ref, rows, session_ids)
-        table_statuses[table_ref] = status
-        if status.insert_status == "inserted":
-          inserted_tables.add(table_ref)
-      else:
-        # Streaming insert path.
-        cleanup_status = self._delete_for_sessions(table_ref, session_ids)
-        insert_status = "insert_failed"
-        insert_error = None
-        rows_inserted = 0
-        try:
-          errors = self.bq_client.insert_rows_json(table_ref, rows)
-          if errors:
-            logger.error("Insert errors for %s: %s", table_ref, errors)
-            insert_error = _format_insert_error(errors)
-          else:
-            insert_status = "inserted"
-            rows_inserted = len(rows)
-            inserted_tables.add(table_ref)
-        except Exception as e:
-          logger.warning("Failed to insert rows for %s: %s", table_ref, e)
-          insert_error = _format_insert_error(e)
-        table_statuses[table_ref] = TableStatus(
-            table_ref=table_ref,
-            rows_attempted=len(rows),
-            rows_inserted=rows_inserted,
-            cleanup_status=cleanup_status,
-            insert_status=insert_status,
-            idempotent=cleanup_status in ("deleted", "skipped"),
-            insert_error=insert_error,
-        )
+    table_statuses: dict[str, TableStatus] = self._per_table(
+        lambda ref, rows: self._write_table(ref, rows, session_ids), table_rows
+    )
+    inserted_tables = {
+        ref
+        for ref, status in table_statuses.items()
+        if status.insert_status == "inserted"
+    }
 
     # Build row_counts: only include names whose table insert succeeded.
     row_counts: dict[str, int] = {}
