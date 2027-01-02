@@ -131,12 +131,12 @@ _COMMA_JOINED_RE = re.compile(r"[-+]?\d+(?:,\d+)+")
 # "computed over 3 files", "from all the **3** files": a count of what the
 # answer was computed from.
 _COUNT_BEFORE_RE = re.compile(
-    r"\b(?:over|across|from|using|among|based on)\s+\**"
-    r"(?:(?:all|an?|the|these|those)\s+){0,2}\**\Z",
+    r"\b(?:over|across|from|using|among|based on)\s+\*{0,3}"
+    r"(?:(?:all|an?|the|these|those)\s+){0,2}\*{0,3}\Z",
     re.IGNORECASE,
 )
-_WORD_AFTER_RE = re.compile(r"\**\s+[^\W\d_]")
-_SAMPLE_SIZE_RE = re.compile(r"\([^()]*\bn\s*=\s*\**\Z", re.IGNORECASE)
+_WORD_AFTER_RE = re.compile(r"\*{0,3}\s+[^\W\d_]")
+_SAMPLE_SIZE_RE = re.compile(r"\([^()]*\bn\s*=\s*\*{0,3}\Z", re.IGNORECASE)
 _COMMA_DIGIT_RE = re.compile(r",\d")
 # The gap in "812.45mm", but not in "4.6e-13".
 _UNIT_GAP_RE = re.compile(r"(?<=\d)(?![eE][-+]?\d)(?=[^\W\d_])")
@@ -315,9 +315,9 @@ class SessionFacts:
   * ``final_response`` is ``Trace.final_response`` over the run's rows.
   * ``completed``: the last INVOCATION_COMPLETED/INVOCATION_ERROR row since
     the run's last INVOCATION_STARTING is not an error, or, when there is
-    neither, the run's outermost agent has an AGENT_COMPLETED row and every
-    row from it onward is not an error. An error has ERROR status, an event
-    type ending in _ERROR or a populated error message.
+    neither, the outermost agent of the last turn has an AGENT_COMPLETED row
+    and every row from it onward is not an error. An error has ERROR status,
+    an event type ending in _ERROR or a populated error message.
   * ``call_limit_hit``: the run did not complete and a run row reports
     the LLM call limit.
   * ``abort_row``: the row of the error that stopped a run that neither
@@ -586,7 +586,8 @@ def collect_session_facts(
   )
   final = trace.final_response
   final_response = None if final is None else str(final)
-  completed = _run_completed(run, [times[i] for i in run_rows])
+  ordered = _starts_first(run_rows, spans, times)
+  completed = _run_completed([spans[i] for i in ordered])
   call_limit_hit = not completed and any(
       _CALL_LIMIT_RE.search(_message(s)) for s in run
   )
@@ -594,28 +595,21 @@ def collect_session_facts(
   if not completed and not call_limit_hit:
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
-    progress = [
-        i
-        for i in run_rows
-        if spans[i].event_type == "LLM_RESPONSE" and not _is_error(spans[i])
-    ]
-    progress += [
-        s.end_row
-        for s in run_steps
-        if s.end_row is not None and not _tool_failed(s, profile)
-    ]
     # A resumed invocation starts again at its last INVOCATION_STARTING.
-    progress += [
-        i for i in run_rows if spans[i].event_type == "INVOCATION_STARTING"
-    ]
-    last_progress = max(progress, default=-1)
     # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
     failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
-    errors = [
-        i
-        for i in run_rows
-        if i > last_progress and (_is_error(spans[i]) or i in failed_rows)
-    ]
+    worked_rows = {s.end_row for s in run_steps} - failed_rows
+    errors = []
+    for i in ordered:
+      event = spans[i].event_type
+      if (
+          i in worked_rows
+          or event == "INVOCATION_STARTING"
+          or (event == "LLM_RESPONSE" and not _is_error(spans[i]))
+      ):
+        errors = []
+      elif _is_error(spans[i]) or i in failed_rows:
+        errors.append(i)
     # Within that cluster, a tool error is what the agent was reacting to;
     # the first error outside the tool rows is what stopped it.
     non_tool = [i for i in errors if spans[i].event_type not in _TOOL_EVENTS]
@@ -652,6 +646,7 @@ def collect_session_facts(
   near_duplicates = []
   earlier: dict[tuple[str, str], list[tuple[str, set[str]]]] = {}
   counts: Counter[tuple[tuple[str, str], str]] = Counter()
+  first_purpose: dict[tuple[tuple[str, str], str], str] = {}
   for step in started:
     norm = _norm_words(step.purpose)
     # Like purposes are the same work only on the same path or, for calls
@@ -662,6 +657,7 @@ def collect_session_facts(
       continue
     words = set(norm.split())
     counts[target, norm] += 1
+    first_purpose.setdefault((target, norm), step.purpose)
     for prev_norm, prev_words in earlier.get(target, ()):
       if norm == prev_norm or (
           len(words) >= NEAR_DUPLICATE_MIN_WORDS
@@ -673,12 +669,9 @@ def collect_session_facts(
     earlier.setdefault(target, []).append((norm, words))
   top_duplicate = None
   if counts:
-    (_, norm), count = counts.most_common(1)[0]
+    top, count = counts.most_common(1)[0]
     if count >= 2:
-      original = next(
-          s.purpose for s in started if _norm_words(s.purpose) == norm
-      )
-      top_duplicate = (original, count)
+      top_duplicate = (first_purpose[top], count)
 
   return SessionFacts(
       session_id=session_id,
@@ -709,9 +702,30 @@ def _is_error(span: Span) -> bool:
   )
 
 
-def _run_completed(
-    run: Sequence[Span], times: Sequence[Optional[datetime]]
-) -> bool:
+def _starts_first(
+    rows: Sequence[int],
+    spans: Sequence[Span],
+    times: Sequence[Optional[datetime]],
+) -> list[int]:
+  """``rows`` by time, where of the rows logged at one time the starts lead.
+
+  The session query breaks timestamp ties by ``event_type``, so an end or an
+  error can sort before the start it belongs to. Other ties keep their order,
+  and so do all rows when one has no timestamp.
+  """
+  if any(times[i] is None for i in rows):
+    return list(rows)
+
+  def key(i: int) -> tuple[datetime, int]:
+    event = str(spans[i].event_type)
+    if event == "INVOCATION_STARTING":
+      return times[i], 0
+    return times[i], 1 if event.endswith("_STARTING") else 2
+
+  return sorted(rows, key=key)
+
+
+def _run_completed(run: Sequence[Span]) -> bool:
   """Whether the run finished on its own, not on an error.
 
   The last INVOCATION_COMPLETED or INVOCATION_ERROR since the run's last
@@ -719,22 +733,14 @@ def _run_completed(
   an error: an invocation that was resumed is not done until it ends again.
   Without either row (some writers log no invocation events), an
   AGENT_COMPLETED counts only when it and every following row are not errors,
-  and only from the agent that started first: the others are its sub-agents.
-  After ``transfer_to_agent`` only the agent that took over logs
+  and only from the turn's outer agent, the first to start: the others are its
+  sub-agents. After ``transfer_to_agent`` only the agent that took over logs
   AGENT_COMPLETED, so there the first to start after the transfer counts.
   """
-  if None not in times:
-    # The session query breaks timestamp ties by event_type, so an end row
-    # can sort before its start. Other rows may keep the caller's order.
-    order = sorted(
-        range(len(run)),
-        key=lambda i: (
-            times[i],
-            not str(run[i].event_type).endswith("_STARTING"),
-        ),
-    )
-    run = [run[i] for i in order]
-  run = _from_last(run, lambda s: s.event_type == "INVOCATION_STARTING")
+  starts = [
+      n for n, s in enumerate(run) if s.event_type == "INVOCATION_STARTING"
+  ]
+  run = run[starts[-1] :] if starts else run
   ends = [
       s
       for s in run
@@ -742,38 +748,28 @@ def _run_completed(
   ]
   if ends:
     return not _is_error(ends[-1])
-  run = _from_last(
-      run,
-      lambda s: s.event_type == "AGENT_TRANSFER"
-      or _content(s).get("tool") == "transfer_to_agent",
-  )
-  outer = next(
-      (_usable_text(s.agent) for s in run if s.event_type == "AGENT_STARTING"),
-      None,
-  )
-  if outer is not None:
-    run = _from_last(
-        run,
-        lambda s: s.event_type == "AGENT_STARTING"
-        and _usable_text(s.agent) == outer,
-    )
-  last = max(
-      (
-          i
-          for i, s in enumerate(run)
-          if s.event_type == "AGENT_COMPLETED"
-          and (outer is None or _usable_text(s.agent) in (outer, None))
-      ),
-      default=None,
-  )
-  return last is not None and not any(_is_error(s) for s in run[last:])
-
-
-def _from_last(
-    run: Sequence[Span], starts: Callable[[Span], bool]
-) -> Sequence[Span]:
-  """``run`` from its last row that ``starts``, or all of it without one."""
-  return run[max((i for i, s in enumerate(run) if starts(s)), default=0) :]
+  completed = False
+  outer: Optional[str] = None  # also None when its row has no name
+  outer_open = False  # it started and did not complete yet
+  below: set[Optional[str]] = set()  # the agents that started under it
+  for span in run:
+    agent = _usable_text(span.agent)
+    if (
+        span.event_type == "AGENT_TRANSFER"
+        or _content(span).get("tool") == "transfer_to_agent"
+    ):
+      completed, outer, outer_open, below = False, None, False, set()
+    elif span.event_type == "AGENT_STARTING":
+      if outer_open and agent != outer:
+        below.add(agent)
+      else:  # the first agent, or the one that opens a later turn
+        completed, outer, outer_open, below = False, agent, True, set()
+    elif span.event_type == "AGENT_COMPLETED" and agent not in below:
+      if outer is None or agent is None or agent == outer:
+        completed, outer_open = True, False
+    if _is_error(span):
+      completed = False
+  return completed
 
 
 # ---------------------------------------------------------------------------
@@ -1563,7 +1559,7 @@ def _answer_holds(answer: str, reference: _Reference) -> bool:
         for value, _ in _numbers_in(_UNIT_GAP_RE.sub(" ", answer))
     )
   # The choice "A" and the country "US" are common words in lower case.
-  words = _tokens if len(reference.value) > 2 else _WORD_RE.findall
+  words = _tokens if len(reference.value.strip()) > 2 else _WORD_RE.findall
   value = " ".join(words(reference.value))
   return f" {value} " in f" {' '.join(words(answer))} "
 

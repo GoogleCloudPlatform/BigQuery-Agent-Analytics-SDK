@@ -277,6 +277,16 @@ class TestOutcome:
     outcome = d.text[slice(*d.sections["outcome"])]
     assert "429 RESOURCE_EXHAUSTED" in outcome
 
+  def test_abort_on_a_matched_result_shows_the_result(self):
+    # The tool reported its failure in the result, without an error message.
+    session = Session().start().tool("t", {}, "ERROR: disk full")
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    d = dossier_from_events(session.rows, profile=profile)
+    outcome = d.text[slice(*d.sections["outcome"])]
+    assert "The run stopped on an error (TOOL_COMPLETED):" in outcome
+    assert "ERROR: disk full" in outcome
+    assert "(no message)" not in outcome
+
   def test_earlier_invocation_marked(self):
     session = Session()
     session.invocation_id = "inv-1"

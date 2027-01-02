@@ -196,8 +196,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "The mean is 812.45 mm at 3 stations" was labeled as if the agent had never
   reported the mean. The rule now looks for the reference value anywhere in the
   final response: a number, a string, or every item of a list.
-  `FIN-IN-ANSWER` is unchanged, so such a session may have no `finalization`
-  label.
+  `FIN-IN-ANSWER` still needs the answer to state the value as its result, so
+  such a session may have no `finalization` label.
 - **The rules no longer read a failed tool's diagnostic as its output (#600)** —
   a request that failed with `HTTP 404` gave `FIN-SEEN-NOT-REPORTED` for the
   reference `404`. A failed tool's result now counts as output only when its
@@ -218,7 +218,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AGENT_COMPLETED` no longer completes the run while the agent above it is
   still open, except after `transfer_to_agent`. A last tool result that matches
   `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
-  there, as a `TOOL_ERROR` row does.
+  there, as a `TOOL_ERROR` row does, and a dossier shows that result under
+  Outcome.
 - **`label_failed_session_rules()` keeps the other labels when one has no
   `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
   raised `ValueError`, and every other label was lost. Only that rule or check

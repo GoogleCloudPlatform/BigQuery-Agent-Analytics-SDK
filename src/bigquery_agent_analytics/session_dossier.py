@@ -61,6 +61,7 @@ from typing import Any, Optional
 
 from .evalbench import _usable_text
 from .rule_taxonomy import _CALL_LIMIT_RE
+from .rule_taxonomy import _error_text
 from .rule_taxonomy import _message
 from .rule_taxonomy import collect_session_facts
 from .rule_taxonomy import SessionFacts
@@ -778,9 +779,12 @@ def _outcome(facts: SessionFacts, limit: int) -> list[str]:
     span = facts.spans[facts.abort_row]
     event = _cut(_one_line(_value(span.event_type)), _EVENT_TYPE_CHARS)
     lines.append(f"The run stopped on an error ({event or 'no event type'}):\n")
-    lines.extend(
-        _logged_block([_value(span.error_message)], limit, "(no message)")
-    )
+    message = span.error_message
+    if _error_text(message) is None:
+      # ``tool_error_pattern`` can find the error in the result itself.
+      ends = (s.result for s in run_steps if s.end_row == facts.abort_row)
+      message = next(ends, None)
+    lines.extend(_logged_block([_value(message)], limit, "(no message)"))
   else:
     lines.append("The run did not complete.\n")
   lines.append(

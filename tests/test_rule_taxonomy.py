@@ -715,6 +715,16 @@ class TestSessionFacts:
     facts = collect_session_facts(session.rows, profile=_PROFILE)
     assert facts.top_duplicate == ("Load it", 3)
 
+  def test_top_duplicate_keeps_the_wording_of_its_own_path(self):
+    session = _Session().start()
+    for n, (path, purpose) in enumerate(
+        [("a.csv", "LOAD IT"), ("b.csv", "Load it"), ("b.csv", "load it")]
+    ):
+      args = {"path": path, "rows": n, "purpose": purpose}
+      session.tool("preview", args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.top_duplicate == ("Load it", 2)
+
   def test_rows_are_ordered_by_timestamp(self):
     session = _Session().start().answer("42")
     facts = collect_session_facts(list(reversed(session.rows)))
@@ -1151,10 +1161,43 @@ class TestToolBlockers:
     session.add("AGENT_COMPLETED")
     assert collect_session_facts(session.rows).completed
 
+  def test_a_sub_agent_without_a_start_row_does_not_complete_its_parent(self):
+    session = _Session().start().add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
   def test_an_outer_agent_completes_for_its_sub_agents(self):
     # seed_events logs AGENT_COMPLETED only for the outermost agent.
     session = _Session().start().add("AGENT_STARTING", agent="helper")
     assert collect_session_facts(session.add("AGENT_COMPLETED").rows).completed
+
+  def test_an_unnamed_parent_did_not_complete_with_its_sub_agent(self):
+    session = _Session().add("AGENT_STARTING", agent=None)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent=None)
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_silent_parent_in_the_turn_after_a_transfer(self):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent="root")
+    session.add("AGENT_STARTING", agent="specialist")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+    session.add("AGENT_STARTING", agent="root")
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    assert _rules(session) == ()
+    session.add("AGENT_COMPLETED", agent="root")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_error_after_the_completion_is_not_undone_by_a_later_row(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    session.add("LLM_ERROR", status="ERROR", error_message="boom")
+    session.add("USER_MESSAGE_RECEIVED", {"text": "hello?"})
+    assert not collect_session_facts(session.rows).completed
 
   def test_an_agent_completion_without_its_start_counts(self):
     session = _Session().add("AGENT_COMPLETED")
@@ -1198,6 +1241,32 @@ class TestToolBlockers:
         r for r in session.rows if not r["event_type"].startswith("INVOC")
     ]
     assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("event_type", ["INVOCATION_ERROR", "AGENT_ERROR"])
+  def test_an_error_sorted_before_its_start_is_the_abort(self, event_type):
+    session = _Session()
+    session.add(event_type, status="ERROR", error_message="boom", span_id="e")
+    session.add("INVOCATION_STARTING").add("AGENT_STARTING")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    facts = collect_session_facts(session.rows)
+    assert (facts.completed, facts.abort_row) == (False, 0)
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "e")
+
+  def test_an_earlier_error_is_not_the_abort_of_a_resumed_run(self):
+    # Only rows logged at the same time as a start move behind it.
+    session = _Session().add("LLM_ERROR", status="ERROR", error_message="429")
+    session.add("INVOCATION_STARTING")
+    assert collect_session_facts(session.rows).abort_row is None
+
+  def test_an_agent_start_sorted_before_its_invocation_is_the_parent(self):
+    session = _Session().add("AGENT_STARTING").add("INVOCATION_STARTING")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
 
   def test_without_invocation_rows_an_agent_completion_counts(self):
     session = _Session().start().answer("1")
@@ -1441,6 +1510,7 @@ class TestFinalization:
           ("Chicago is the city, population 2.7M", "Boston", "city: Boston"),
           ("It is in the Bostonian area, I think", "Boston", "city: Boston"),
           ("B, because a larger sample was used", "A", "answer: A"),
+          ("B, because a larger sample was used", '"  A  "', "answer: A"),
           (
               "Boston and Denver, of 9",
               ["Chicago", "Boston"],
@@ -1688,6 +1758,27 @@ class TestReferenceMatching:
   def test_count_in_prose(self, answer, reference, how):
     found = _answer_contains_reference(answer, _parse_reference(reference))
     assert found is None if how is None else how in found
+
+  @pytest.mark.parametrize(
+      "answer",
+      [
+          "812.6, computed from " + "*" * 100_000 + " 3 files",
+          "812.6, from " + "*" * 100_000 + "x 3 files",
+          "812.6 from the " + "* " * 50_000 + "3 files",
+          "812.6 (n = " + "*" * 100_000 + "3)",
+          "812.6 from 3" + "*" * 100_000 + "files",
+          "812.6 from " + " " * 100_000 + "x 3 files",
+      ],
+      ids=["stars", "stars-x", "spaced", "n", "after", "spaces"],
+  )
+  def test_a_long_run_of_emphasis_is_read_quickly(self, answer):
+    # With two open-ended runs of ``*`` in a row, one search took a minute.
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\n812.6")
+    session.answer(answer)
+    started = time.perf_counter()
+    _rules(session, reference_answer=3)
+    assert time.perf_counter() - started < 5
 
   def test_a_huge_reference_does_not_raise(self):
     reference = _parse_reference("1e1000000")
