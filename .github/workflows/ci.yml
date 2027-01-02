@@ -144,8 +144,11 @@ jobs:
       - name: Install package with dev dependencies
         run: pip install -e ".[dev,streamlit]"
 
+      # One worker per CPU. worksteal moves tests from a busy worker to an idle
+      # one, so the few long tests do not hold up the rest. --durations lists
+      # the slowest tests, which set how long this step takes.
       - name: Run tests
-        run: pytest --tb=short -q
+        run: pytest --tb=short -q -n logical --dist worksteal --durations=25
 
   configurator-browser-smoke:
     name: Configurator browser smoke
