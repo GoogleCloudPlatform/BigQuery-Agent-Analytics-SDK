@@ -2223,6 +2223,16 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 ("a,b,c", "Smith,Jr.,100€-200,250", "Count 250"),
                 ("a,b,c", "Smith,Jr.,1,250 USD-2,500 USD", "Count 250"),
                 ("a,b,c,d", "Smith,Jr.,$100,250,$1,250-$2,500", "Count 250"),
+                *(
+                    ("a,b,c,d", f"Smith,Jr.,{price},$1,250-$2,500", quote)
+                    for price, quote in (
+                        ("$100,250", "Total $100"),
+                        ("$100,350", "Total $100"),
+                        ("$100,350", "Count 350"),
+                        ("$100,350,000", "Total $100"),
+                        ("$47,250,000", "Total $47"),
+                    )
+                ),
                 # The same without a complete range.
                 *(
                     ("a, b, c", f"{row},250,99 €", "Count 250")
@@ -2527,6 +2537,23 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                     "annual,$47,250,$1,250-$2,500,100",
                     ("Total $47", "Count 250"),
                 ),
+                *(
+                    ("a,b,c", row, quotes)
+                    for price, quotes in (
+                        ("$47,250,000", ("Total $47",)),
+                        ("$47,350,000", ("Total $47", "Count 350")),
+                        ("$47,350,000,000", ("Total $47",)),
+                        ("$47,350,000.50", ("Total $47",)),
+                        ("$47,350,200", ("Total $47", "Count 350")),
+                        ("$1,250,000", ("Total $1",)),
+                        ("$5,250,000-$7,500,000", ("Total $5",)),
+                    )
+                    for row in (
+                        f"$1,250-$2,500,100,{price}",
+                        f"{price},$1,250-$2,500,100",
+                    )
+                ),
+                ("a,b,c", "€1,250-€2,500,100,€47,250,000", ("Total €47",)),
                 ("a,b,c,d", "x,$1,250-$2,500,100,50 €", ("Count 100",)),
                 (
                     "a,b,c",
@@ -3430,6 +3457,25 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
                 "x,$750-$1,250,12",
             )
         ),
+        # Only the last group of a price can start a decimal such as 250,12.
+        (
+            "a,b,c\n$1,250-$2,500,$47,250,000,12",
+            ("SELECT 250", "Step 1 failed", "Total $47", "Check 500"),
+            False,
+        ),
+        # A 000 is not a field, even if the 350 or the 250 after it can be one.
+        *(
+            (
+                f"{header}\nSmith,Jr.,{row}",
+                ("LIMIT 5 ROWS", "Total $5", "Replay step 5", "Check 5"),
+                False,
+            )
+            for header, row in (
+                ("a,b,c,d,e", "$5,000,$100,350,$1,250-$2,500"),
+                ("a,b,c,d", "$5,000,350,$1,250-$2,500"),
+                ("a,b,c,d", "$5,000-$7,000,$1,250"),
+            )
+        ),
         # If the row needs one more cell, the 100 is a column of its own.
         *(
             (reference, texts, False)
@@ -3439,6 +3485,9 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
                 "item,amount,qty\nannual,€1,250–€2,500,100",
                 "a,b,c\n$1,250-$2,500,100,x",
                 "a,b,c\n$1,250-$2,500,100,$3,250-$4,500",
+                "a,b,c\n$1,250-$2,500,100,$3,000,000-$4,500,000",
+                "a,b,c\n$1,250-$2,500,100,$47,000,000",
+                "a,b,c\nannual,$1,250,000-$2,500,000,100",
                 "a,b,c,d\nannual,$1,250-$2,500,100,$47,000",
             )
             for texts in (

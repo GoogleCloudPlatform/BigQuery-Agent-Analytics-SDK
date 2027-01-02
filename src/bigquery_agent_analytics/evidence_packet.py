@@ -957,7 +957,7 @@ def _raw_fields(
 
 def _price_range_cells(
     row: list[str], width: int, text: bool
-) -> tuple[list[str], bool]:
+) -> list[list[str]]:
   """Return the cells of a row with complete ranges, if they fill the columns.
 
   Below two columns, annual,$1,250-$2,500 is complete only if the last two
@@ -967,13 +967,17 @@ def _price_range_cells(
   a price, and $1,250-2,500 USD names two currencies. A line break replaces the
   dash, because the 2,500 in $1,250-2,500 would look like part of a code.
 
-  Also return whether no other reading fits. In $100-$200,250 the 250 can start
+  Return a second row if another reading fits. In $100-$200,250 the 250 can start
   a price such as 250,99. It can also be a field if the row has a comma in text,
   as in Smith,Jr., and so can the 1 in 1,250 USD. The same goes for a row where
   the 750 above is a field, because the 250 in $47,250 can be that field instead.
+  So can the 250,000 in $47,250,000, or the 250,000-$7,500,000 in another range.
+  The second row divides such prices.
   """
   joined = _CELL_COMMA.split(",".join(row))
   cells = []
+  # The other ranges such as $5,250,000-$7,500,000.
+  rivals = set()
   for cell in joined:
     start, *end = re.split("[-–—−/]", cell)
     if (
@@ -985,51 +989,63 @@ def _price_range_cells(
       cells.extend(cell.rsplit(",", 1))
     else:
       cells.append(cell)
+      if end and re.search(",(?!000)[0-9]{3},", start):
+        rivals.add(cell)
   split = len(cells) > len(joined)
   complete = []
+  divided = []
   ranges = 0
   clear = not (text and split)
   loose = False
   for left, cell in zip(["", *cells], cells):
+    unclear = False
     if left[-1:].isdigit() and cell[:1].isdigit():
       if "," not in left:
-        return [], False
+        return []
       clear &= not loose
     if "," in cell:
       ends = re.split("[-–—−/]", cell)
       prices = [_RANGE_END.fullmatch(end) for end in ends]
       if not all(prices) or prices[-1][1] and not prices[0][1]:
-        return [], False
+        return []
       # The currency must be on the same side of every number that has one.
       if any(p[1] for p in prices) and any(p[2] or p[3] for p in prices):
-        return [], False
+        return []
       currencies = {p[p.lastindex].rstrip(".") for p in prices if p.lastindex}
       low, *high = [end.count(",") for end in ends]
       if len(currencies) != 1 or high and high != [max(low, 1)]:
-        return [], False
+        return []
       if high and not low and not prices[0].lastindex:
-        return [], False
+        return []
       # In $900,000-$1,250,500 the 500 belongs to the range.
       sizes = [
           Decimal(re.search("[0-9][0-9,]*", end)[0].replace(",", ""))
           for end in ends
       ]
       if split and sizes != sorted(sizes):
-        return [], False
+        return []
       # The last comma in $100,250 or $100-$200,250 can separate two cells. But
       # $750-$1 and $1,250-$2 are not ranges, so $750-$1,250 is one cell.
       first, *second = [Decimal(re.search("[0-9]+", end)[0]) for end in ends]
       loose = (not high or not low and first <= second[0]) and bool(
           re.search(",(?!000)[0-9]{3}[^,]*$", cell)
       )
-      if (text or split) and (loose or re.match(r"\s*[0-9]+,(?!000)", cell)):
-        clear = False
+      unclear = (text or split) and (
+          loose
+          or not high
+          and re.search(",(?!000)", cell)
+          or split
+          and cell in rivals
+          or re.match(r"\s*[0-9]+,(?!000)", cell)
+      )
       ranges += len(high)
       cell = "\n".join(ends)
+      clear &= not unclear
     complete.append(cell)
+    divided += re.split(",(?!000)", cell) if unclear else [cell]
   if not ranges or len(cells) != width:
-    return [], False
-  return complete, clear
+    return []
+  return [complete] if clear else [complete, divided]
 
 
 def _divide_row(
@@ -1040,7 +1056,7 @@ def _divide_row(
     quoted: set[int],
     inner: set[int],
     cents: set[int],
-) -> tuple[list[str], bool, list[str]]:
+) -> tuple[list[str], bool, list[list[str]]]:
   """Return the cells of a row, rejoining amounts such as Total €5,000.
 
   Commas inside amounts give a row more fields than the header has columns.
@@ -1051,8 +1067,8 @@ def _divide_row(
   in cents can end a price such as 250,99 €. Also return whether joining leaves
   extra fields that no range, date or comma in text explains, or takes the 250
   from such a price. Then the row before joining is another reading, so keep
-  both. The last value is a reading with complete ranges, if it is not the only
-  one.
+  both. The last value has the readings with complete ranges, if there are more
+  than one.
   """
   # Total 5,000 can be prose too, but not Order 101,000 below Order, Amount.
   prose_label = (
@@ -1071,7 +1087,7 @@ def _divide_row(
       and not _NEXT_GROUP.match(cell)
       for cell in row
   ]
-  complete_row: list[str] = []
+  readings: list[list[str]] = []
   extra = len(row) - width
   dates = 0
   for i, cell in enumerate(row[1:], 1):
@@ -1086,9 +1102,9 @@ def _divide_row(
 
   if not spaced and not quoted and extra == len(row) - width:
     text = any(map(all, zip(words, words[1:])))
-    complete_row, clear = _price_range_cells(row, width, text)
-    if complete_row and clear:
-      return complete_row, False, []
+    readings = _price_range_cells(row, width, text)
+    if len(readings) == 1:
+      return readings[0], False, []
 
   last = len(row) - 1
   joined: set[int] = set()
@@ -1334,7 +1350,7 @@ def _divide_row(
       )
   )
   ragged = bool(joined) and (len(complete) < extra or split or noted)
-  return [",".join(parts) for parts in cells], ragged, complete_row
+  return [",".join(parts) for parts in cells], ragged, readings
 
 
 def _csv_rows(text: str) -> list[list[str]]:
@@ -1367,11 +1383,10 @@ def _csv_rows(text: str) -> list[list[str]]:
       cells = row
       if spaced or len(row) > len(header):
         quoted, inner, cents = _raw_fields(raw, row, len(header), spaced)
-        cells, ragged, complete_row = _divide_row(
+        cells, ragged, readings = _divide_row(
             row, len(header), spaced, prose, quoted, inner, cents
         )
-        if complete_row:
-          table.append(complete_row)
+        table += readings
         if ragged:
           # The joined fields can be separate cells too.
           table.append(row)
