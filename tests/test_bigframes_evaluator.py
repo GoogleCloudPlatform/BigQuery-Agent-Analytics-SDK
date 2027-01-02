@@ -560,7 +560,7 @@ class TestBigFramesEvaluatorEvaluate:
 
     query = mock_bpd.read_gbq.call_args.args[0]
     assert "INTERVAL 3 DAY" in query
-    assert query.endswith("ORDER BY MAX(timestamp) DESC, session_id LIMIT 12")
+    assert query.endswith("ORDER BY last_timestamp DESC, session_id LIMIT 12")
     assert "$.text_summary" in query
     assert "$.response" in query
     assert "$.tool" in query
@@ -1012,7 +1012,7 @@ class TestBigFramesEvaluatorFacets:
       call_args = mock_bpd.read_gbq.call_args[0][0]
       assert "TRUE" in call_args
       assert call_args.endswith(
-          "ORDER BY MAX(timestamp) DESC, session_id LIMIT 25"
+          "ORDER BY last_timestamp DESC, session_id LIMIT 25"
       )
       gen_kwargs = mock_bbq.ai.generate.call_args.kwargs
       assert "connection_id" in gen_kwargs
@@ -1062,7 +1062,7 @@ class TestBigFramesEvaluatorFacets:
     query = mock_bpd.read_gbq.call_args.args[0]
     assert "customer/order 1\\'s" in query
     assert "INTERVAL 7 DAY" in query
-    assert query.rstrip().endswith("ORDER BY MAX(timestamp) DESC, session_id")
+    assert query.rstrip().endswith("ORDER BY last_timestamp DESC, session_id")
     assert "LIMIT" not in query
 
   @pytest.mark.parametrize(

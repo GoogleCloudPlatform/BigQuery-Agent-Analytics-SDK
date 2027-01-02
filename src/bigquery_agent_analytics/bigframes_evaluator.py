@@ -45,11 +45,18 @@ from collections.abc import Iterable, Mapping
 import copy
 from typing import Any, Optional
 
+from google.api_core.exceptions import BadRequest
+
 from ._defaults import DEFAULT_ENDPOINT
 from ._defaults import resolve_ai_generate_endpoint
 from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
+from .evaluators import _is_missing_attributes_error
+from .evaluators import _judge_cut_sql
+from .evaluators import _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
+from .evaluators import _JUDGE_EVENT_TEXT_SQL
+from .evaluators import _JUDGE_MAX_TRACE_CHARS
 from .evaluators import _whole_int
 
 _JUDGE_PROMPT = (
@@ -232,6 +239,22 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       self._session_forwarded_options = forwarded_snapshot
     return self._session.read_gbq(query)
 
+  def _read_transcripts(self, query: str, bigframes: Any, bpd: Any):
+    """Reads a transcript query, also if the table has no ``attributes``.
+
+    The ADK plugin leaves that column out of a table that it creates with
+    ``payload_column_denylist=["attributes"]``.
+    """
+    try:
+      return self._read_gbq(query, bigframes, bpd)
+    except BadRequest as e:
+      if not _is_missing_attributes_error(e):
+        raise
+    query = query.replace(
+        _JUDGE_EVENT_TEXT_SQL, _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
+    )
+    return self._read_gbq(query, bigframes, bpd)
+
   def evaluate_sessions(
       self,
       max_sessions: int = 50,
@@ -239,6 +262,9 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       days: Optional[int] = None,
   ):
     """Evaluates sessions and returns a DataFrame with scores.
+
+    The model reads the same transcript lines as ``LLMAsJudge``: messages,
+    replies, errors, and each tool call's arguments and result.
 
     Reads traces via ``bigframes.pandas.read_gbq``, constructs
     prompts, and calls ``bigframes.bigquery.ai.generate`` with
@@ -281,24 +307,24 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       )
 
     query = (
+        "WITH full_traces AS ("
         "SELECT session_id, STRING_AGG("
-        "CONCAT(event_type, ': ', "
-        "COALESCE("
-        "JSON_EXTRACT_SCALAR(content, '$.text_summary'), "
-        "JSON_EXTRACT_SCALAR(content, '$.response'), "
-        "JSON_EXTRACT_SCALAR(content, '$.tool'), "
-        "'')), "
-        "'\\n' ORDER BY timestamp) AS trace_text "
+        f"CONCAT(event_type, ': ', {_JUDGE_EVENT_TEXT_SQL}), "
+        "'\\n' ORDER BY timestamp) AS trace_text, "
+        "MAX(timestamp) AS last_timestamp "
         f"FROM `{self.project_id}.{self.dataset_id}"
         f".{self.table_id}` "
         f"{where}"
         "GROUP BY session_id "
-        "HAVING LENGTH(trace_text) > 10 "
-        "ORDER BY MAX(timestamp) DESC, session_id "
+        "HAVING LENGTH(trace_text) > 10) "
+        "SELECT session_id, "
+        f"{_judge_cut_sql('trace_text', _JUDGE_MAX_TRACE_CHARS)} AS trace_text "
+        "FROM full_traces "
+        "ORDER BY last_timestamp DESC, session_id "
         f"LIMIT {max_sessions}"
     )
 
-    df = self._read_gbq(query, bigframes, bpd)
+    df = self._read_transcripts(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
         self.project_id, self.endpoint, df, bpd, self.location
     )
@@ -327,6 +353,9 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
       days: Optional[int] = None,
   ):
     """Extracts structured facets for sessions.
+
+    The model reads the transcript lines of ``evaluate_sessions``, each with
+    the name of its agent.
 
     Uses ``output_schema`` with AI.GENERATE to produce typed
     facet columns directly in the returned DataFrame.  A
@@ -386,25 +415,26 @@ class BigFramesEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
     where = " AND ".join(conditions) or "TRUE"
 
     query = (
+        "WITH full_traces AS ("
         "SELECT session_id, STRING_AGG("
         "CONCAT(event_type, "
         "COALESCE(CONCAT(' [', agent, ']'), ''), "
-        "': ', COALESCE("
-        "JSON_EXTRACT_SCALAR(content, '$.text_summary'), "
-        "JSON_EXTRACT_SCALAR(content, '$.response'), "
-        "JSON_EXTRACT_SCALAR(content, '$.tool'), "
-        "'')), "
-        "'\\n' ORDER BY timestamp) AS transcript "
+        f"': ', {_JUDGE_EVENT_TEXT_SQL}), "
+        "'\\n' ORDER BY timestamp) AS transcript, "
+        "MAX(timestamp) AS last_timestamp "
         f"FROM `{self.project_id}.{self.dataset_id}"
         f".{self.table_id}` "
         f"WHERE {where} "
-        "GROUP BY session_id "
-        "ORDER BY MAX(timestamp) DESC, session_id "
+        "GROUP BY session_id) "
+        "SELECT session_id, "
+        f"{_judge_cut_sql('transcript', _JUDGE_MAX_TRACE_CHARS)} AS transcript "
+        "FROM full_traces "
+        "ORDER BY last_timestamp DESC, session_id "
     )
     if session_ids is None:
       query += f"LIMIT {max_sessions}"
 
-    df = self._read_gbq(query, bigframes, bpd)
+    df = self._read_transcripts(query, bigframes, bpd)
     endpoint = _resolve_endpoint_for_dataframe(
         self.project_id, self.endpoint, df, bpd, self.location
     )
