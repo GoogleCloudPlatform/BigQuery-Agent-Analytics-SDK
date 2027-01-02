@@ -1256,6 +1256,9 @@ class TestAIGenerateJudge:
           # A list or object is written as JSON, not as a Python repr.
           (["short", "answer"], '["short", "answer"]'),
           ({"tone": "terse"}, '{"tone": "terse"}'),
+          # Non-ASCII text stays readable instead of becoming \u escapes.
+          (["très", "bien"], '["très", "bien"]'),
+          ({"tone": "簡潔"}, '{"tone": "簡潔"}'),
           (True, "true"),
           (None, None),
       ],
@@ -1441,6 +1444,18 @@ class TestAIGenerateJudge:
               "Invalid judge score for correctness: expected a number from 0"
               ' to 10, got [9]. ["too", "short"]',
           ),
+          # Non-ASCII values are shown as written, and the cut can't land
+          # inside a \u escape.
+          (
+              '{"correctness": "neuf ✓", "justification": ["trop", "court"]}',
+              "Invalid judge score for correctness: expected a number from 0"
+              ' to 10, got "neuf ✓". ["trop", "court"]',
+          ),
+          (
+              '{"correctness": "%s"}' % ("é" * 60),
+              "Invalid judge score for correctness: expected a number from 0"
+              ' to 10, got "%s....' % ("é" * 39),
+          ),
       ],
   )
   def test_legacy_judge_says_why_a_score_was_rejected(
@@ -1536,6 +1551,66 @@ class TestAIGenerateJudge:
     assert session.passed is False
     assert session.details["unscored_criteria"] == ["correctness"]
     assert report.passed_sessions == 0
+
+  @pytest.mark.parametrize(
+      "evaluation, scores, feedback",
+      [
+          # A number under the criterion's own name is read when it's a
+          # usable score, as before.
+          (
+              '{"correctness": 9, "justification": "Fine."}',
+              {"correctness": 0.9},
+              "Fine.",
+          ),
+          # An out-of-range number there gets the same reason as one under
+          # the score key.
+          (
+              '{"correctness": 11, "justification": "Too generous."}',
+              {},
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got 11. Too generous.",
+          ),
+          (
+              '{"correctness": -2.5}',
+              {},
+              "Invalid judge score for correctness: expected a number from 0"
+              " to 10, got -2.5.",
+          ),
+          # This fallback doesn't read strings or booleans, so they get no
+          # reason: it would say "got \"9\"" for a score it never tried.
+          ('{"correctness": "9", "justification": "Fine."}', {}, "Fine."),
+          ('{"correctness": true, "justification": "Fine."}', {}, "Fine."),
+          # An out-of-range number under some other key isn't this
+          # criterion's score, so it isn't named.
+          ('{"other": 11, "justification": "Fine."}', {}, "Fine."),
+      ],
+  )
+  def test_legacy_judge_explains_a_score_under_the_criterion_name(
+      self, evaluation, scores, feedback
+  ):
+    mock_bq = _mock_bq_client()
+    mock_bq.query.return_value.result.return_value = [
+        {"session_id": "s1", "evaluation": evaluation, "gen_status": ""},
+    ]
+    client = Client(
+        project_id="proj",
+        dataset_id="ds",
+        endpoint="proj.ds.gemini_text_model",
+        verify_schema=False,
+        bq_client=mock_bq,
+    )
+    judge = LLMAsJudge(name="custom").add_criterion(
+        "correctness", "{trace_text}", score_key="score", threshold=0.5
+    )
+
+    with patch.object(client, "_api_judge") as api_judge:
+      report = client.evaluate(judge)
+
+    api_judge.assert_not_called()
+    session = report.session_scores[0]
+    assert session.scores == scores
+    assert session.passed is bool(scores)
+    assert session.llm_feedback == feedback
 
   def test_legacy_judge_names_the_unscored_criteria(self, caplog):
     # The merged report and the debug log name the criterion left without

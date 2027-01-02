@@ -1409,3 +1409,32 @@ async def test_llm_grader_adds_zero_for_a_failed_subclass_criterion():
   assert result.scores == {"quality": 0.0, "tone": 0.8}
   assert result.passed is False
   assert verdict.final_score == pytest.approx(0.4)
+
+
+class _NoScoresJudge(LLMAsJudge):
+  """A judge subclass that returns no scores and leaves ``passed`` as is."""
+
+  def __init__(self):
+    super().__init__(name="no_scores")
+    self.add_criterion("quality", "{trace_text} {final_response}", "quality")
+
+  async def evaluate_session(self, trace_text, final_response):
+    return SessionScore(session_id="")
+
+
+@pytest.mark.asyncio
+async def test_llm_grader_passing_subclass_with_no_scores_averages_one():
+  """A custom judge that reports no scores and keeps the default
+  ``passed=True`` counts as a pass with no evidence against it, so it
+  averages 1.0, the same as any other scoreless pass."""
+  verdict = (
+      await AggregateGrader(WeightedStrategy(threshold=0.5))
+      .add_llm_grader(_NoScoresJudge())
+      .evaluate(trace_text="trace", final_response="response")
+  )
+
+  [result] = verdict.grader_results
+  assert result.scores == {}
+  assert result.passed is True
+  assert verdict.final_score == 1.0
+  assert verdict.passed is True
