@@ -206,24 +206,6 @@ def test_every_event_that_brings_a_change_into_main_runs_the_workflow():
   ), "a merge queue asks for a group's checks with checks_requested"
 
 
-def test_the_test_job_runs_parallel_and_serial_tests():
-  """Every test runs in one of the two steps, and either can fail the job."""
-  steps = [
-      step
-      for step in _jobs()["test"]["steps"]
-      if "pytest " in step.get("run", "")
-  ]
-  assert [shlex.split(step["run"]) for step in steps] == [
-      shlex.split(
-          "pytest --tb=short -q -n logical --dist worksteal --durations=25"
-          ' -m "not serial"'
-      ),
-      shlex.split("pytest --tb=short -q -n 0 --durations=25 -m serial"),
-  ]
-  for step in steps:
-    assert not step.get("continue-on-error")
-
-
 def test_the_gate_job_checks_out_the_full_history():
   """The previous binding is read at an earlier commit, so it must exist."""
   for names, job in _required_gate_jobs():

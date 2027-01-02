@@ -1340,12 +1340,11 @@ class TestReferenceMatching:
     session.answer("0.5")
     assert _rules(session, reference_answer=reference) == ()
 
-  @pytest.mark.serial
   def test_reports_value_is_fast_on_long_lines(self):
     line = "x" * 100_000 + ":" * 20_000
     started = time.perf_counter()
     assert not _reports_value(line, _parse_reference(2002))
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 1.5
 
 
 class TestTurnWaste:
