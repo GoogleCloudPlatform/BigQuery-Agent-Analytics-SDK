@@ -54,6 +54,8 @@ import dataclasses
 import enum
 from typing import Any, Optional
 
+from google.api_core import exceptions as gcp_exceptions
+
 # ------------------------------------------------------------------ #
 # Failure codes                                                        #
 # ------------------------------------------------------------------ #
@@ -305,10 +307,17 @@ def validate_binding_against_bigquery(
       table = bq_client.get_table(table_ref)
       table_cache[table_ref] = table
       return table
-    except Exception as exc:  # noqa: BLE001 - classify by message
+    except Exception as exc:  # noqa: BLE001 - classified below
       msg = str(exc).lower()
       code: FailureCode
-      if "not found" in msg and "dataset" in msg:
+      # A 403 can add "or it may not exist", so the status decides first.
+      if isinstance(
+          exc, (gcp_exceptions.Forbidden, gcp_exceptions.Unauthorized)
+      ):
+        code = FailureCode.INSUFFICIENT_PERMISSIONS
+      # The client's message starts with the request URL, which always
+      # contains "datasets", so match the name of what was not found.
+      elif "not found: dataset" in msg or "not found: project" in msg:
         code = FailureCode.MISSING_DATASET
       elif "not found" in msg or "does not exist" in msg:
         code = FailureCode.MISSING_TABLE
