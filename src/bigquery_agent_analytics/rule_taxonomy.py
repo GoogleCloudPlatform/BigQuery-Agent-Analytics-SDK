@@ -64,7 +64,8 @@ Contracts honored:
   response, whether the run completed, hit the call limit or stopped on
   an error, and its wasted calls come from the last invocation. Its own
   INVOCATION_COMPLETED or INVOCATION_ERROR row says whether it completed,
-  not an AGENT_COMPLETED of a sub-agent or an earlier turn. Whether the
+  not an AGENT_COMPLETED of a sub-agent or an earlier turn, nor the end of
+  an earlier attempt at the same invocation. Whether the
   agent ever called a tool, computed or saw a value is read from the
   whole session.
 * **Offline.** Pure and deterministic: no BigQuery, no LLM, no network.
@@ -299,17 +300,19 @@ class SessionFacts:
   whole session is the run. How the run ended is read from the run alone:
 
   * ``final_response`` is ``Trace.final_response`` over the run's rows.
-  * ``completed``: the run's last INVOCATION_COMPLETED/INVOCATION_ERROR
-    row is not an error, or, when it has neither, an AGENT_COMPLETED row
-    and every row from it onward are not errors. An error has ERROR status,
-    an event type ending in _ERROR or a populated error message.
+  * ``completed``: the last INVOCATION_COMPLETED/INVOCATION_ERROR row since
+    the run's last INVOCATION_STARTING is not an error, or, when there is
+    neither, the run's outermost agent has an AGENT_COMPLETED row and every
+    row from it onward is not an error. An error has ERROR status, an event
+    type ending in _ERROR or a populated error message.
   * ``call_limit_hit``: the run did not complete and a run row reports
     the LLM call limit.
   * ``abort_row``: the row of the error that stopped a run that neither
     completed nor hit the call limit. That is the first error, outside the
     tool rows, after the run's last model response, successful tool call
-    or INVOCATION_STARTING, else the last tool error there; None when no
-    error follows it.
+    or INVOCATION_STARTING, else the last tool error there (a failed tool
+    row, or a result that matches ``ToolProfile.tool_error_pattern``); None
+    when no error follows it.
   * ``failed_steps``, ``repeats`` and ``near_duplicates`` hold the
     ``ToolStep.index`` of steps in ``run_steps`` (look them up with
     ``step``); ``wasted`` is their union, ``waste_ratio`` its share of
@@ -534,12 +537,13 @@ def collect_session_facts(
   steps = _pair_tool_calls(spans, times, profile)
 
   invocation_id = _last_invocation(spans, times)
-  run = [
-      span
-      for span in spans
+  run_rows = [
+      i
+      for i, span in enumerate(spans)
       if invocation_id is None
       or _usable_text(span.invocation_id) == invocation_id
   ]
+  run = [spans[i] for i in run_rows]
   run_steps = [
       s
       for s in steps
@@ -552,14 +556,12 @@ def collect_session_facts(
   )
   final = trace.final_response
   final_response = None if final is None else str(final)
-  completed = _run_completed(run)
+  completed = _run_completed(run, [times[i] for i in run_rows])
   call_limit_hit = not completed and any(
       _CALL_LIMIT_RE.search(_message(s)) for s in run
   )
   abort_row = None
   if not completed and not call_limit_hit:
-    in_run = {id(span) for span in run}
-    run_rows = [i for i, span in enumerate(spans) if id(span) in in_run]
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
     progress = [
@@ -577,7 +579,13 @@ def collect_session_facts(
         i for i in run_rows if spans[i].event_type == "INVOCATION_STARTING"
     ]
     last_progress = max(progress, default=-1)
-    errors = [i for i in run_rows if i > last_progress and _is_error(spans[i])]
+    # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
+    failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
+    errors = [
+        i
+        for i in run_rows
+        if i > last_progress and (_is_error(spans[i]) or i in failed_rows)
+    ]
     # Within that cluster, a tool error is what the agent was reacting to;
     # the first error outside the tool rows is what stopped it.
     non_tool = [i for i in errors if spans[i].event_type not in _TOOL_EVENTS]
@@ -661,17 +669,32 @@ def _is_error(span: Span) -> bool:
   )
 
 
-def _run_completed(run: Sequence[Span]) -> bool:
+def _run_completed(
+    run: Sequence[Span], times: Sequence[Optional[datetime]]
+) -> bool:
   """Whether the run finished on its own, not on an error.
 
-  The run's last INVOCATION_COMPLETED or INVOCATION_ERROR decides, including
-  whether that terminal row is itself an error. An invocation that was
-  resumed after an error and then completed counts as completed. Without
-  either row (some writers log no invocation events), an AGENT_COMPLETED
-  counts only when it and every following row are not errors. Which agent
-  completed does not matter: after ``transfer_to_agent`` only the agent that
-  took over logs AGENT_COMPLETED.
+  The last INVOCATION_COMPLETED or INVOCATION_ERROR since the run's last
+  INVOCATION_STARTING decides, including whether that terminal row is itself
+  an error: an invocation that was resumed is not done until it ends again.
+  Without either row (some writers log no invocation events), an
+  AGENT_COMPLETED counts only when it and every following row are not errors,
+  and only from the agent that started first: the others are its sub-agents.
+  After ``transfer_to_agent`` only the agent that took over logs
+  AGENT_COMPLETED, so there the first to start after the transfer counts.
   """
+  if None not in times:
+    # The session query breaks timestamp ties by event_type, so an end row
+    # can sort before its start. Other rows may keep the caller's order.
+    order = sorted(
+        range(len(run)),
+        key=lambda i: (
+            times[i],
+            not str(run[i].event_type).endswith("_STARTING"),
+        ),
+    )
+    run = [run[i] for i in order]
+  run = _from_last(run, lambda s: s.event_type == "INVOCATION_STARTING")
   ends = [
       s
       for s in run
@@ -679,11 +702,38 @@ def _run_completed(run: Sequence[Span]) -> bool:
   ]
   if ends:
     return not _is_error(ends[-1])
+  run = _from_last(
+      run,
+      lambda s: s.event_type == "AGENT_TRANSFER"
+      or _content(s).get("tool") == "transfer_to_agent",
+  )
+  outer = next(
+      (_usable_text(s.agent) for s in run if s.event_type == "AGENT_STARTING"),
+      None,
+  )
+  if outer is not None:
+    run = _from_last(
+        run,
+        lambda s: s.event_type == "AGENT_STARTING"
+        and _usable_text(s.agent) == outer,
+    )
   last = max(
-      (i for i, s in enumerate(run) if s.event_type == "AGENT_COMPLETED"),
+      (
+          i
+          for i, s in enumerate(run)
+          if s.event_type == "AGENT_COMPLETED"
+          and (outer is None or _usable_text(s.agent) in (outer, None))
+      ),
       default=None,
   )
   return last is not None and not any(_is_error(s) for s in run[last:])
+
+
+def _from_last(
+    run: Sequence[Span], starts: Callable[[Span], bool]
+) -> Sequence[Span]:
+  """``run`` from its last row that ``starts``, or all of it without one."""
+  return run[max((i for i, s in enumerate(run) if starts(s)), default=0) :]
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +766,12 @@ def _rule_tool_blockers(facts: SessionFacts) -> Optional[RuleFailureLabel]:
     row = facts.spans[facts.abort_row]
     abort = facts.abort_row
     before = sum(1 for s in run_steps if s.row < abort or s.end_row == abort)
-    summary = _summarize_error(row.error_message) or "no error message logged"
+    result = next((s.result for s in run_steps if s.end_row == abort), None)
+    summary = (
+        _summarize_error(row.error_message)
+        or _summarize_error(result)
+        or "no error message logged"
+    )
     span_id = _usable_text(row.span_id)
     if not span_id:
       raise ValueError(

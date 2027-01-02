@@ -803,6 +803,35 @@ class TestToolBlockers:
     )
     assert _by_rule(_rules(session))["TB-ABORT"].span_id == "llm-err"
 
+  def test_abort_on_a_result_that_reports_a_tool_failure(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "ERROR: disk full\ntrace")
+    (label,) = _rules(session)
+    assert (label.rule_id, label.span_id) == (
+        "TB-ABORT",
+        _steps(session)[0].span_id,
+    )
+    assert label.evidence == (
+        "TOOL_COMPLETED logged an error that stopped the run after 1 tool"
+        " call(s): ERROR: disk full; the run did not complete"
+    )
+    # Without the pattern, or after a model response, it is no such error.
+    assert label_failed_session_rules(session.rows) == ()
+    assert _rules(session.llm("I will try again")) == ()
+
+  def test_abort_prefers_the_error_after_a_result_that_reports_one(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "ERROR: disk full")
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="429", span_id="llm-err"
+    )
+    assert _by_rule(_rules(session))["TB-ABORT"].span_id == "llm-err"
+
+  def test_code_that_failed_is_not_an_abort(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 1\nKeyError")
+    assert _rules(session) == ()
+
   def test_abort_on_parallel_tool_errors_anchors_to_the_last(self):
     session = _Session().start()
     session.llm("call: run_code | call: run_code")
@@ -951,6 +980,93 @@ class TestToolBlockers:
     session.add("INVOCATION_ERROR", status="ERROR", error_message="429")
     session.add("INVOCATION_STARTING")
     session.answer("1")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_resumed_invocation_is_not_done_until_it_ends_again(self):
+    # The first attempt answered and completed; the resumed one failed.
+    session = _Session().start().tool("preview", {"path": "a"}, "x")
+    session.answer("40 mm").add("INVOCATION_STARTING")
+    assert not collect_session_facts(session.rows).completed
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="400 bad", span_id="late"
+    )
+    for rows in (session.rows, list(reversed(session.rows))):
+      (label,) = label_failed_session_rules(rows)
+      assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+      assert "400 bad" in label.evidence
+
+  def test_a_paused_run_that_goes_silent_after_its_resume(self):
+    session = _Session().start().tool("run_code", {"code": "x"}, "pending")
+    session.add("INVOCATION_COMPLETED")
+    assert _ids(_rules(session)) == ["FIN-NO-ANSWER"]
+    assert _rules(session.add("INVOCATION_STARTING")) == ()
+
+  def test_a_silent_parent_did_not_complete_with_its_sub_agent(self):
+    session = _Session().start()
+    session.add("AGENT_STARTING", agent="helper")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    assert _rules(session) == ()
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+    assert _ids(_rules(session)) == ["FIN-NO-ANSWER"]
+
+  def test_a_silent_parent_in_a_later_turn(self):
+    # Without invocation ids or rows, the whole session is the run.
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    session.add("AGENT_STARTING").add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_outer_agent_completes_for_its_sub_agents(self):
+    # seed_events logs AGENT_COMPLETED only for the outermost agent.
+    session = _Session().start().add("AGENT_STARTING", agent="helper")
+    assert collect_session_facts(session.add("AGENT_COMPLETED").rows).completed
+
+  def test_an_agent_completion_without_its_start_counts(self):
+    session = _Session().add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_agent_completion_without_a_name_counts(self):
+    session = _Session().start().add("AGENT_COMPLETED", agent=None)
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize(
+      "event_type, content",
+      [
+          ("TOOL_COMPLETED", {"tool": "transfer_to_agent", "result": None}),
+          ("AGENT_TRANSFER", {"to_agent": "specialist"}),
+      ],
+  )
+  def test_a_transfer_hands_the_run_over(self, event_type, content):
+    session = _Session().start().add(event_type, content)
+    session.add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_does_not_hide_how_the_invocation_ended(self):
+    session = _Session().start().add("INVOCATION_ERROR", status="ERROR")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"})
+    session.add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_end_sorted_before_its_start_completes_the_run(self):
+    # Rows logged at one time are fetched in the order of their event type.
+    session = _Session().start().answer("1")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    session.rows.sort(key=lambda row: row["event_type"])
+    assert collect_session_facts(session.rows).completed
+    session.rows = [
+        r for r in session.rows if not r["event_type"].startswith("INVOC")
+    ]
     assert collect_session_facts(session.rows).completed
 
   def test_without_invocation_rows_an_agent_completion_counts(self):

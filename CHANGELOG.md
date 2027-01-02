@@ -210,6 +210,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   article or `all`, `these` or `those` before the count, bold around it, and an
   `n=` in parentheses after another number are now skipped too, as in
   `812.6 from the 3 files`, `over **3** files` and `812.6 (sample size n=3)`.
+- **The rules tell better whether a run completed, and what stopped it (#600)** —
+  an invocation that was resumed still counted as completed from its first
+  attempt's `INVOCATION_COMPLETED`, which hid the error that stopped it. Only
+  rows since the last `INVOCATION_STARTING` count now. Without an
+  `INVOCATION_COMPLETED` or `INVOCATION_ERROR` row, a sub-agent's
+  `AGENT_COMPLETED` no longer completes the run while the agent above it is
+  still open, except after `transfer_to_agent`. A last tool result that matches
+  `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
+  there, as a `TOOL_ERROR` row does.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
