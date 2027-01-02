@@ -1258,6 +1258,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Examples (repo side, not in the wheel)
 
+- **Semantic ontology loop demo, first of four parts (#938)** —
+  `examples/semantic_ontology_loop/` runs offline on SYNTHETIC data with
+  `run.py --stage m1`. It reads and writes OKF concept files byte for byte,
+  applies an approved retention credit once to an in-memory ledger, refuses
+  telemetry events that are not on an allowlist, and checks an ablation harness
+  with and without context. No model is called.
+
 - **Skill-evolution job's bottleneck tool uses `EVOLUTION_MODEL_ID`
   (#746)** — `detect_bottleneck_tool` called `detect_bottleneck` without a
   model, so the orchestrator's bottleneck classification always used the

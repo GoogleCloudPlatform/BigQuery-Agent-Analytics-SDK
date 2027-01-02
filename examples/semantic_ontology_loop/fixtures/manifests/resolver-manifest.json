@@ -1,0 +1,11 @@
+{
+  "_comment": "SYNTHETIC. The project and table do not exist.",
+  "resolver_manifest_version": "okf-context:resolver:v1",
+  "resolved": [
+    {
+      "authored": "https://console.cloud.google.com/bigquery?p=synthetic-emea-finance&d=revenue&t=renewal_cohort",
+      "canonical": "bq://synthetic-emea-finance.revenue.renewal_cohort",
+      "status": "resolved"
+    }
+  ]
+}

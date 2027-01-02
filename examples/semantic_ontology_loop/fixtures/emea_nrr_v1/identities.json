@@ -1,0 +1,33 @@
+{
+  "_comment": "SYNTHETIC. Identities of bundle/, pinned.",
+  "inputs": {
+    "bundle_key": "semantic-ontology-loop-emea-nrr-synthetic",
+    "source_uri": "bqaa://synthetic-emea-finance.agent_analytics.agent_events?session_id=synthetic-week-0",
+    "revision": "synthetic-week-0",
+    "deployment_key": "synthetic-emea-finance/eu/semantic-ontology-loop",
+    "compiler_semantics_version": "okf-context-compiler:v0.1",
+    "profile_contract_version": "okf-context/1"
+  },
+  "observation_id": "sha256:9e48703df5e731c142e1975994ee52e3d0db9f04bf68ac7e46c6af5236732149",
+  "snapshot_id": "sha256:89bf9d3756e92b1cab6eb9bd1c5dd28e7ffb9ea3e53e5f456f4fafb8d7e0323b",
+  "publication_id": "sha256:9f5a3a49ba8bd224fbe7732c590de5b5e4fbba1904cc8357e7affaafd12bad9a",
+  "source_manifest_hash": "sha256:7a55673f204eeab53250b618faa306f343c7db1b1d88ed26789cb834655872a5",
+  "manifest_hashes": {
+    "canonicalization-manifest": "sha256:7fac23eb7d8eefa3914a53df29e07c6052d0694796916c10fd4d28c5dc4efb9b",
+    "semantic-config": "sha256:541582d5194689659b619e91ef9dd23fb1337733cfbf0e6359079ba054eb19b0",
+    "resolver-manifest": "sha256:e9b61f2e3fbe5b9452a151dfc114b014bbfed3f5af873cd7a6382fb2bfb945f6",
+    "vocabulary-manifest": "sha256:3ff50b89fd5b3ff7ce13266238e228270c63ce2b0573982118ed8aa019456063"
+  },
+  "file_sha256": {
+    "actions/apply-emea-retention-credit.md": "c89d4e5ccd2b03e2eeab64c321993dfaeb83dab8af2b0158385a6805f885fa57",
+    "metrics/emea-net-revenue-retention.md": "6b4133cd36c790432847d46baba70c232d6f00b592cd9e3e669f758891f9171d",
+    "policies/emea-region-membership.md": "ec2dbd2af1cf6f16f616ca2edf0f5bc8b0f99f97abb3e2b8fe8620cbc9b39152",
+    "segments/benelux-renewals.md": "dc20cbd23a64b47511788f32f6126bfd4d9161a6228963d1d1c65201268f4363"
+  },
+  "concept_version_ids": {
+    "actions/apply-emea-retention-credit.md": "sha256:9a9249f5db8dabad504af9e43b10ce6d757fce94738b5e03b58f4c97a70d7e94",
+    "metrics/emea-net-revenue-retention.md": "sha256:ae2ca55878e662b4b55ef2c84c14d8dae7d639576b42831dcd92ef896245534f",
+    "policies/emea-region-membership.md": "sha256:05c027cef1ff3491a22740e21c764de5e2142e704a1696bc454a834c94b36901",
+    "segments/benelux-renewals.md": "sha256:541a96a2ed7b0ab54dea1fb6570fec3d6f76f8b16ee80654db1546b1b0517f30"
+  }
+}
