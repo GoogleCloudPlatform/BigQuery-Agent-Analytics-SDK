@@ -140,6 +140,11 @@ def test_editing_the_resolver_manifest_changes_the_snapshot(tmp_path):
   assert after["observation_id"] == before["observation_id"]
 
 
+def test_empty_manifests_do_not_fall_back_to_the_files():
+  with pytest.raises(ValueError, match="missing compile manifest"):
+    schema.compute_identities(schema.read_bundle(), {})
+
+
 # --------------------------------------------------------------------------
 # Action contract, approval and ledger
 # --------------------------------------------------------------------------
@@ -234,6 +239,7 @@ def test_incomplete_action_is_refused(edit, reason):
         ({"amount_eur": "NaN"}, "finite"),
         ({"action": "delete_customer"}, "another action"),
         ({"action_ref": "credit for Jane"}, "action_ref"),
+        ({"action_ref": "act:week-0/extra"}, "action_ref"),
         ({"customer_id": "cust-00123"}, "other than"),
     ],
 )
@@ -288,10 +294,15 @@ def test_highest_allowed_amount_is_accepted(ledger):
         ({"amount_eur": "20.0"}, {}, "another request"),
         ({"action_ref": "act:week-1"}, {}, "another request"),
         ({}, {"approver_id": "agent@example.test"}, "approver"),
+        ({}, {"approver_id": [STEWARD]}, "approver"),
         ({}, {"expires_at": NOW}, "expired"),
         ({}, {"expires_at": NOW - 1}, "expired"),
         ({}, {"expires_at": float("nan")}, "expired"),
+        ({}, {"expires_at": float("inf")}, "expired"),
+        ({}, {"expires_at": None}, "expired"),
         ({}, {"single_use_nonce": ""}, "nonce"),
+        ({}, {"single_use_nonce": 1}, "nonce"),
+        ({}, {"single_use_nonce": ["nonce-1"]}, "nonce"),
     ],
 )
 def test_bad_approval_writes_nothing_and_spends_nothing(
@@ -315,6 +326,32 @@ def test_editing_the_action_later_does_not_raise_the_limit():
   with pytest.raises(schema.ContractError, match="max_amount_eur"):
     ledger.apply(request, _approval(request), NOW)
   assert ledger.entries == []
+
+
+def test_adding_an_approver_later_does_not_allow_them():
+  approvers = {STEWARD}
+  ledger = schema.CreditLedger(ACTION, CONCEPTS, approvers)
+  approvers.add("agent@example.test")
+  approval = _approval(_request(), approver_id="agent@example.test")
+  with pytest.raises(schema.ContractError, match="approver"):
+    ledger.apply(_request(), approval, NOW)
+  assert ledger.entries == []
+
+
+@pytest.mark.parametrize("now", [False, float(NOW), float("nan"), None])
+def test_times_must_be_whole_seconds(ledger, now):
+  approval = _approval(_request(), expires_at=True)
+  with pytest.raises(schema.ContractError, match="whole number of seconds"):
+    ledger.apply(_request(), approval, now)
+  assert ledger.entries == []
+  with pytest.raises(schema.ContractError, match="expired"):
+    ledger.apply(_request(), approval, 0)
+  assert ledger.entries == []
+
+  ledger.apply(_request(), _approval(_request()), NOW)
+  with pytest.raises(schema.ContractError, match="whole number of seconds"):
+    ledger.undo("act:week-0", now)
+  assert ledger.live_action_executions == 1
 
 
 def test_missing_approval_writes_nothing(ledger):

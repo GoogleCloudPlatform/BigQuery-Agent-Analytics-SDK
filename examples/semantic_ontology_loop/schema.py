@@ -123,7 +123,7 @@ def compute_identities(
     files: dict[str, bytes], manifests: dict[str, bytes] | None = None
 ) -> dict:
   return _adapter.compute_identities(
-      files, CONSTANTS, manifests or load_manifests()
+      files, CONSTANTS, load_manifests() if manifests is None else manifests
   )
 
 
@@ -148,6 +148,11 @@ def _positive(value: Any, what: str) -> Decimal:
   if amount <= 0:
     raise ContractError(f"{what} must be positive")
   return amount
+
+
+def _require_seconds(now: Any) -> None:
+  if type(now) is not int:
+    raise ContractError("now must be a whole number of seconds")
 
 
 def _require_type(concepts: dict, path: Any, type_: str, what: str) -> None:
@@ -275,14 +280,15 @@ class CreditLedger:
   """Append-only, in-memory and SYNTHETIC. No money moves.
 
   Each call checks everything before it writes, so a refused call leaves
-  ``entries`` as it was. Times are seconds and come from the caller.
+  ``entries`` as it was. Times are whole seconds and come from the caller.
   """
 
   def __init__(self, action: dict, concepts: dict, approvers: frozenset[str]):
     validate_action(action, concepts)
-    # A copy, so a later edit by the caller can't raise the declared limit.
+    # Copies, so a later edit by the caller can't raise the declared limit or
+    # add an approver.
     self._action, self._concepts = copy.deepcopy((action, concepts))
-    self._approvers = approvers
+    self._approvers = frozenset(approvers)
     self._used_nonces: set[str] = set()
     self.entries: list[LedgerEntry] = []
 
@@ -295,6 +301,7 @@ class CreditLedger:
       self, request: dict, approval: Approval | None, now: int
   ) -> LedgerEntry:
     """Write one approved credit, or raise and write nothing."""
+    _require_seconds(now)
     amount = validate_request(self._action, request, self._concepts)
     if request["operation"] != "INSERT":
       raise ContractError("the ledger is append-only")
@@ -302,12 +309,14 @@ class CreditLedger:
       raise ContractError("the request needs an approval")
     if approval.approval_request_digest != request_digest(request):
       raise ContractError("the approval is for another request")
-    if approval.approver_id not in self._approvers:
+    approver = approval.approver_id
+    if not isinstance(approver, str) or approver not in self._approvers:
       raise ContractError("the approver is not allowed to approve this action")
-    if not now < approval.expires_at:  # NaN counts as expired
+    # An expiry that is not whole seconds, such as inf or NaN, is no expiry.
+    if type(approval.expires_at) is not int or now >= approval.expires_at:
       raise ContractError("the approval has expired")
     nonce = approval.single_use_nonce
-    if not nonce or nonce in self._used_nonces:
+    if not isinstance(nonce, str) or not nonce or nonce in self._used_nonces:
       raise ContractError("the approval has no unused nonce")
     if any(e.action_ref == request["action_ref"] for e in self.entries):
       raise ContractError("action_ref is already in the ledger")
@@ -316,7 +325,7 @@ class CreditLedger:
         action_ref=request["action_ref"],
         segment=request["segment"],
         amount_eur=amount,
-        approver_id=approval.approver_id,
+        approver_id=approver,
         at=now,
     )
     self._used_nonces.add(nonce)
@@ -325,6 +334,7 @@ class CreditLedger:
 
   def undo(self, action_ref: str, now: int) -> LedgerEntry:
     """Write the reversing entry of one credit, once and inside its window."""
+    _require_seconds(now)
     found = [e for e in self.entries if e.action_ref == action_ref]
     if len(found) != 1:
       raise ContractError("action_ref has no credit left to undo")
