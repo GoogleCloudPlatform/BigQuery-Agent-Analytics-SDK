@@ -75,15 +75,12 @@ def _timed_scaling(
     fn: Callable[[Any], Any],
     small: Any,
     large: Any,
-    *,
-    floor: float = 1e-4,
 ) -> tuple[Any, Any, float, float]:
   """Measures how much longer ``fn`` takes on a four times larger payload.
 
   Other busy processes slow down every measurement, by an amount that changes
   over time. So the two payloads take turns, each pair gives one ratio, and the
-  median ratio counts. A ratio over the limit is measured once more. Small times
-  count as at least ``floor`` seconds, because shorter ones are mostly noise.
+  median ratio counts. A ratio over the limit is measured once more.
 
   Returns:
     Both results, the median CPU seconds for ``large``, and the ratio.
@@ -99,7 +96,8 @@ def _timed_scaling(
       out_large = fn(large)
       t2 = time.process_time()
       large_times.append(t2 - t1)
-      ratios.append((t2 - t1) / max(t1 - t0, floor))
+      # A higher floor than 0.1 ms would hide quadratic code in short checks.
+      ratios.append((t2 - t1) / max(t1 - t0, 1e-4))
     ratio = statistics.median(ratios)
     if ratio < _MAX_4X_CPU_RATIO:
       break
@@ -10994,7 +10992,7 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
         self.assertLess(
             elapsed,
             8.0,
-            f"{label} took {elapsed:.3f}s (expected < 5.0s)",
+            f"{label} took {elapsed:.3f}s (expected < 8.0s)",
         )
         for token in required:
           self.assertIn(token, out)
@@ -23660,10 +23658,10 @@ class PromptsScenariosAndRunnerTest(unittest.TestCase):
           for p in positions:
             f_edq(line, p, in_escaped_json=True, edq_memo=memo)
 
-        # Each call looks for "\r" up to the end of the text, so the real ratio
-        # is 6 to 8 here. The high floor only lets a much larger cost fail.
+        # Each call looks for "\r" up to the end of the text, so the ratio is
+        # about 6 to 7.5 here instead of 4.
         _, _, med_m8, ratio = _timed_scaling(
-            _edq_sweep, (ml_2k, ml_pos_2k), (ml_8k, ml_pos_8k), floor=0.01
+            _edq_sweep, (ml_2k, ml_pos_2k), (ml_8k, ml_pos_8k)
         )
         self.assertLess(med_m8, 3.0)
         self.assertLess(ratio, _MAX_4X_CPU_RATIO)
@@ -27469,7 +27467,7 @@ class TimedScalingTest(unittest.TestCase):
 
     def fn(size: int) -> None:
       nonlocal clock, calls
-      clock += 0.002 * size**power * slowdown[calls]
+      clock += 0.004 * size**power * slowdown[calls]
       calls += 1
 
     with mock.patch.object(time, "process_time", lambda: clock):
@@ -27486,6 +27484,13 @@ class TimedScalingTest(unittest.TestCase):
           self.assertEqual(calls, 11)
           ratio, _ = self._measure(2, slowdown)
           self.assertAlmostEqual(ratio, 16.0)
+
+  def test_quadratic_code_that_takes_a_few_ms_is_over_the_limit(self):
+    # 4 ms for the small payload and 64 ms for the large one.
+    ratio, calls = self._measure(2, [1] * 21)
+    self.assertAlmostEqual(ratio, 16.0)
+    self.assertGreater(ratio, _MAX_4X_CPU_RATIO)
+    self.assertEqual(calls, 21)
 
   def test_a_ratio_over_the_limit_is_measured_once_more(self):
     # One warm-up, then pairs of a small and a large payload.
