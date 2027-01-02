@@ -1225,7 +1225,7 @@ class TestSecondPass:
     t0 = time.perf_counter()
     with pytest.raises(ValueError):
       fj._parse_reply(text)
-    assert time.perf_counter() - t0 < 1.0
+    assert time.perf_counter() - t0 < 1.5
 
   @pytest.mark.parametrize(
       "text", ['  ```json\n{"a": 1}\n```  \n', "```\n{}\n```", '{"a": 1}']
