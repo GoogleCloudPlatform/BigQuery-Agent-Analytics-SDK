@@ -765,12 +765,16 @@ class OntologyMaterializer:
     """
     if not tables:
       return {}
-    # Create the client and its HTTP session once, before the threads share
-    # them. The client makes the session on first use, without a lock.
-    client = self.bq_client
-    if isinstance(client, bigquery.Client):
-      client._http
-    with ThreadPoolExecutor(_TABLE_WORKERS) as pool:
+    workers = min(_TABLE_WORKERS, len(tables))
+    try:
+      # Create the client and its HTTP session once, before the threads share
+      # them. The client makes the session on first use, without a lock.
+      client = self.bq_client
+      if isinstance(client, bigquery.Client):
+        client._http
+    except Exception:
+      workers = 1  # Nothing to share: each table tries again and reports it.
+    with ThreadPoolExecutor(workers) as pool:
       return dict(zip(tables, pool.map(fn, tables, tables.values())))
 
   # ---- Materialization --------------------------------------------
