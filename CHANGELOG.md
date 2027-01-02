@@ -177,6 +177,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Session memory counts a streamed model call once** — with streaming on, ADK
+  logs one `LLM_RESPONSE` per chunk on the call's span, and
+  `BigQuerySessionMemory.get_recent_context()` (and
+  `BigQueryMemoryService.get_session_context()`) applied `LIMIT @max_events` to
+  every chunk, crowding out the session's user message and earlier sessions.
+  The query now collapses `LLM_RESPONSE` rows per `(session_id, trace_id,
+  span_id)` before `LIMIT`, keeping the newest row with text (breaking equal
+  timestamps by text length). Rows without a `trace_id` or `span_id` still
+  count separately. Callers now also need read access to the `trace_id` and
+  `span_id` columns.
 - **`ontology-build` exits 1 when a table was not written** — it ignored failed
   inserts and exited 0, although the old rows of the sessions could already be
   deleted. It now names each such table and the reason on stderr, also with
@@ -1267,6 +1277,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     once.
 
 ### Examples (repo side, not in the wheel)
+
+- **Semantic ontology loop demo, first of four parts (#938)** —
+  `examples/semantic_ontology_loop/` runs offline on SYNTHETIC data with
+  `run.py --stage m1`. It reads and writes OKF concept files byte for byte,
+  applies an approved retention credit once to an in-memory ledger, refuses
+  telemetry events that are not on an allowlist, and checks an ablation harness
+  with and without context. No model is called.
 
 - **Skill-evolution job's bottleneck tool uses `EVOLUTION_MODEL_ID`
   (#746)** — `detect_bottleneck_tool` called `detect_bottleneck` without a
