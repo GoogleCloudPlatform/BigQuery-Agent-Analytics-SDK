@@ -283,6 +283,9 @@ async def test_chunks_with_one_timestamp_pick_full_reply(reverse_order):
       _reply(
           5, "text: 'Hello world'", session_id="s2", trace_id="t2", span_id="b"
       ),
+      # Shorter than the full reply but lexicographically greater ('w' > 'H'),
+      # so picking the full reply pins LENGTH(...) DESC directly.
+      _reply(5, "text: 'world'", session_id="s2", trace_id="t2", span_id="b"),
       _row(
           5,
           "LLM_RESPONSE",
@@ -315,6 +318,47 @@ async def test_chunks_with_one_timestamp_pick_full_reply(reverse_order):
       "s2": ("Greeting", "text: 'Hello world'"),
       "s1": ("Old question", "Old answer"),
   }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize("winner_in_summary", [False, True])
+async def test_equal_timestamp_and_length_chunks_break_ties_deterministically(
+    reverse_order, winner_in_summary
+):
+  winner = (
+      _reply(
+          5,
+          "",
+          text_summary="bravo",
+          session_id="s1",
+          trace_id="t1",
+          span_id="a",
+      )
+      if winner_in_summary
+      else _reply(5, "bravo", session_id="s1", trace_id="t1", span_id="a")
+  )
+  chunks = [
+      _reply(5, "alpha", session_id="s1", trace_id="t1", span_id="a"),
+      winner,
+  ]
+  if reverse_order:
+    chunks.reverse()
+  rows = [
+      _user(0, "Question", session_id="s1"),
+      *chunks,
+  ]
+
+  client = _SQLiteBigQuery(rows)
+  memory = BigQuerySessionMemory("p", "d", client=client)
+  episodes = await memory.get_recent_context(
+      user_id="u1", current_session_id="current", lookback_sessions=5
+  )
+
+  # Equal timestamp and length: final COALESCE(...) DESC tie-breaker picks
+  # "bravo" regardless of input row order or response vs text_summary fallback.
+  assert len(client.last_rows) == 2
+  assert _episodes_map(episodes) == {"s1": ("Question", "bravo")}
 
 
 @pytest.mark.asyncio
@@ -374,24 +418,70 @@ async def test_distinct_traces_and_sessions_with_same_span_stay_separate():
 
 
 @pytest.mark.asyncio
+async def test_distinct_spans_in_same_trace_stay_separate():
+  rows = [
+      _user(0, "Look up weather", session_id="s1"),
+      _reply(1, "Calling", session_id="s1", trace_id="t1", span_id="sp-tool"),
+      _reply(
+          2,
+          "Calling weather tool",
+          session_id="s1",
+          trace_id="t1",
+          span_id="sp-tool",
+      ),
+      _reply(3, "It is", session_id="s1", trace_id="t1", span_id="sp-final"),
+      _reply(
+          4,
+          "It is sunny",
+          session_id="s1",
+          trace_id="t1",
+          span_id="sp-final",
+      ),
+  ]
+
+  client = _SQLiteBigQuery(rows)
+  memory = BigQuerySessionMemory("p", "d", client=client)
+  episodes = await memory.get_recent_context(
+      user_id="u1", current_session_id="current", lookback_sessions=5
+  )
+
+  # Two LLM_RESPONSE calls sharing (session_id, trace_id) with distinct
+  # span_ids collapse independently, pinning span_id in PARTITION BY.
+  assert [(row["event_type"], row["response"]) for row in client.last_rows] == [
+      ("LLM_RESPONSE", "It is sunny"),
+      ("LLM_RESPONSE", "Calling weather tool"),
+      ("USER_MESSAGE_RECEIVED", None),
+  ]
+  assert _episodes_map(episodes) == {"s1": ("Look up weather", "It is sunny")}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "trace_id, span_id",
-    [(None, "a"), ("", "a"), ("t", None), ("t", "")],
+    [(None, "a"), ("", "a"), ("t", None), ("t", ""), (None, None)],
 )
 async def test_replies_without_trace_or_span_id_count_separately(
     trace_id, span_id
 ):
   rows = [
       _user(0, "Q1", session_id="s1"),
+      _reply(
+          1,
+          "earlier reply",
+          session_id="s1",
+          trace_id=trace_id,
+          span_id=span_id,
+      ),
+      # Identical rows missing an ID must all survive (pins UNION ALL).
       *(
           _reply(
-              1 + i,
-              f"reply {i}",
+              2,
+              "same reply",
               session_id="s1",
               trace_id=trace_id,
               span_id=span_id,
           )
-          for i in range(4)
+          for _ in range(3)
       ),
   ]
 
@@ -404,10 +494,13 @@ async def test_replies_without_trace_or_span_id_count_separately(
       max_events=3,
   )
 
-  # Without both IDs, the 4 LLM_RESPONSE rows stay separate, so max_events=3
-  # returns only the 3 newest replies and never reaches Q1.
-  assert len(client.last_rows) == 3
-  assert _episodes_map(episodes) == {"s1": ("", "reply 3")}
+  # Without both IDs, all 4 LLM_RESPONSE rows (including the 3 identical ones)
+  # stay separate, so max_events=3 returns only the 3 newest replies and never
+  # reaches Q1.
+  assert [(row["event_type"], row["response"]) for row in client.last_rows] == [
+      ("LLM_RESPONSE", "same reply")
+  ] * 3
+  assert _episodes_map(episodes) == {"s1": ("", "same reply")}
 
 
 @pytest.mark.asyncio
@@ -434,6 +527,12 @@ async def test_other_event_types_sharing_span_are_not_collapsed():
 
   # 1 user message + 1 collapsed LLM_RESPONSE + 1 AGENT_COMPLETED.
   assert len(client.last_rows) == 3
+  assert [row["event_type"] for row in client.last_rows] == [
+      "AGENT_COMPLETED",
+      "LLM_RESPONSE",
+      "USER_MESSAGE_RECEIVED",
+  ]
+  assert client.last_rows[1]["response"] == "final llm"
   assert _episodes_map(episodes) == {"s1": ("Question", "agent done")}
 
 
