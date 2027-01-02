@@ -244,7 +244,11 @@ This can hide extra evidence. For example, `5 mm` occurs literally in
 
 A hyphen can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
-can match. Exponent signs still matter. Padded integer fields like
+can match. A plain hyphen between two digits can also be part of an
+identifier, so a private `50-100` or `$50-100` does not hide `Paid 100`.
+A range does hide it with an en dash, as in `50–100`, or with a space or
+a currency next to the hyphen, as in `50 - 100` and `$50-$100`. Exponent
+signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
 `0012.50` and leading-dot fractions such as `.50`. Grouping remains
 significant. A private `1,234.50` matches `1,234.5`, while `1234567`

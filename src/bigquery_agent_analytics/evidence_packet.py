@@ -189,7 +189,8 @@ _SECOND_NUMBER = (
     rf"|(?:(?!{_CURRENCY_SIGN})\W)*{_MARK}"
     # A sign or dotted currency can introduce "(7 fee)" but USD (2 items)
     # can be the unit and a note about the first price. USD (-7 fee) is not.
-    rf"(?:\.?\s*(?:[+/–—−-]\s*(?:{_IN_PARENS})?|\(\s*[+–—−-]\s*)?"
+    rf"(?:\.?\s*(?:[+/–—−-]\s*(?:{_IN_PARENS}|[+–—−-]\s*)?|"
+    r"\(\s*[+–—−-]\s*)?"
     rf"|(?:(?<={_CURRENCY_SIGN})|\.)\s*{_IN_PARENS})\.?[0-9]"
     rf"|(?!\.)\W*(?:(?:(?!{_CURRENCY_SIGN}){_MARK}|[Xx])\W*)?"
     rf"{_NUMBER_OR_RANGE}(?:\s+[+–—−-]?\.?{_NUMBER_OR_RANGE})*"
@@ -218,27 +219,37 @@ _RANGE = re.compile(
     rf"000(?:\.[0-9]+)?(?:\s*{_UNIT_NAME}\.?(?=\s))?\s*[-–—−/:]\s*({_MARK})?"
 )
 # A price such as $5, US$.5, $(5), USD 5, Rs.-5 or 5 USD. In kr5, USD-5 and
-# foo$5 the letters can belong to an identifier instead. Only use this after a
-# check that no digit or letter comes before it. A search for it alone is slow.
-_WHOLE_PRICE = (
-    rf"(?:(?:(?:[A-Z]{{1,3}})?{_CURRENCY_SIGN}\.?\s*(?P<sign>\(\s*)?|"
-    rf"(?:{_CURRENCY_CODES})(?:\s+|(?=[0-9]))|{_CURRENCY_WORD}(?:\.\s*|\s+))"
-    rf"(?:[+−-]\s*)?[0-9]+(?:\.[0-9]+)?(?:\s*{_UNIT_NAME}\.?)?(?(sign)\s*\))|"
-    rf"(?<!{_CURRENCY_SIGN})\.?[0-9]+(?:\.[0-9]+)?\s*{_UNIT_NAME}\.?)"
+# foo$5 the letters can belong to an identifier instead, as in 5USD or 5kr. The
+# dots in $.-5 and 5€. are not part of a price, and 0 or 01 is not one. Only use
+# this after a check that no digit or letter comes before it. A search for it
+# alone is slow.
+_WHOLE_NUMBER = r"(?:[1-9][0-9]*(?:\.[0-9]+)?|[0-9]+\.[0-9]+)"
+_NUMBER_UNIT = (
+    rf"(?:{_CURRENCY_SIGN}|{_CURRENCY_WORD}\.|\s+(?:[A-Z]{{0,3}}{_CURRENCY_SIGN}|"
+    rf"(?:{_CURRENCY_CODES}|{_CURRENCY_WORD})\.?))"
 )
-# A range with a price at either end, as in 10-$2, $10 - USD 2, $500-1, $-500-1,
+_WHOLE_PRICE = (
+    rf"(?:(?:(?:[A-Z]{{1,3}})?(?:{_CURRENCY_SIGN}|[₹₨]\.)\s*(?P<sign>\(\s*)?|"
+    rf"(?:{_CURRENCY_CODES})(?:\s+|(?=[0-9]))|{_CURRENCY_WORD}(?:\.\s*|\s+))"
+    rf"(?:(?:[+−-]\s*)?{_WHOLE_NUMBER}|(?<={_CURRENCY_SIGN})\.[0-9]+)"
+    rf"{_NUMBER_UNIT}?(?(sign)\s*\))|"
+    rf"(?<!{_CURRENCY_SIGN})(?:{_WHOLE_NUMBER}|\.[0-9]+){_NUMBER_UNIT})"
+)
+# A range with a price at either end, as in 10-$2, 10/$2, $10 - USD 2, $-500-1,
 # ($500)-1, ($500-1, $500/1 or 50 USD-1. The 2 in 10-USD.2 is a decimal, and in
 # 2026-01-2, 2026-01-$5-1, 2026-01-($5)-1, kr5-1 and foo$5-1 there is no price at
 # the start.
 _PRICED_RANGE = re.compile(
-    rf"(?:[0-9](?:\s*{_UNIT_NAME}\.?)?\s*[-–—−]\s*"
+    rf"(?:(?:[0-9](?:\s*{_UNIT_NAME}\.?)?\s*[-–—−]|"
+    rf"(?<![\w.])(?<![\w.][-–—−/]){_WHOLE_NUMBER}(?:\s*{_UNIT_NAME}\.?)?\s*/)\s*"
     rf"(?:[A-Za-z]{{0,3}}{_CURRENCY_SIGN}(?!\.)|(?:{_CURRENCY_CODES})(?!\.)|"
     rf"{_CURRENCY_WORD}(?:\.|(?=\s))|[₹₨]\.(?=[0-9]))\s*|"
     rf"(?<![\w.(+−-])(?<![\w.][-–—−/])(?P<outer>\(\s*)?(?:[+−-]\s*)?"
     rf"{_WHOLE_PRICE}(?(outer)(?:\s*\))?)\s*[-–—−/]\s*)[1-9][0-9]{{0,2}}$"
 )
-# In 50 USD-1 the currency belongs to the 50, and the 1 can end a range.
-_AFTER_UNIT = re.compile(rf"[0-9]\s*{_UNIT_NAME}\.?\s*[−-]\s*[0-9]+$")
+# In 50 USD-1 the currency belongs to the 50, and the 1 can end a range. So can
+# the 1 in 50 USD+1 or 50 USD-(1, but not in 50 USD (1,000 items).
+_AFTER_UNIT = re.compile(rf"[0-9]\s*{_UNIT_NAME}\.?\s*[+−-][\s(+−-]*[0-9]+$")
 # A complete price, such as $1,250.50 or 1,250 USD, or a plain number that can
 # be one end of a range, such as the 2,500 in $1,250-2,500. In 2,500USD or
 # 2,500kr the letters can be a part number instead, and 0 or 01 is not a price.
@@ -251,6 +262,8 @@ _RANGE_END = re.compile(
 )
 # A comma that cannot be part of such a number.
 _CELL_COMMA = re.compile(r"(?<![0-9]),|,(?![0-9]{3}(?![0-9]))")
+# The cents in a price such as 250,99 € or 250,99.
+_CENTS = re.compile(rf"[0-9]{{2}}(?:\s*{_UNIT_NAME}\.?)?\s*")
 # A CSV field as csv.reader reads it. Only a quote at the start opens a string,
 # and text after the closing quote still belongs to the field.
 _CSV_FIELD = re.compile(r'("[^"]*(?:""[^"]*)*(?:"|\Z))?[^,]*')
@@ -510,13 +523,21 @@ def _without_quotes(value: str) -> str:
 
   Doubled quotes would read 75 from ".75", so a quote before a fraction becomes
   a space. Any other becomes a parenthesis, because a space would start a
-  fraction in "total".500 or 6".500,000.
+  fraction in "total".500 or 6".500,000. But if the quotes do not settle how to
+  read a dot, as in "pipe 6".75, both readings must stay.
   """
-  readings = _quote_readings(value)
-  return "".join(
-      (" " if readings.get(i) == (".",) else ")") if char == '"' else char
-      for i, char in enumerate(value)
-  )
+  readings = _quote_readings(_APOSTROPHE.sub(r"\1 ", value))
+  text = list(value)
+  for quote in re.finditer('"', value):
+    i = quote.start()
+    if readings.get(i) == (".",):
+      text[i] = " "
+    elif i in readings or not value.startswith(".", i + 1):
+      text[i] = ")"
+    else:
+      # This closing bracket is not in _QUOTE, so it does not pair with a quote.
+      text[i] = "\u2e03"
+  return "".join(text)
 
 
 def _forms(value: str) -> set[str]:
@@ -894,17 +915,19 @@ def _grouped_fields(row: list[str], width: int) -> list[tuple[str, list[int]]]:
 
 def _raw_fields(
     raw: str, row: list[str], width: int, spaced: bool
-) -> tuple[set[int], set[int]]:
+) -> tuple[set[int], set[int], set[int]]:
   """Find the fields with quotes, and those after a comma inside a cell.
 
   In $101,000,Paris, France the other commas have no space after them, so the
   one before France does not separate columns. Neither does the one before
   items in $101,000,250, items below three columns, which need two separators.
   The commas before a space also belong to cells if there are more than the
-  header needs, or if the header has no spaces.
+  header needs, or if the header has no spaces. Also return the fields that
+  can be cents, as in 250,99 €. A space or a quote before them rules that out.
   """
   quoted: set[int] = set()
   inner: set[int] = set()
+  cents: set[int] = set()
   compact = False
   pos = 0
   for i, cell in enumerate(row):
@@ -919,6 +942,8 @@ def _raw_fields(
         i and space and cell[:3] != "000" and _RANGE_FIELD.match(cell)
     ):
       quoted.add(i)
+    if i and not space and not field[1] and _CENTS.fullmatch(cell):
+      cents.add(i)
     if i and space:
       inner.add(i)
     elif i and (
@@ -927,43 +952,84 @@ def _raw_fields(
       compact = True
   if spaced and not compact and len(inner) == width - 1:
     inner = set()
-  return quoted, inner
+  return quoted, inner, cents
 
 
-def _price_range_cells(row: list[str], width: int) -> list[str]:
-  """Return the cells of a row with complete ranges, if only one reading fits.
+def _price_range_cells(
+    row: list[str], width: int, text: bool
+) -> tuple[list[str], bool]:
+  """Return the cells of a row with complete ranges, if they fill the columns.
 
   Below two columns, annual,$1,250-$2,500 is complete only if the last two
   commas are part of its prices. But the comma in 85,92 or 1.234,56 can be a
-  decimal comma, and the 750 in $1,250-$2,500,750 can be a field. The 100 in
-  100-$2,500 or 100-2,500 USD may not be a price, and $1,250-2,500 USD names two
-  currencies. A line break replaces the dash, because the 2,500 in $1,250-2,500
-  would look like part of a code.
+  decimal comma, and the 750 in $1,250-$2,500,750 can be a field. It is one if
+  the row needs one more cell. The 100 in 100-$2,500 or 100-2,500 USD may not be
+  a price, and $1,250-2,500 USD names two currencies. A line break replaces the
+  dash, because the 2,500 in $1,250-2,500 would look like part of a code.
+
+  Also return whether no other reading fits. In $100-$200,250 the 250 can start
+  a price such as 250,99. It can also be a field if the row has a comma in text,
+  as in Smith,Jr., and so can the 1 in 1,250 USD. The same goes for a row where
+  the 750 above is a field, because the 250 in $47,250 can be that field instead.
   """
-  cells = _CELL_COMMA.split(",".join(row))
+  joined = _CELL_COMMA.split(",".join(row))
+  cells = []
+  for cell in joined:
+    start, *end = re.split("[-–—−/]", cell)
+    if (
+        len(joined) < width
+        and end
+        and end[-1].count(",") == max(start.count(","), 1) + 1
+        and re.search(",(?!000)[0-9]{3}$", cell)
+    ):
+      cells.extend(cell.rsplit(",", 1))
+    else:
+      cells.append(cell)
+  split = len(cells) > len(joined)
   complete = []
   ranges = 0
+  clear = not (text and split)
+  loose = False
   for left, cell in zip(["", *cells], cells):
-    if "," not in left and left[-1:].isdigit() and cell[:1].isdigit():
-      return []
+    if left[-1:].isdigit() and cell[:1].isdigit():
+      if "," not in left:
+        return [], False
+      clear &= not loose
     if "," in cell:
       ends = re.split("[-–—−/]", cell)
       prices = [_RANGE_END.fullmatch(end) for end in ends]
       if not all(prices) or prices[-1][1] and not prices[0][1]:
-        return []
+        return [], False
       # The currency must be on the same side of every number that has one.
       if any(p[1] for p in prices) and any(p[2] or p[3] for p in prices):
-        return []
+        return [], False
       currencies = {p[p.lastindex].rstrip(".") for p in prices if p.lastindex}
       low, *high = [end.count(",") for end in ends]
       if len(currencies) != 1 or high and high != [max(low, 1)]:
-        return []
+        return [], False
       if high and not low and not prices[0].lastindex:
-        return []
+        return [], False
+      # In $900,000-$1,250,500 the 500 belongs to the range.
+      sizes = [
+          Decimal(re.search("[0-9][0-9,]*", end)[0].replace(",", ""))
+          for end in ends
+      ]
+      if split and sizes != sorted(sizes):
+        return [], False
+      # The last comma in $100,250 or $100-$200,250 can separate two cells. But
+      # $750-$1 and $1,250-$2 are not ranges, so $750-$1,250 is one cell.
+      first, *second = [Decimal(re.search("[0-9]+", end)[0]) for end in ends]
+      loose = (not high or not low and first <= second[0]) and bool(
+          re.search(",(?!000)[0-9]{3}[^,]*$", cell)
+      )
+      if (text or split) and (loose or re.match(r"\s*[0-9]+,(?!000)", cell)):
+        clear = False
       ranges += len(high)
       cell = "\n".join(ends)
     complete.append(cell)
-  return complete if ranges and len(cells) == width else []
+  if not ranges or len(cells) != width:
+    return [], False
+  return complete, clear
 
 
 def _divide_row(
@@ -973,16 +1039,20 @@ def _divide_row(
     prose: set[str],
     quoted: set[int],
     inner: set[int],
-) -> tuple[list[str], bool]:
+    cents: set[int],
+) -> tuple[list[str], bool, list[str]]:
   """Return the cells of a row, rejoining amounts such as Total €5,000.
 
   Commas inside amounts give a row more fields than the header has columns.
   A row with one field for each column is not changed. But below a line such
   as Paris, France, which can be prose, the 000 in $5,000 is not a field. The
   names in such a line are given in prose. The fields in quoted are complete
-  cells, and those in inner follow a comma that does not separate columns. Also
-  return whether joining leaves extra fields that no range, date or comma in
-  text explains. Then the row before joining is another reading, so keep both.
+  cells, and those in inner follow a comma that does not separate columns. Those
+  in cents can end a price such as 250,99 €. Also return whether joining leaves
+  extra fields that no range, date or comma in text explains, or takes the 250
+  from such a price. Then the row before joining is another reading, so keep
+  both. The last value is a reading with complete ranges, if it is not the only
+  one.
   """
   # Total 5,000 can be prose too, but not Order 101,000 below Order, Amount.
   prose_label = (
@@ -1001,6 +1071,7 @@ def _divide_row(
       and not _NEXT_GROUP.match(cell)
       for cell in row
   ]
+  complete_row: list[str] = []
   extra = len(row) - width
   dates = 0
   for i, cell in enumerate(row[1:], 1):
@@ -1014,9 +1085,10 @@ def _divide_row(
       dates += bool(date and i not in inner)
 
   if not spaced and not quoted and extra == len(row) - width:
-    complete_row = _price_range_cells(row, width)
-    if complete_row:
-      return complete_row, False
+    text = any(map(all, zip(words, words[1:])))
+    complete_row, clear = _price_range_cells(row, width, text)
+    if complete_row and clear:
+      return complete_row, False, []
 
   last = len(row) - 1
   joined: set[int] = set()
@@ -1120,7 +1192,10 @@ def _divide_row(
         joined.update(zeros)
     if kind in ("range", "end"):
       bounds.update(fields)
-      if kind == "range" and fields[0] - 1 not in starts:
+      before = fields[0] - 1
+      if kind == "range" and not any(
+          before in group for group in (ranges, bounds, others)
+      ):
         held += count
       continue
     others.update(fields)
@@ -1236,6 +1311,15 @@ def _divide_row(
       _ATTACHED_SIGN.search(plain[i]) or _may_not_be_price(plain[i - 1])
       for i in joined | explained
   )
+  # In $47,250,99 € the 250 can belong to the last price. In $47,250,99 it can
+  # too, but the 99 is more likely a column unless the row has a range.
+  noted |= any(
+      i - 1 in joined
+      and row[i - 1].isdigit()
+      and row[i - 1] != "000"
+      and (explained or not row[i].strip().isdigit())
+      for i in cents
+  )
   if (explained - joined) & {i - 1 for i in joined}:
     explained = set()
   # A price can be two cells only if the row has room for both, as in
@@ -1250,7 +1334,7 @@ def _divide_row(
       )
   )
   ragged = bool(joined) and (len(complete) < extra or split or noted)
-  return [",".join(parts) for parts in cells], ragged
+  return [",".join(parts) for parts in cells], ragged, complete_row
 
 
 def _csv_rows(text: str) -> list[list[str]]:
@@ -1282,10 +1366,12 @@ def _csv_rows(text: str) -> list[list[str]]:
       raw, start = "".join(lines[start : rows.line_num]), rows.line_num
       cells = row
       if spaced or len(row) > len(header):
-        quoted, inner = _raw_fields(raw, row, len(header), spaced)
-        cells, ragged = _divide_row(
-            row, len(header), spaced, prose, quoted, inner
+        quoted, inner, cents = _raw_fields(raw, row, len(header), spaced)
+        cells, ragged, complete_row = _divide_row(
+            row, len(header), spaced, prose, quoted, inner, cents
         )
+        if complete_row:
+          table.append(complete_row)
         if ragged:
           # The joined fields can be separate cells too.
           table.append(row)

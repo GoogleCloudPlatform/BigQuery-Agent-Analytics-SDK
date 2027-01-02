@@ -2116,6 +2116,19 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 "50 Rs.-",
                 "$50-",
                 "10-$",
+                "500€-",
+                "500 USD-",
+                "500 USD–",
+                "500 US$-",
+                "500 Rs.-",
+            )
+        ),
+        *(
+            (f"{header}\n{row},000,$47,000", "Total $47")
+            for header, row in (
+                ("a,b,c", "100-₹.2"),
+                ("a, b, c", "100-₨.2"),
+                ("a,b,c,d", "x,500 USD-1"),
             )
         ),
         # These rows can be divided in other ways too, so a range is not clear.
@@ -2174,6 +2187,62 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 *(
                     ("a,b", f"x,1,250-2,500{unit}", "Count 500")
                     for unit in ("fr", "kr", "rs", "USD", " USD.")
+                ),
+                # The last three digits can start a price such as 500,50 €.
+                *(
+                    ("a,b", f"{row},500,50{unit}", quote)
+                    for row, quote in (
+                        ("$100-$200", "Total $200"),
+                        ("$100-$200", "Count 500"),
+                        ("$1-$2", "Total $2"),
+                        ("100€-200", "Count 500"),
+                    )
+                    for unit in (" €", "€", " USD", "")
+                ),
+                *(
+                    ("a,b,c", f"{price},99 €,$1,250-2,500", quote)
+                    for price, quote in (
+                        ("$500,250", "Total $500"),
+                        ("$500,250", "Count 250"),
+                        ("$1,250,500", "Count 500"),
+                    )
+                ),
+                *(
+                    ("a,b,c,d", "$500-$1,250,50€-1,000,$47,250,99 €", quote)
+                    for quote in ("Total $47", "Count 250")
+                ),
+                # They can also be a field if another comma is part of text.
+                *(
+                    ("a,b,c", row, quote)
+                    for row in (
+                        "Smith,Jr.,$100-$200,250",
+                        "$100-$200,250,Smith,Jr.",
+                    )
+                    for quote in ("Total $200", "Count 250")
+                ),
+                ("a,b,c", "Smith,Jr.,100€-200,250", "Count 250"),
+                ("a,b,c", "Smith,Jr.,1,250 USD-2,500 USD", "Count 250"),
+                ("a,b,c,d", "Smith,Jr.,$100,250,$1,250-$2,500", "Count 250"),
+                # The same without a complete range.
+                *(
+                    ("a, b, c", f"{row},250,99 €", "Count 250")
+                    for row in (
+                        "50€-1,000,$47,120",
+                        "$-500-1,000,$47,120",
+                        "100-₹.2,500,$47",
+                    )
+                ),
+                *(
+                    ("a, b, c", f"100-₹.2,500,$47,250,{end}", "Total $47")
+                    for end in ("99 €", "99€", "99 USD", "92")
+                ),
+                ("a,b,c", "($500)-1,000,$47,120,250,99 €", "Count 250"),
+                ("a,b", "$47,250,99 €", "Total $47"),
+                ("a,b", "$47,250,99 €", "Count 250"),
+                # Both readings of a row with a complete range count.
+                *(
+                    ("a,b,c", "$5,000,250,99 €,$500-1,000", quote)
+                    for quote in ("Paid 1,000", "Count 250")
                 ),
             )
         ),
@@ -2308,6 +2377,10 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 " USD / 7 days,x",
                 " US$ / (7 fee),x",
                 " USD - (-7 fee),x",
+                " USD / -7 fee,x",
+                " USD / +7 fee,x",
+                " USD - -7 fee,x",
+                " USD – - 7 fee,x",
             )
         ),
         # Any letters can come before a sign, as in item$.
@@ -2347,6 +2420,132 @@ def test_private_keys_escapes_and_dates_do_not_supply_amounts(reference, title):
                 ('size 6".250,000-2', "Paid 250,000"),
                 ('pipe 6".75,100', "Expected 0.75"),
             )
+        ),
+        # It can do so in a longer table too, so both readings stay.
+        *(
+            (f"{header}\n{json.dumps(text)}", quote)
+            for header in ("a,b", "a, b", "Paris, France")
+            for text, quote in (
+                ('x,y\n"pipe 6".75,100', "Expected 0.75"),
+                ('x,y\n"pipe 6" and "rate".75,100', "Expected 0.75"),
+                ('x,y\n"pipe 6".500,000', "Expected 0.5"),
+            )
+        ),
+        # In 500USD-1,000 the letters can be a part number. The dots in $.-500
+        # and 50€. are not part of a price, and 0 and 01 are not prices.
+        *(
+            (f"a, b, c\nx,500{unit}-1,000,$47,120", "Total $47")
+            for unit in ("USD", "TOP", "ALL", "kr", "fr", "rs")
+        ),
+        *(
+            (f"price_range,fee\n{start}-1,000,$47,120", "Total $47")
+            for start in (
+                "$.-500",
+                "$.+500",
+                "$.(500)",
+                "50€.",
+                "01€",
+                "00€",
+                "0€",
+                "$0",
+                "$01",
+                "USD 0",
+                "USD 01",
+            )
+        ),
+        # A slash or a plus can come before the second number too.
+        *(
+            (f"a,b,c\n{start}/$2,500,10,20", "Count 500")
+            for start in ("10", "10 US$", "10 USD", "1.5")
+        ),
+        ("a,b\n$500-1,000,50 USD+1,000,500", "Paid 500"),
+        ("a,b\n500 USD-(1,000,250,x", "Count 250"),
+        # A last comma in a price can separate two cells, so each field counts.
+        *(
+            (f"{header}\n{row}", quote)
+            for columns, row, quotes in (
+                (
+                    "name,price_range,qty",
+                    "Smith,Jr.,$100-$200,250",
+                    ("Total $200", "Count 250"),
+                ),
+                (
+                    "name,price_range,qty",
+                    "Smith,Jr.,$100-$200,250,",
+                    ("Total $200", "Count 250"),
+                ),
+                (
+                    "name,price_range,qty,note",
+                    "Smith,Jr.,$100-$200,250,",
+                    ("Total $200", "Count 250"),
+                ),
+                (
+                    "price_range,fee",
+                    "€100-€200,500,50 €",
+                    ("Total €200", "Count 500"),
+                ),
+                (
+                    "price_range,fee,amount",
+                    "50€-1,000,€47,250,99 €",
+                    ("Total €47", "Count 250"),
+                ),
+            )
+            for header in (columns, columns.replace(",", ", "))
+            for quote in quotes
+        ),
+        # The 100 is a column here, but a header with spaces can be prose, so
+        # the line is also read as text.
+        *(
+            (f"item, amount, qty\nannual,$1,250-$2,500,{count}", quote)
+            for count in ("100", "750")
+            for quote in (f"Count {count}", "Count 250", "Step 1 failed")
+        ),
+        # Without spaces, only the whole prices and the last column count. But
+        # in these rows, other commas could separate the columns too.
+        *(
+            (f"{header}\n{row}", quote)
+            for header, row, quotes in (
+                (
+                    "item,amount,qty",
+                    "annual,$1,250-$2,500,100",
+                    ("Count 100", "Paid 1,250", "Paid 2,500"),
+                ),
+                ("a,b,c", "annual,$1,250-$2,500,750", ("Count 750",)),
+                ("a,b,c", "annual,$1-$2,500,100", ("Total $2", "Count 500")),
+                (
+                    "a,b,c,d",
+                    "Smith,Jr.,$1,250-$2,500,100",
+                    ("Total $1", "Count 250", "Count 100"),
+                ),
+                (
+                    "a,b,c,d",
+                    "annual,$1,250-$2,500,100,200",
+                    ("Total $1", "Count 100", "Count 200"),
+                ),
+                (
+                    "a,b,c,d",
+                    "annual,$47,250,$1,250-$2,500,100",
+                    ("Total $47", "Count 250"),
+                ),
+                ("a,b,c,d", "x,$1,250-$2,500,100,50 €", ("Count 100",)),
+                (
+                    "a,b,c",
+                    "annual,$900,000-$1,250,500",
+                    ("Total $900", "Count 500", "Paid 1,250,500"),
+                ),
+                (
+                    "a,b,c",
+                    "annual,$1,250-$2,500,000",
+                    ("Total $2", "Paid 2,500,000"),
+                ),
+            )
+            for quote in quotes
+        ),
+        # A hyphen between two digits can be part of an identifier, but an en
+        # dash cannot, and neither can a hyphen next to a space or a currency.
+        *(
+            (reference, "Paid 100")
+            for reference in ("50–100", "$50–100", "50 - 100", "$50-$100")
         ),
         ("Order 101", "a, b, c\n1,2,SKU101,000"),
         ("Order 101", "a, b, c\nSKU101,000,$5,000"),
@@ -2783,6 +2982,13 @@ def test_private_amount_after_punctuation(reference, quote):
         ("a, b, c\n$5,250,101,$2,300", "Order ID 101", "Step 2 failed"),
         ("a, b, c\n7,$5,250,ok", "Paid 5,250", "Step 5 failed"),
         ("a, b, c\nAnn,Rs.5,250,7", "Paid 5,250", "Step 5 failed"),
+        # The next column does not have to be the cents of 250,99 €.
+        *(
+            (f"{header}\nAnn,$47,250,{end}", "Paid 47,250", "Count 250")
+            for header in ("a,b,c", "a, b, c")
+            for end in ("7", "12", '"99 €"')
+        ),
+        ("a, b\n$47,250, 99 €", "Paid 47,250", "Count 250"),
         ("a,b,c\nAnn,Paris,$5,250", "Paid 5,250", "Step 5 failed"),
         ("a, b, c\nAnn, Paris, $5,000", "Paid 5,000", "Step 5 failed"),
         ("a,b,c\nx,$5,100,250,ok", "Paid 5,100,250", "Step 250 failed"),
@@ -3018,6 +3224,10 @@ def test_private_amount_after_punctuation(reference, quote):
             "Delta 0.75",
             "Check 75 rows",
         ),
+        *(
+            (f"a,b\n{json.dumps(text)}", "Got 500", "Delta 0.5")
+            for text in ('x,y\n"total".500', 'x,y\ndon\'t say "total".500')
+        ),
         # A range with one price fills a cell too.
         *(
             (f"{header}\n{row},$47,120", "Paid 47,120", other)
@@ -3028,6 +3238,8 @@ def test_private_amount_after_punctuation(reference, quote):
                 "50 Rs. – 1,000",
                 "$-500-1,000",
                 "100-₹.2,500",
+                "50-₹.2,500",
+                "50-₨.2,500",
             )
             for other in ("Total $47", "Count 120")
         ),
@@ -3040,6 +3252,28 @@ def test_private_amount_after_punctuation(reference, quote):
             for start in ("USD -500", "kr. −500", "(-$500)", "($500")
             for other in ("Total $47", "Count 120")
         ),
+        *(
+            (f"price_range,fee\n{row},$47,120", "Paid 47,120", "Total $47")
+            for row in (
+                "50 USD.-1,000",
+                "US$.5-1,000",
+                ".50€-1,000",
+                "0.50€-1,000",
+                "₹.500-1,000",
+                "10/$2,500",
+                "10/₹.2,500",
+            )
+        ),
+        # A date or a number such as 01 does not start a range of prices.
+        *(
+            (f"a,b,c\n{start}/$2,500,10,20", "Paid 2,500", "Count 500")
+            for start in ("0", "01", "2026-01", "2026-11", "2026/01")
+        ),
+        ("a,b\n50 USD (1,000 items),x", "Paid 1,000", "Step 1 failed"),
+        # The 1,000 before the range does not need room for its comma.
+        ("a,b,c,d,e\n1,000-2,000,$5,000,x", "Paid 5,000", "Total $5"),
+        ("a,b,c,d\n$7,000-2,000,x,$5,000", "Paid 5,000", "Step 5 failed"),
+        *((text, f"Got {text}", "Paid 100") for text in ("50-100", "$50-100")),
         # With a column less, both the range and the price are complete.
         *(
             (f"a,b\n{start}1,000,$47,000", "Paid 47,000", "Total $47")
@@ -3191,6 +3425,25 @@ def test_decimal_and_grouped_answers_do_not_supply_fragments(
                 "x,750,$1,250-$2,500",
                 "x,$1,250-$2,500,2026",
                 "x,$1,250-$2,500,$47,120",
+                "Ann,Paris,$1,250-$2,500",
+                "Ann,Paris,$750-$1,250",
+                "x,$750-$1,250,12",
+            )
+        ),
+        # If the row needs one more cell, the 100 is a column of its own.
+        *(
+            (reference, texts, False)
+            for reference in (
+                "item,amount,qty\nannual,$1,250-$2,500,100",
+                "item,amount,qty\nannual,$1,250-$2,500,750",
+                "item,amount,qty\nannual,€1,250–€2,500,100",
+                "a,b,c\n$1,250-$2,500,100,x",
+                "a,b,c\n$1,250-$2,500,100,$3,250-$4,500",
+                "a,b,c,d\nannual,$1,250-$2,500,100,$47,000",
+            )
+            for texts in (
+                ("SELECT 250", "Step 1 failed", "Replay step 2", "Check 500"),
+                ("LIMIT 250", "Total $1", "Total $2", "Count 500"),
             )
         ),
         *(
