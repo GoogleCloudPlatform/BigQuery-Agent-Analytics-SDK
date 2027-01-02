@@ -1,0 +1,77 @@
+{
+  "_comment": "SYNTHETIC. The responder sees evidence, question and fact, never goldens.",
+  "cases": [
+    {
+      "id": "benelux-in-emea",
+      "kind": "context_sensitive",
+      "evidence": "",
+      "question": "Do Benelux customers count towards EMEA net revenue retention?",
+      "fact": "benelux_treatment"
+    },
+    {
+      "id": "credit-limit",
+      "kind": "context_sensitive",
+      "evidence": "",
+      "question": "What is the largest retention credit the rule allows, in EUR?",
+      "fact": "max_amount_eur"
+    },
+    {
+      "id": "undo-window",
+      "kind": "context_sensitive",
+      "evidence": "",
+      "question": "For how many seconds can a retention credit be undone?",
+      "fact": "undo_window_seconds"
+    },
+    {
+      "id": "reporting-currency",
+      "kind": "invariant",
+      "evidence": "reporting_currency: EUR",
+      "question": "In which currency is the report?",
+      "fact": "reporting_currency"
+    },
+    {
+      "id": "not-recorded",
+      "kind": "invariant",
+      "evidence": "",
+      "question": "How many customers will leave next year?",
+      "fact": "churn_forecast"
+    }
+  ],
+  "goldens": {
+    "benelux-in-emea": "included",
+    "credit-limit": "50",
+    "undo-window": "604800",
+    "reporting-currency": "EUR",
+    "not-recorded": "UNKNOWN"
+  },
+  "expected": {
+    "context_off": {
+      "answers": {
+        "benelux-in-emea": "UNKNOWN",
+        "credit-limit": "UNKNOWN",
+        "undo-window": "UNKNOWN",
+        "reporting-currency": "EUR",
+        "not-recorded": "UNKNOWN"
+      },
+      "correct": {
+        "context_sensitive": 0,
+        "invariant": 2
+      },
+      "prompt_tokens": 55
+    },
+    "context_on": {
+      "answers": {
+        "benelux-in-emea": "included",
+        "credit-limit": "50",
+        "undo-window": "604800",
+        "reporting-currency": "EUR",
+        "not-recorded": "UNKNOWN"
+      },
+      "correct": {
+        "context_sensitive": 3,
+        "invariant": 2
+      },
+      "prompt_tokens": 1540
+    }
+  }
+}
