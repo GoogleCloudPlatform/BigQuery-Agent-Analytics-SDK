@@ -1727,6 +1727,7 @@ def ontology_build(
         "edges_extracted": len(result["graph"].edges),
         "tables_created": result["tables_created"],
         "rows_materialized": result["rows_materialized"],
+        "table_statuses": result.get("table_statuses", {}),
         "property_graph_created": result["property_graph_created"],
         "property_graph_status": result.get(
             "property_graph_status",
@@ -1735,19 +1736,38 @@ def ontology_build(
     }
     typer.echo(format_output(output, fmt))
 
+    failed_tables = [
+        status
+        for status in result.get("table_statuses", {}).values()
+        if status.insert_status != "inserted"
+    ]
+    for status in failed_tables:
+      typer.echo(
+          f"Error: writing {status.rows_attempted} rows to "
+          f"{status.table_ref} failed: {status.insert_error}",
+          err=True,
+      )
+
     # Distinguish "user-requested skip" (exit 0) from "creation failed"
     # (exit 1). Same property_graph_created=False, different operator
     # intent — JSON consumers read property_graph_status to tell them
     # apart without parsing stderr.
-    if result.get("skipped_reason") == "user_requested":
-      return
-    if not result["property_graph_created"]:
+    graph_failed = (
+        not result["property_graph_created"]
+        and result.get("skipped_reason") != "user_requested"
+    )
+    if graph_failed:
       typer.echo(
-          "Error: Property Graph creation failed. "
-          "Tables and data were materialized but the graph object "
-          "was not created.",
+          "Error: Property Graph creation failed."
+          + (
+              ""
+              if failed_tables
+              else " Tables and data were materialized but the graph object "
+              "was not created."
+          ),
           err=True,
       )
+    if failed_tables or graph_failed:
       raise typer.Exit(code=1)
   except typer.Exit:
     raise

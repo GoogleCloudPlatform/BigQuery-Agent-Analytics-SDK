@@ -177,6 +177,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ontology-build` exits 1 when a table was not written** — it ignored failed
+  inserts and exited 0, although the old rows of the sessions could already be
+  deleted. It now names each such table and the reason on stderr, also with
+  `--skip-property-graph`. The output and the result of
+  `build_ontology_graph()` gain `table_statuses`. A DELETE that fails while the
+  rows are still in the streaming buffer doesn't change the exit code.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

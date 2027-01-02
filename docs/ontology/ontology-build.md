@@ -28,7 +28,7 @@ Behavior with the flag set:
 
 - Phase 5 short-circuits. No `OntologyPropertyGraphCompiler` is constructed, no `CREATE OR REPLACE PROPERTY GRAPH` job runs. The user's existing graph object is unchanged.
 - Phases 1–4 run normally. Tables are created (`CREATE TABLE IF NOT EXISTS` is a no-op against pre-existing tables) and rows are materialized.
-- The CLI exits 0.
+- The CLI exits 0 if every table was written.
 - The output dict reports:
 
   ```json
@@ -41,14 +41,20 @@ Behavior with the flag set:
 
   JSON consumers should read `property_graph_status` (not just `property_graph_created`) to distinguish a deliberate skip from a creation failure.
 
+## Tables that were not written
+
+If BigQuery rejects the rows of a table, the other tables and the property graph are still written. The CLI then exits 1 and prints the table and the reason to stderr, also with `--skip-property-graph`. Run the command again once the cause is fixed: the old rows of these sessions may already be deleted from that table.
+
+`table_statuses` in the output has one entry per table that had rows to write, with `rows_attempted`, `rows_inserted`, `cleanup_status`, `insert_status` and `insert_error`. `rows_materialized` only counts the tables that were written. `insert_error` can quote rejected values. A `cleanup_status` of `delete_failed` with an `insert_status` of `inserted` exits 0, as in `materialize-window`: the new rows were written, but old rows of the same sessions may still be there.
+
 ## Status field reference
 
-The CLI's `property_graph_status` field has three values:
+The CLI's `property_graph_status` field has three values. The exit codes are for a build that wrote every table:
 
 | `property_graph_status` | `property_graph_created` | Exit code | Meaning |
 |---|---|---|---|
 | `"created"` | `true` | 0 | Phase 5 ran and BigQuery confirmed the graph object. |
-| `"failed"` | `false` | 1 | Phase 5 ran but the graph object was not created. The CLI prints "Property Graph creation failed" to stderr. Tables and rows were still materialized. |
+| `"failed"` | `false` | 1 | Phase 5 ran but the graph object was not created. The CLI prints "Property Graph creation failed" to stderr. |
 | `"skipped:user_requested"` | `false` | 0 | `--skip-property-graph` was set. Phase 5 did not run. No error message. |
 
 Without `--skip-property-graph`, the existing exit-1 behavior on graph-create failure is preserved exactly.
@@ -106,6 +112,8 @@ assert result["property_graph_status"] == "skipped:user_requested"
 assert result["skipped_reason"] == "user_requested"
 assert result["property_graph_created"] is False
 ```
+
+The function doesn't raise when a table was not written. Check `result["table_statuses"]`, which maps each table to a `TableStatus`, for an `insert_status` of `"insert_failed"`.
 
 `skipped_reason` is only present when the phase was skipped; it is omitted when phase 5 ran (whether or not it succeeded).
 

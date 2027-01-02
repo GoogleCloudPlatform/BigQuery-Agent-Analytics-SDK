@@ -26,6 +26,8 @@ from bigquery_agent_analytics.extracted_models import ExtractedEdge
 from bigquery_agent_analytics.extracted_models import ExtractedGraph
 from bigquery_agent_analytics.extracted_models import ExtractedNode
 from bigquery_agent_analytics.extracted_models import ExtractedProperty
+from bigquery_agent_analytics.ontology_materializer import MaterializationResult
+from bigquery_agent_analytics.ontology_materializer import TableStatus
 from bigquery_agent_analytics.ontology_orchestrator import _short_alias
 from bigquery_agent_analytics.ontology_orchestrator import build_ontology_graph
 from bigquery_agent_analytics.ontology_orchestrator import compile_showcase_gql
@@ -347,7 +349,14 @@ class TestBuildOntologyGraph:
     # Mock materializer.
     mock_materializer = MagicMock()
     mock_materializer.create_tables.return_value = dict(_ALL_YMGO_TABLES)
-    mock_materializer.materialize.return_value = {"mako_DecisionPoint": 1}
+    status = TableStatus(
+        "p.d.decision_points", 1, 1, "deleted", "inserted", True
+    )
+    mock_materializer.materialize_with_status.return_value = (
+        MaterializationResult(
+            {"mako_DecisionPoint": 1}, {"p.d.decision_points": status}
+        )
+    )
     mock_mat_cls.return_value = mock_materializer
 
     # Mock property graph compiler.
@@ -367,13 +376,14 @@ class TestBuildOntologyGraph:
     assert result["graph_ref"] == "proj.ds.YMGO_Context_Graph_V3"
     assert result["property_graph_created"] is True
     assert result["rows_materialized"]["mako_DecisionPoint"] == 1
+    assert result["table_statuses"] == {"p.d.decision_points": status}
     assert len(result["graph"].nodes) == 1
     assert result["spec"].name == "YMGO_Context_Graph_V3"
 
     # Verify pipeline order.
     mock_extractor.extract_graph.assert_called_once()
     mock_materializer.create_tables.assert_called_once()
-    mock_materializer.materialize.assert_called_once()
+    mock_materializer.materialize_with_status.assert_called_once()
     mock_compiler.create_property_graph.assert_called_once()
 
   @patch(
@@ -389,7 +399,9 @@ class TestBuildOntologyGraph:
     mock_mat_cls.return_value.create_tables.return_value = dict(
         _ALL_YMGO_TABLES
     )
-    mock_mat_cls.return_value.materialize.return_value = {}
+    mock_mat_cls.return_value.materialize_with_status.return_value = (
+        MaterializationResult({}, {})
+    )
     mock_pg_cls.return_value.create_property_graph.return_value = True
 
     result = build_ontology_graph(
@@ -422,7 +434,9 @@ class TestBuildOntologyGraph:
     mock_mat_cls.return_value.create_tables.return_value = dict(
         _ALL_YMGO_TABLES
     )
-    mock_mat_cls.return_value.materialize.return_value = {}
+    mock_mat_cls.return_value.materialize_with_status.return_value = (
+        MaterializationResult({}, {})
+    )
     mock_pg_cls.return_value.create_property_graph.return_value = True
 
     build_ontology_graph(
@@ -467,7 +481,7 @@ class TestBuildOntologyGraph:
       )
 
     # Materialize and property graph should NOT have been called.
-    mock_mat_cls.return_value.materialize.assert_not_called()
+    mock_mat_cls.return_value.materialize_with_status.assert_not_called()
     mock_pg_cls.return_value.create_property_graph.assert_not_called()
 
   @patch(
@@ -486,7 +500,9 @@ class TestBuildOntologyGraph:
     mock_mat_cls.return_value.create_tables.return_value = dict(
         _ALL_YMGO_TABLES
     )
-    mock_mat_cls.return_value.materialize.return_value = {}
+    mock_mat_cls.return_value.materialize_with_status.return_value = (
+        MaterializationResult({}, {})
+    )
 
     result = build_ontology_graph(
         session_ids=["sess1"],
@@ -504,7 +520,7 @@ class TestBuildOntologyGraph:
 
     # Tables and rows still produced.
     mock_mat_cls.return_value.create_tables.assert_called_once()
-    mock_mat_cls.return_value.materialize.assert_called_once()
+    mock_mat_cls.return_value.materialize_with_status.assert_called_once()
 
     # Result reports the skip distinctly from a creation failure.
     assert result["property_graph_created"] is False
@@ -527,7 +543,9 @@ class TestBuildOntologyGraph:
     mock_mat_cls.return_value.create_tables.return_value = dict(
         _ALL_YMGO_TABLES
     )
-    mock_mat_cls.return_value.materialize.return_value = {}
+    mock_mat_cls.return_value.materialize_with_status.return_value = (
+        MaterializationResult({}, {})
+    )
     mock_pg_cls.return_value.create_property_graph.return_value = True
 
     result = build_ontology_graph(
@@ -559,7 +577,9 @@ class TestBuildOntologyGraph:
     mock_mat_cls.return_value.create_tables.return_value = dict(
         _ALL_YMGO_TABLES
     )
-    mock_mat_cls.return_value.materialize.return_value = {}
+    mock_mat_cls.return_value.materialize_with_status.return_value = (
+        MaterializationResult({}, {})
+    )
     mock_pg_cls.return_value.create_property_graph.return_value = False
 
     result = build_ontology_graph(
