@@ -124,11 +124,15 @@ _NUMBER_RE = re.compile(rf"(?<![\w.]){_NUMBER_PATTERN}(?![\w])")
 _BARE_NUMBER_RE = re.compile(_NUMBER_PATTERN)
 # "3,5": a decimal comma, or two numbers; either way not one value.
 _COMMA_JOINED_RE = re.compile(r"[-+]?\d+(?:,\d+)+")
-# "computed over 3 files": a count of what the answer was computed from.
+# "computed over 3 files", "from all the **3** files": a count of what the
+# answer was computed from.
 _COUNT_BEFORE_RE = re.compile(
-    r"\b(?:over|across|from|using|among|based on)\s+\Z", re.IGNORECASE
+    r"\b(?:over|across|from|using|among|based on)\s+\**"
+    r"(?:(?:all|an?|the|these|those)\s+){0,2}\**\Z",
+    re.IGNORECASE,
 )
-_WORD_AFTER_RE = re.compile(r"\s+[^\W\d_]")
+_WORD_AFTER_RE = re.compile(r"\**\s+[^\W\d_]")
+_SAMPLE_SIZE_RE = re.compile(r"\([^()]*\bn\s*=\s*\**\Z", re.IGNORECASE)
 _COMMA_DIGIT_RE = re.compile(r",\d")
 # The gap in "812.45mm", but not in "4.6e-13".
 _UNIT_GAP_RE = re.compile(r"(?<=\d)(?![eE][-+]?\d)(?=[^\W\d_])")
@@ -1450,20 +1454,22 @@ def _answer_holds(answer: str, reference: _Reference) -> bool:
 def _is_count_in_prose(answer: str, reference: _Reference) -> bool:
   """Is the answer's last number a small count of what it was computed from?
 
-  As in "812.6, computed over 3 files" for the reference 3: a small whole
-  number after "over", "across", "from", "using", "among" or "based on"
-  and before a word.
+  As in "812.6, computed over the 3 files" or "812.6 (n=3)" for the reference
+  3: a small whole number between "over", "across", "from", "using", "among"
+  or "based on" and a word, or an "n=" in parentheses after another number.
   """
   if reference.decimals or reference.value.copy_abs() >= 10 ** (
       SEEN_MIN_SIGNIFICANT_DIGITS - 1
   ):
     return False
-  last = None
-  for last in _NUMBER_RE.finditer(answer):
-    pass
+  numbers = list(_NUMBER_RE.finditer(answer))
+  if not numbers:
+    return False
+  last = numbers[-1]
+  if len(numbers) > 1 and _SAMPLE_SIZE_RE.search(answer, 0, last.start()):
+    return True
   return (
-      last is not None
-      and _COUNT_BEFORE_RE.search(answer, 0, last.start()) is not None
+      _COUNT_BEFORE_RE.search(answer, 0, last.start()) is not None
       and _WORD_AFTER_RE.match(answer, last.end()) is not None
   )
 

@@ -205,6 +205,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ToolStep.result` is empty for a `TOOL_ERROR` row without a result, so read
   `ToolStep.error_message` in `checks`, and a dossier shows the message once.
   This changes the `digest` of the dossier of such a session.
+- **`FIN-IN-ANSWER` skips more counts that only look like the answer (#600)** —
+  for the reference `3`, `812.6, computed over 3 files` was already skipped. An
+  article or `all`, `these` or `those` before the count, bold around it, and an
+  `n=` in parentheses after another number are now skipped too, as in
+  `812.6 from the 3 files`, `over **3** files` and `812.6 (sample size n=3)`.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
