@@ -76,7 +76,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 from datetime import datetime
 import decimal
@@ -121,10 +121,8 @@ DENSE_SERIES_MIN = 20
 YEAR_RANGE = (1800, 2100)
 # ToolProfile patterns are searched in this much of each end of a result.
 PATTERN_SEARCH_CHARS = 4000
-_CUT_SEARCH_CHARS = 500
-# A letter, so that a word cut in two doesn't end here, and a NUL, so that a
-# line doesn't.
-_CUT_MARK = "\u16a0\0\n\0\u16a0"
+# A match that starts in there may be this much longer.
+_PATTERN_MARGIN_CHARS = 500
 
 _CALL_LIMIT_RE = re.compile(r"Max number of llm calls|LlmCallsLimitExceeded")
 _CALL_LIMIT_SIZE_RE = re.compile(r"limit of `?(\d+)`? exceeded")
@@ -244,8 +242,8 @@ class ToolProfile:
       agent's code ran but failed (for example a nonzero exit code).
       Both patterns are ``str`` and see only the first and the last
       ``PATTERN_SEARCH_CHARS`` (4,000) characters of a long result, or a few
-      hundred more, as if the rest were not there. So a match in its middle
-      is missed.
+      hundred more. So a match in its middle is missed, and ``(?!.*done)``
+      does not see a "done" there.
     output_filter: maps a compute result to the part the agent's code
       printed (for example dropping an exit-code header or stderr).
   """
@@ -598,9 +596,12 @@ def collect_session_facts(
   )
   final = trace.final_response
   final_response = None if final is None else str(final)
+  # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
+  failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
+  worked_rows = {s.end_row for s in run_steps} - failed_rows
   # A resumed invocation starts again at its last INVOCATION_STARTING.
   attempt: list[int] = []
-  for i in _run_order(run_rows, spans, times):
+  for i in _run_order(run_rows, spans, times, failed_rows):
     if spans[i].event_type == "INVOCATION_STARTING":
       attempt = []
     attempt.append(i)
@@ -614,9 +615,6 @@ def collect_session_facts(
   if not completed and call_limit_row is None:
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
-    # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
-    failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
-    worked_rows = {s.end_row for s in run_steps} - failed_rows
     errors = []
     for i in attempt:
       if i in worked_rows or (
@@ -725,16 +723,27 @@ def _is_transfer(span: Span) -> bool:
   )
 
 
+def _transfer_target(content: Mapping[str, Any]) -> Optional[str]:
+  """The agent that an AGENT_TRANSFER or ``transfer_to_agent`` row names."""
+  args = content.get("args")
+  return _usable_text(content.get("to_agent")) or (
+      _usable_text(args.get("agent_name"))
+      if isinstance(args, Mapping)
+      else None
+  )
+
+
 def _run_order(
     rows: Sequence[int],
     spans: Sequence[Span],
     times: Sequence[Optional[datetime]],
+    failed_rows: Collection[Optional[int]],
 ) -> list[int]:
   """``rows`` by time, and rows logged at one time by what they say.
 
   The session query breaks timestamp ties by ``event_type``, so an end or an
   error can sort before the start it belongs to. All rows keep their order
-  when one has no timestamp.
+  when one has no timestamp. ``failed_rows`` are the ends of failed tool calls.
   """
   if any(times[i] is None for i in rows):
     return list(rows)
@@ -746,7 +755,15 @@ def _run_order(
   ):
     tied = list(group)
     if len(tied) > 1:
-      rank = _tie_ranks(tied, spans, running, invocation_open)
+      errors = {i for i in tied if _is_error(spans[i]) or i in failed_rows}
+      rank = _tie_ranks(tied, spans, errors, running)
+      if invocation_open and any(
+          spans[i].event_type == "INVOCATION_STARTING" for i in tied
+      ):
+        last = len(order) + len(tied) == len(rows)
+        rank.update(
+            dict.fromkeys(_ends_of_last_attempt(tied, spans, errors, last), 0)
+        )
       tied.sort(key=rank.__getitem__)
     order += tied
     for i in tied:
@@ -754,25 +771,26 @@ def _run_order(
       if event in ("INVOCATION_STARTING",) + _INVOCATION_ENDS:
         running.clear()
         invocation_open = event == "INVOCATION_STARTING"
+      elif _is_transfer(spans[i]):
+        running.clear()  # who hands over logs no AGENT_COMPLETED
       elif event == "AGENT_STARTING":
         running.add(agent)
-      elif event == "AGENT_COMPLETED" or _is_transfer(spans[i]):
-        running.discard(agent)  # who hands over logs no AGENT_COMPLETED
+      elif event == "AGENT_COMPLETED":
+        running.discard(agent)
   return order
 
 
 def _tie_ranks(
     tied: Sequence[int],
     spans: Sequence[Span],
+    errors: Collection[int],
     running: set[Optional[str]],
-    invocation_open: bool,
 ) -> dict[int, int]:
   """Where each row logged at one time goes; rows of one rank keep their order.
 
-  ``running`` and ``invocation_open`` say what started earlier and did not end.
-  What ends here and was running belongs to the last attempt or turn, so it
-  goes before the starts. Errors go after them: one that is read too early
-  would be lost.
+  That is as one attempt logs them: starts, a transfer before the agent it
+  starts, work, errors, ends. An agent in ``running`` started earlier, so if
+  one starts here too, the first end is of the earlier turn.
   """
   first: dict[tuple[Optional[str], Optional[str]], int] = {}
   for i in tied:
@@ -782,48 +800,62 @@ def _tie_ranks(
   }
   ends = {a: i for (event, a), i in first.items() if event == "AGENT_COMPLETED"}
   transfer = next((i for i in tied if _is_transfer(spans[i])), None)
-  resumed = any(spans[i].event_type == "INVOCATION_STARTING" for i in tied)
 
-  rank = dict.fromkeys(tied, 6)
+  rank = dict.fromkeys(tied, 7)
   for i in tied:
     event = spans[i].event_type
     if event == "INVOCATION_STARTING":
       rank[i] = 1
-    elif event == "TOOL_STARTING":  # it names the agent of a transfer
-      rank[i] = 2
     elif event == "AGENT_STARTING":
-      rank[i] = 3 if transfer is None else 5
-    elif _is_transfer(spans[i]):
-      rank[i] = 4
-    elif event == "AGENT_ERROR":  # after what led to it
-      rank[i] = 7
+      rank[i] = 2 if transfer is None else 6
+    elif event == "TOOL_STARTING":  # it names the agent of a transfer
+      rank[i] = 3
+    elif _is_transfer(spans[i]):  # two rows can log it, one without a name
+      rank[i] = 5 if _transfer_target(_content(spans[i])) else 4
     elif event in _INVOCATION_ENDS:
+      rank[i] = 10
+    elif event == "AGENT_ERROR":  # after what led to it
+      rank[i] = 9
+    elif i in errors or event == "AGENT_COMPLETED":
       rank[i] = 8
   if transfer is not None and starts:
     # The agent that hands over starts before, the others after the transfer.
     sender = _usable_text(spans[transfer].agent)
     if sender in starts:
-      rank[starts[sender]] = 3
+      rank[starts[sender]] = 2
     elif not running:
-      rank[next(iter(starts.values()))] = 3
-  if starts or resumed:
+      rank[next(iter(starts.values()))] = 2
+  if starts or any(spans[i].event_type == "INVOCATION_STARTING" for i in tied):
     for agent in running & ends.keys():
       rank[ends[agent]] = 0
-  if resumed and invocation_open:
-    end = next(
-        (i for i in tied if spans[i].event_type in _INVOCATION_ENDS), None
-    )
-    if end is not None:
-      rank[end] = 0
-      # The agent's error is the invocation's error, logged twice.
-      for i in tied:
-        if (
-            spans[i].event_type == "AGENT_ERROR"
-            and spans[end].event_type == "INVOCATION_ERROR"
-            and _message(spans[i]) == _message(spans[end])
-        ):
-          rank[i] = 0
   return rank
+
+
+def _ends_of_last_attempt(
+    tied: Sequence[int],
+    spans: Sequence[Span],
+    errors: Collection[int],
+    last: bool,
+) -> list[int]:
+  """The errors and ends of an attempt that is resumed at the same time.
+
+  The rows don't say whose they are. What comes later does: an attempt that
+  logs more was not stopped here. When these are the run's ``last`` rows, an
+  error stopped the new attempt, so that no error is lost.
+  """
+  end = next((i for i in tied if spans[i].event_type in _INVOCATION_ENDS), None)
+  if end is not None and end not in errors:
+    return [end]
+  if not last:
+    return [i for i in tied if i in errors]
+  if end is None:
+    return []
+  # The agent's error is the invocation's error, logged twice.
+  ended: dict[tuple[Optional[str], Optional[str]], int] = {}
+  for i in tied:
+    if i in errors and _message(spans[i]) == _message(spans[end]):
+      ended.setdefault((spans[i].event_type, _usable_text(spans[i].agent)), i)
+  return list(ended.values()) if len(ended) < len(errors) else []
 
 
 def _run_completed(run: Sequence[Span]) -> bool:
@@ -850,22 +882,22 @@ def _run_completed(run: Sequence[Span]) -> bool:
     agent = _usable_text(span.agent)
     content = _content(span)
     transfer_call = content.get("tool") == "transfer_to_agent"
+    named = _transfer_target(content)
     if _is_transfer(span):
       # Without a target, the first agent to start from here takes over.
-      outer = target if transfer_call else _usable_text(content.get("to_agent"))
+      outer = named or (target if transfer_call else None)
       completed, outer_open, below = False, outer is not None, set()
     if transfer_call:
-      args = content.get("args") if span.event_type == "TOOL_STARTING" else None
-      args = args if isinstance(args, Mapping) else {}
-      target = _usable_text(args.get("agent_name"))
+      target = named if span.event_type == "TOOL_STARTING" else None
     elif span.event_type == "AGENT_STARTING":
       if outer_open and agent != outer:
         below.add(agent)
       else:  # the first agent, or the one that opens a later turn
         completed, outer, outer_open, below = False, agent, True, set()
+        target = None
     elif span.event_type == "AGENT_COMPLETED" and agent not in below:
       if outer is None or agent is None or agent == outer:
-        completed, outer_open = True, False
+        completed, outer_open, target = True, False, None
     if _is_error(span):
       completed = False
   return completed
@@ -1339,29 +1371,37 @@ def _matches(pattern: Optional[str], result: str) -> bool:
 
   ``re`` has no timeout, and ``.*failed`` takes minutes on one line of 500 KB.
   So only the ends of a long result are searched, where tools put an exit
-  code or an error. They are searched as one text, so ``\\A`` and ``\\Z`` still
-  mean the ends of the result.
+  code or an error.
   """
-  return pattern is not None and re.search(pattern, _ends(result)) is not None
+  if pattern is None:
+    return False
+  regex = re.compile(pattern)
+  size = PATTERN_SEARCH_CHARS + _PATTERN_MARGIN_CHARS
+  if len(result) <= 2 * size:
+    return regex.search(result) is not None
+  if regex.search(result, len(result) - size):
+    return True
+  # A match that starts in the first part can need the last one, as
+  # ``(?s)\AERROR.*code 1`` does. One that the cut itself makes, as in a
+  # word cut in two, is gone when the cut is elsewhere.
+  text, check = _without_middle(result, size), _without_middle(result, 2 * size)
+  match = regex.search(text)
+  while match and match.start() < size:
+    if regex.match(check, match.start()):
+      return True
+    match = regex.search(text, match.start() + 1)
+  return False
 
 
-def _ends(text: str) -> str:
-  """``text``, or its two ends of at least PATTERN_SEARCH_CHARS if it is long.
+def _without_middle(text: str, size: int) -> str:
+  """The first and last ``size`` characters of ``text``.
 
-  They are cut at a line break or else a space, if one is near, so that no
-  word is split. The mark between them is no line break or word end.
+  Each character of what is between them is there once, so that ``.*`` or
+  ``[^,]*`` matches across it only if it does so in ``text``.
   """
-  size, near = PATTERN_SEARCH_CHARS, _CUT_SEARCH_CHARS
-  if len(text) <= 2 * (size + near):
+  if len(text) <= 2 * size:
     return text
-  after, before = text[size : size + near], text[-size - near : -size]
-  head = [n + 1 for n in (after.find("\n"), after.find(" ")) if n >= 0]
-  tail = [n - near for n in (before.rfind("\n"), before.rfind(" ")) if n >= 0]
-  return (
-      text[: size + (head[0] if head else near)]
-      + _CUT_MARK
-      + text[-size + (tail[0] if tail else -near) :]
-  )
+  return text[:size] + "".join(sorted(set(text[size:-size]))) + text[-size:]
 
 
 def _output(step: ToolStep, profile: ToolProfile) -> str:

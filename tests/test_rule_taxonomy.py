@@ -343,6 +343,45 @@ class TestToolProfile:
   @pytest.mark.parametrize(
       "pattern, result",
       [
+          # The first part ends after 4,500 characters.
+          (
+              r"exit code:\s*(?!0\b)\S+",
+              f"{'a' * 4489}exit code: 0 {'b' * 9000}",
+          ),
+          (r"exit code:\s*[^0\s]", f"{'a' * 4489}exit code: 0 {'b' * 9000}"),
+          (r'"error":\s*\w+', f"""{'a' * 4491}"error": ""{'b' * 9000}"""),
+          (r"stderr:\n\S+", f"{'a' * 4492}stderr:\n\n{'b' * 9000}"),
+          (r"(?m)^(?!\{).+", '{"ok": true}\n' * 900),
+          (r"\x00", "a b\n" * 4000),
+          (r"[^\x00-\x7f]", "a b\n" * 4000),
+          (r"(?a)\bfailed\b", f"{'x,' * 2247}failed_x,{'y,' * 6000}"),
+          (r"failed(?!_)", f"{'x,' * 2247}failed_x,{'y,' * 6000}"),
+          # What is left out still counts as a distance, and as characters.
+          (
+              r"(?s)ERROR.{0,20}code 1",
+              f"{'x' * 4493} ERROR {'y' * 50_000} code 1 {'z' * 4492}",
+          ),
+          (r"(?s)ERROR[^|]*code 1", f"ERROR{'x' * 9000}|{'x' * 9000}code 1"),
+          # Both ends count when the pattern looks for what is not there.
+          (r"(?s)\A(?!.*exit code: 0)", f"{'a' * 30_000}exit code: 0\n"),
+          (
+              r"(?s)\AERROR.*\bfailed\b",
+              f"ERROR_COUNT{'x' * 20_000}unfailed {'y' * 4493}",
+          ),
+      ],
+  )
+  def test_patterns_do_not_match_what_a_long_result_does_not_have(
+      self, pattern, result
+  ):
+    assert re.search(pattern, result) is None
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result)
+    assert _rules(session, profile=profile) == ()
+    assert _rules(session.answer("1"), profile=profile) == ()
+
+  @pytest.mark.parametrize(
+      "pattern, result",
+      [
           (
               r"(?m)foo.*bar$|ERROR",
               "foo ERROR " + "x" * 3987 + "bar" + "z" * 9000,
@@ -351,6 +390,17 @@ class TestToolProfile:
           (r"(?m)^failed$", "x\n" * 4000 + "failed\n" + "x\n" * 1997),
           (r"(?m)^ERROR.*$", "ERROR " + "x" * 20_000),
           (r"\bfailed\b", "x" * 3994 + " failed " + "x" * 9000),
+          # One that the cut makes comes before one that is there.
+          (
+              r"(?m)foo.*bar$|ERROR",
+              f"foo ERROR {'x' * 4487}bar{'z' * 5000}\n{'z' * 5000}",
+          ),
+          (r"(?s)Traceback.*KeyError", f"Traceback{'y' * 50_000}KeyError: 1"),
+          (
+              r"(?s)\AERROR[^|]*\|[^|]*code 1\Z",
+              f"ERROR{'x' * 5000}|{'x' * 5000}code 1",
+          ),
+          (r"(?s)\A(?!.*exit code: 0)", f"{'a' * 30_000}exit code: 1\n"),
       ],
   )
   def test_patterns_match_up_to_where_a_long_result_is_cut(
@@ -1388,6 +1438,94 @@ class TestToolBlockers:
     (label,) = label_failed_session_rules(session.rows)
     assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
 
+  @pytest.mark.parametrize("closed", [True, False])
+  def test_an_error_goes_after_the_work_of_the_last_attempt(self, closed):
+    session = _Session().start().llm("text: 'x'")
+    if closed:
+      session.add("AGENT_COMPLETED").add("INVOCATION_COMPLETED")
+    session.add("INVOCATION_STARTING")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    _tie(session, 3, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("failed", [True, False])
+  def test_an_error_goes_after_a_tool_call_that_worked(self, failed):
+    session = _Session().start()
+    session.tool("t", {}, "ERROR: down" if failed else "1")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    session.tool("t", {}, "1")
+    _tie(session, 3, len(session.rows))
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    (label,) = _rules(session, profile=profile)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_a_failed_tool_call_goes_after_one_that_worked(self):
+    session = _Session().start().tool("t", {}, "ERROR: down")
+    failed = session.last_span()
+    _tie(session.tool("t", {}, "1"), 3, len(session.rows))
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    (label,) = _rules(session, profile=profile)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", failed)
+
+  def test_an_attempt_that_fails_when_the_last_one_never_ended(self):
+    session = _Session().start().llm("x").add("INVOCATION_STARTING")
+    session.add("INVOCATION_ERROR", error_message="boom", span_id="late")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("resumed", [True, False])
+  def test_an_attempt_that_fails_as_it_starts_when_none_is_open(self, resumed):
+    session = _Session()
+    if resumed:
+      session.start().answer("1")
+    session.add("INVOCATION_STARTING")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    session.add("INVOCATION_ERROR", error_message="boom")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_a_retry_that_fails_at_once_with_the_same_error(self):
+    session = _Session().start()
+    for event_type in ("AGENT_ERROR", "INVOCATION_ERROR"):
+      session.add(event_type, error_message="429")
+    session.add("INVOCATION_STARTING")
+    session.add("AGENT_ERROR", error_message="429", span_id="late")
+    _tie(session, len(session.rows) - 4, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("event_type", ["LLM_ERROR", "AGENT_ERROR"])
+  def test_an_error_is_of_the_attempt_that_logs_no_more(self, event_type):
+    session = _Session().start().call_limit(10)
+    session.rows[-2]["event_type"] = event_type
+    del session.rows[-1]  # no INVOCATION_ERROR
+    _tie(session.add("INVOCATION_STARTING"), 3, len(session.rows))
+    silent = copy.deepcopy(session).add("LLM_REQUEST")
+    facts = collect_session_facts(silent.rows)
+    assert (facts.abort_row, facts.call_limit_row) == (None, None)
+    limited = copy.deepcopy(session).call_limit(30)
+    (label,) = label_failed_session_rules(limited.rows)
+    assert label.rule_id == "TW-CALL-CAP" and "30-call" in label.evidence
+    session.add("LLM_ERROR", error_message="400 bad", span_id="late")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("agent_error", [True, False])
+  def test_a_call_limit_tied_with_an_attempt_that_fails(self, agent_error):
+    session = _Session().start().call_limit(10)
+    if not agent_error:
+      session.rows[-2].update(
+          event_type="LLM_REQUEST", status="OK", error_message=None
+      )
+    session.add("INVOCATION_STARTING")
+    session.add("AGENT_ERROR", error_message="400 bad", span_id="late")
+    _tie(session, 3, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
   def test_rows_of_one_time_keep_an_order_that_no_start_changes(self):
     session = _Session().add("AGENT_STARTING")
     session.add("LLM_ERROR", error_message="429").add("AGENT_COMPLETED")
@@ -1449,10 +1587,13 @@ class TestToolBlockers:
     _tie(session, 1, 4)
     assert collect_session_facts(session.rows).completed
 
-  def test_a_turn_after_a_transfer_that_starts_and_ends_at_one_time(self):
-    # The agent that handed over never completed, but it isn't running.
+  @pytest.mark.parametrize("sender", ["root", "analyst", None])
+  def test_a_turn_after_a_transfer_that_starts_and_ends_at_one_time(
+      self, sender
+  ):
+    # The root agent never completed, but it isn't running.
     session = _Session().add("AGENT_STARTING", agent="root")
-    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent=sender)
     session.add("AGENT_STARTING", agent="specialist")
     session.add("AGENT_COMPLETED", agent="specialist")
     session.add("AGENT_STARTING", agent="root")
@@ -1519,6 +1660,53 @@ class TestToolBlockers:
     session.add(event_type, content).add("AGENT_STARTING", agent="second")
     session.add("AGENT_COMPLETED", agent="second")
     assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("ended", [True, False])
+  def test_a_transfer_ignores_a_call_of_an_earlier_turn(self, ended):
+    session = _Session().add("AGENT_STARTING")
+    call = {"tool": "transfer_to_agent", "args": {"agent_name": "first"}}
+    session.add("TOOL_STARTING", call, span_id="call")
+    if ended:
+      session.add("AGENT_COMPLETED")
+    else:
+      session.add("AGENT_STARTING")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"})
+    session.add("AGENT_STARTING", agent="second")
+    session.add("AGENT_COMPLETED", agent="second")
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize(
+      "named",
+      [{"args": {"agent_name": "specialist"}}, {"to_agent": "specialist"}],
+  )
+  def test_the_end_of_a_transfer_call_can_name_the_agent(self, named):
+    session = _Session().add("AGENT_STARTING")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent", **named})
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_logged_twice_at_one_time_keeps_its_name(self):
+    session = _Session().add("AGENT_STARTING")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"})
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"})
+    _tie(session, 1, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("tied", [2, 3])
+  def test_a_transfer_call_tied_with_the_start_of_its_sender(self, tied):
+    session = _Session().add("AGENT_STARTING")
+    call = {"tool": "transfer_to_agent", "args": {"agent_name": "specialist"}}
+    session.add("TOOL_STARTING", call, span_id="call")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"}, span_id="call")
+    _tie(session, 0, tied)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
 
   def test_a_transfer_names_the_agent_that_takes_over(self):
     session = _Session().add("AGENT_STARTING", agent="root")

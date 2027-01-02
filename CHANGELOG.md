@@ -220,8 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still open, except after `transfer_to_agent`. A last tool result that matches
   `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
   there, as a `TOOL_ERROR` row does, and a dossier shows that result under
-  Outcome. Rows logged at one time are read in the order they must have
-  happened, not by event type.
+  Outcome. Rows logged at one time are read in the order an attempt logs them,
+  not by event type: starts, work, errors, ends.
 - **`label_failed_session_rules()` keeps the other labels when one has no
   `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
   raised `ValueError`, and every other label was lost. Only that rule or check
@@ -242,8 +242,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tool_error_pattern` and `failed_call_pattern` were searched in the whole
   result, where a pattern such as `.*failed` takes minutes on a 500 KB line.
   Of more than 9,000 characters they now see the first and the last 4,000, or
-  a few hundred more, so a match in the middle is missed. A bytes pattern raises `TypeError` when the
-  profile is made, not at the first search.
+  a few hundred more, so a match in the middle is missed. A bytes pattern
+  raises `TypeError` when the profile is made, not at the first search.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
