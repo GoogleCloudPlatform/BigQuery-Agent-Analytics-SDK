@@ -1852,6 +1852,14 @@ class TestSpan:
   @pytest.mark.parametrize(
       "content, expected",
       [
+          pytest.param(
+              {"text_summary": "sum", "response": "resp"},
+              "sum",
+              id="text-summary-before-response",
+          ),
+          pytest.param(
+              {"text": "txt", "raw": "rw"}, "txt", id="text-before-raw"
+          ),
           pytest.param({"response": 0.93}, "0.93", id="number"),
           pytest.param({"response": 0, "text": "later"}, "0", id="zero"),
           pytest.param({"response": False}, "false", id="false"),
@@ -1861,6 +1869,19 @@ class TestSpan:
               {"response": math.nan, "text": "later"}, "later", id="nan"
           ),
           pytest.param(None, "later", id="pandas-na"),
+          pytest.param(lambda np: np.array([]), "later", id="numpy-empty"),
+          pytest.param(
+              lambda np: np.empty((0, 3)), "later", id="numpy-empty-first-axis"
+          ),
+          pytest.param(
+              lambda np: np.empty((2, 0)), "[[],[]]", id="numpy-empty-last-axis"
+          ),
+          pytest.param(
+              lambda np: np.array("[]"), "[]", id="numpy-zero-dimensional"
+          ),
+          pytest.param(
+              lambda np: np.ma.array([]), "[]", id="numpy-empty-masked"
+          ),
           pytest.param(
               {"response": {"text": "x" * 200}},
               '{"text":"' + "x" * 108 + "...",
@@ -1908,6 +1929,11 @@ class TestSpan:
   def test_summary_decoded_content(self, content, expected):
     if content is None:
       content = {"response": pytest.importorskip("pandas").NA, "text": "later"}
+    elif callable(content):
+      content = {
+          "response": content(pytest.importorskip("numpy")),
+          "text": "later",
+      }
     span = Span(
         event_type="LLM_RESPONSE",
         agent=None,
