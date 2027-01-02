@@ -130,6 +130,8 @@ _COUNT_BEFORE_RE = re.compile(
 )
 _WORD_AFTER_RE = re.compile(r"\s+[^\W\d_]")
 _COMMA_DIGIT_RE = re.compile(r",\d")
+# The gap in "812.45mm", but not in "4.6e-13".
+_UNIT_GAP_RE = re.compile(r"(?<=\d)(?![eE][-+]?\d)(?=[^\W\d_])")
 _LITERAL_RE = re.compile(r"[\[(][^\[\]()]{0,4000}[\])]")
 _WORD_RE = re.compile(r"\w+")
 _IS_TAIL_RE = re.compile(r"\bis\Z")
@@ -781,7 +783,7 @@ def _rule_finalization(facts: SessionFacts) -> Optional[RuleFailureLabel]:
           step=last,
           target_kind=TARGET_GAP_AFTER_SPAN,
       )
-  if reference is not None:
+  if reference is not None and not _answer_holds(answer or "", reference):
     for step in facts.compute_steps:
       if _reference_seen_in(_output(step, facts.profile), reference):
         outcome = (
@@ -1406,6 +1408,27 @@ def _answer_contains_reference(
         f" ({_short(answer, 50)!r})"
     )
   return None
+
+
+def _answer_holds(answer: str, reference: _Reference) -> bool:
+  """Is the reference value anywhere in ``answer``?
+
+  Wider than ``_answer_contains_reference``, which reads where an answer
+  states its result: "The mean is 812.45 mm at 3 stations" holds 812.45. A
+  list is held when each of its items is.
+  """
+  if reference.kind == "list":
+    items = [_parse_reference(item) for item in reference.value]
+    return all(_answer_holds(answer, item) for item in items if item)
+  if reference.kind == "number":
+    return any(
+        _close_at(value, reference.value, reference.decimals)
+        for value, _ in _numbers_in(_UNIT_GAP_RE.sub(" ", answer))
+    )
+  # The choice "A" and the country "US" are common words in lower case.
+  words = _tokens if len(reference.value) > 2 else _WORD_RE.findall
+  value = " ".join(words(reference.value))
+  return f" {value} " in f" {' '.join(words(answer))} "
 
 
 def _is_count_in_prose(answer: str, reference: _Reference) -> bool:

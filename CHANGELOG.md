@@ -191,6 +191,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table may not exist. `validate_binding_against_bigquery()` and
   `ontology-build --validate-binding` change the same way, and so does the
   failure text of `bqaa-materialize-window`.
+- **`FIN-SEEN-NOT-REPORTED` no longer fires on an answer that has the value
+  (#600)** — a session whose tool printed `mean = 812.45` and whose answer was
+  "The mean is 812.45 mm at 3 stations" was labeled as if the agent had never
+  reported the mean. The rule now looks for the reference value anywhere in the
+  final response: a number, a string, or every item of a list.
+  `FIN-IN-ANSWER` is unchanged, so such a session may have no `finalization`
+  label.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

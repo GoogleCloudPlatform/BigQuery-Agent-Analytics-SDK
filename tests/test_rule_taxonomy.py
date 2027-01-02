@@ -1155,6 +1155,61 @@ class TestFinalization:
     labels = _rules(session, reference_answer=812.45)
     assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
 
+  @pytest.mark.parametrize(
+      "answer, reference, printed",
+      [
+          ("The mean is 812.45 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("812.45 mm (2024 data)", 812.45, "mean = 812.45"),
+          ("Mean: 812.45, from 12 files", 812.45, "mean = 812.45"),
+          ("**812.45mm** at 3 stations", 812.45, "mean = 812.45"),
+          ("8.1245e2 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("There are 1,234 rows in 3 files", 1234, "rows: 1234"),
+          ("2002 was the wettest, with 900 mm", 2002, "year: 2002"),
+          ("Boston is the city, population 650000", "Boston", "city: Boston"),
+          ("BOSTON leads, with 3 stations", "Boston", "city: Boston"),
+          ("A is right, B is not", "A", "answer: A"),
+          (
+              "Boston and Chicago, of 9",
+              ["Chicago", "Boston"],
+              "['Boston', 'Chicago']",
+          ),
+      ],
+  )
+  def test_seen_skips_an_answer_that_holds_the_value(
+      self, answer, reference, printed
+  ):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, f"exit code 0\n{printed}")
+    session.answer(answer)
+    assert _rules(session, reference_answer=reference) == ()
+
+  @pytest.mark.parametrize(
+      "answer, reference, printed",
+      [
+          ("The mean is 790.1 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("The mean is 1812.45 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("About 812 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("790.1, see plot_812.45.png", 812.45, "mean = 812.45"),
+          ("2001 was the wettest, with 900 mm", 2002, "year: 2002"),
+          ("Chicago is the city, population 2.7M", "Boston", "city: Boston"),
+          ("It is in the Bostonian area, I think", "Boston", "city: Boston"),
+          ("B, because a larger sample was used", "A", "answer: A"),
+          (
+              "Boston and Denver, of 9",
+              ["Chicago", "Boston"],
+              "['Boston', 'Chicago']",
+          ),
+      ],
+  )
+  def test_seen_keeps_an_answer_without_the_value(
+      self, answer, reference, printed
+  ):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, f"exit code 0\n{printed}")
+    session.answer(answer)
+    labels = _rules(session, reference_answer=reference)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
   def test_seen_needs_a_reference_answer(self):
     session = _Session().start()
     session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
