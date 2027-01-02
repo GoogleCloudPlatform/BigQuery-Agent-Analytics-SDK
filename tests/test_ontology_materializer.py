@@ -22,8 +22,11 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from unittest.mock import PropertyMock
 
 from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import Forbidden
+from google.api_core.exceptions import NotFound
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import MutualTLSChannelError
 from google.auth.transport.requests import AuthorizedSession
@@ -1781,7 +1784,7 @@ class TestTablesTogether:
   @pytest.mark.parametrize("tables", [1, 3])
   @pytest.mark.parametrize(
       "operation, tries_per_table",
-      [("create", 1), ("batch_load", 2), ("streaming", 2)],
+      [("create", 1), ("batch_load", 2), ("streaming", 1)],
   )
   def test_failed_certificate_setup_sends_nothing(
       self, monkeypatch, operation, tries_per_table, tables
@@ -1836,6 +1839,12 @@ class TestTablesTogether:
       if failed_tries == 0:  # Each call stops at once, before any table.
         assert close.call_count == 2
 
+  def test_strict_mock_client_keeps_the_setup_error(self):
+    client = MagicMock(spec_set=bigquery.Client)
+    type(client)._http = PropertyMock(side_effect=OSError("no cert"))
+    with pytest.raises(OSError, match="no cert"):
+      self._materializer(bq_client=client).create_tables()
+
   def test_client_needs_no_http_session(self):
     all_running = threading.Barrier(3, timeout=5)
 
@@ -1883,6 +1892,52 @@ class TestTablesTogether:
 
     assert make.call_count == 2
     assert list(created) == ["Alpha", "Beta", "AlphaToBeta"]
+
+  def test_no_insert_when_the_delete_had_no_client(self):
+    client = _mock_bq_client()
+    client.insert_rows_json.return_value = []
+    no_credentials = RuntimeError("Your default credentials were not found.")
+    with patch(
+        "bigquery_agent_analytics.ontology_materializer.make_bq_client",
+        side_effect=[no_credentials, no_credentials, client],
+    ):
+      result = self._materializer().materialize_with_status(
+          TestMaterialize()._make_graph(), ["sess1"]
+      )
+
+    assert [
+        (status.cleanup_status, status.insert_status, status.idempotent)
+        for status in result.table_statuses.values()
+    ] == [("delete_failed", "insert_failed", False)] + [
+        ("deleted", "inserted", True)
+    ] * 2
+    inserted = [c.args[0] for c in client.insert_rows_json.call_args_list]
+    assert inserted == self._TABLES[1:]
+
+  @pytest.mark.parametrize(
+      "error, cleanup_status",
+      [
+          (NotFound("Not found: Table p:d.alpha_table"), "skipped"),
+          (
+              Forbidden(
+                  "Access Denied: Table p:d.alpha_table: User does not have"
+                  " permission to query table p:d.alpha_table, or perhaps it"
+                  " does not exist."
+              ),
+              "delete_failed",
+          ),
+      ],
+  )
+  def test_only_a_missing_table_needs_no_delete(self, error, cleanup_status):
+    client = _mock_bq_client()
+    client.query.return_value.result.side_effect = error
+    client.insert_rows_json.return_value = []
+    result = self._materializer(bq_client=client).materialize_with_status(
+        TestMaterialize()._make_graph(), ["sess1"]
+    )
+    for status in result.table_statuses.values():
+      assert status.cleanup_status == cleanup_status
+      assert status.idempotent == (cleanup_status == "skipped")
 
   def test_at_most_eight_tables_at_once(self):
     client = _mock_bq_client()

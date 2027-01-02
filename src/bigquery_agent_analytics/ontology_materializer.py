@@ -57,6 +57,7 @@ import re
 from typing import Any, Optional
 import uuid
 
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 from ._ontology_routing import build_name_to_column
@@ -639,9 +640,9 @@ class OntologyMaterializer:
         # The client keeps a session whose certificate setup failed, and would
         # send the next request without the certificate.
         session = getattr(client, "_http_internal", None)
-        client._http_internal = None
         if session is not None:
           with contextlib.suppress(Exception):
+            client._http_internal = None
             session.close()
         raise
     return client
@@ -805,7 +806,12 @@ class OntologyMaterializer:
     Returns:
         ``'deleted'`` on success, ``'skipped'`` if the table does not
         exist, or ``'delete_failed'`` on other errors.
+
+    Raises:
+        Exception: If there is no usable client. The caller must not go on to
+            insert, since a later try could get one and duplicate the rows.
     """
+    client = self.bq_client
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
@@ -813,20 +819,18 @@ class OntologyMaterializer:
     )
     job_config = with_sdk_labels(job_config, feature="ontology-build")
     try:
-      job = self.bq_client.query(
+      job = client.query(
           _DELETE_FOR_SESSIONS.format(table_ref=table_ref),
           job_config=job_config,
       )
       job.result()
       return "deleted"
+    except NotFound as e:
+      logger.debug("Table %s does not exist yet: %s", table_ref, e)
+      return "skipped"
     except Exception as e:
-      err_msg = str(e).lower()
-      if "not found" in err_msg or "does not exist" in err_msg:
-        logger.debug("Table %s does not exist yet: %s", table_ref, e)
-        return "skipped"
-      else:
-        logger.warning("Delete for sessions failed on %s: %s", table_ref, e)
-        return "delete_failed"
+      logger.warning("Delete for sessions failed on %s: %s", table_ref, e)
+      return "delete_failed"
 
   def _batch_load_table(
       self,
@@ -948,11 +952,12 @@ class OntologyMaterializer:
       return self._batch_load_table(table_ref, rows, session_ids)
 
     # Streaming insert path.
-    cleanup_status = self._delete_for_sessions(table_ref, session_ids)
+    cleanup_status = "delete_failed"
     insert_status = "insert_failed"
     insert_error = None
     rows_inserted = 0
     try:
+      cleanup_status = self._delete_for_sessions(table_ref, session_ids)
       errors = self.bq_client.insert_rows_json(table_ref, rows)
       if errors:
         logger.error("Insert errors for %s: %s", table_ref, errors)
