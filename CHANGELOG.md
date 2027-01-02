@@ -187,6 +187,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timestamps by text length). Rows without a `trace_id` or `span_id` still
   count separately. Callers now also need read access to the `trace_id` and
   `span_id` columns.
+- **The batch LLM judge's feedback keeps non-ASCII text and explains a score
+  under the criterion's name (#1201)** — on the `ML.GENERATE_TEXT` path, a
+  list or object justification and a rejected score value were written as
+  JSON with `\u` escapes, so text in another language was hard to read and
+  a long rejected value could be cut in the middle of an escape. Both now
+  keep the characters as written, and the rejected value is cut at 40
+  characters. When a criterion has a custom `score_key` and the reply puts a
+  number outside 0-10 under the criterion's own name instead, such as
+  `{"correctness": 11}`, the feedback now gives the same "Invalid judge score"
+  reason. Only numbers get it, since that fallback doesn't read strings.
+  Scores and pass results are unchanged.
 - **`ontology-build` exits 1 when a table was not written** — it ignored failed
   inserts and exited 0, although the old rows of the sessions could already be
   deleted. It now names each such table and the reason on stderr, also with
