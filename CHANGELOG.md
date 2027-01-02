@@ -201,7 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The rules no longer read a failed tool's diagnostic as its output (#600)** —
   a request that failed with `HTTP 404` gave `FIN-SEEN-NOT-REPORTED` for the
   reference `404`. A failed tool's result now counts as output only when its
-  error is logged apart from it and doesn't show the value itself.
+  error is logged apart from it and doesn't have the value itself.
   `ToolStep.result` is empty for a `TOOL_ERROR` row without a result, so read
   `ToolStep.error_message` in `checks`, and a dossier shows the message once.
   This changes the `digest` of the dossier of such a session.
@@ -213,7 +213,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The rules tell better whether a run completed, and what stopped it (#600)** —
   an invocation that was resumed still counted as completed from its first
   attempt's `INVOCATION_COMPLETED`, which hid the error that stopped it. Only
-  rows since the last `INVOCATION_STARTING` count now. Without an
+  rows since the last `INVOCATION_STARTING` count now, also for the LLM call
+  limit. Without an
   `INVOCATION_COMPLETED` or `INVOCATION_ERROR` row, a sub-agent's
   `AGENT_COMPLETED` no longer completes the run while the agent above it is
   still open, except after `transfer_to_agent`. A last tool result that matches

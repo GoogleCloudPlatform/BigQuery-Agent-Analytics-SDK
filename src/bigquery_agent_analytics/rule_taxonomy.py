@@ -81,6 +81,7 @@ import dataclasses
 from datetime import datetime
 import decimal
 from decimal import Decimal
+import itertools
 import json
 import re
 from typing import Any, Optional, Union
@@ -149,6 +150,12 @@ _STOPWORD_ANSWERS = frozenset(
     {"yes", "no", "true", "false", "nan", "none", "null"}
 )
 _TOOL_END_EVENTS = ("TOOL_COMPLETED", "TOOL_ERROR")
+_RUN_END_EVENTS = (
+    "INVOCATION_COMPLETED",
+    "INVOCATION_ERROR",
+    "AGENT_COMPLETED",
+    "AGENT_ERROR",
+)
 _TOOL_EVENTS = ("TOOL_STARTING",) + _TOOL_END_EVENTS
 _MISSING_ERROR_TEXT = frozenset({"nat"})
 
@@ -237,8 +244,8 @@ class ToolProfile:
     failed_call_pattern: regex; a compute result it matches means the
       agent's code ran but failed (for example a nonzero exit code).
       Both patterns are ``str`` and see only the first and the last
-      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a longer result, on
-      separate lines, so a match in its middle is missed.
+      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a longer result, so a
+      match in its middle is missed.
     output_filter: maps a compute result to the part the agent's code
       printed (for example dropping an exit-code header or stderr).
   """
@@ -318,8 +325,8 @@ class SessionFacts:
     neither, the outermost agent of the last turn has an AGENT_COMPLETED row
     and every row from it onward is not an error. An error has ERROR status,
     an event type ending in _ERROR or a populated error message.
-  * ``call_limit_hit``: the run did not complete and a run row reports
-    the LLM call limit.
+  * ``call_limit_hit``: the run did not complete and a row since its last
+    INVOCATION_STARTING reports the LLM call limit.
   * ``abort_row``: the row of the error that stopped a run that neither
     completed nor hit the call limit. That is the first error, outside the
     tool rows, after the run's last model response, successful tool call
@@ -586,26 +593,27 @@ def collect_session_facts(
   )
   final = trace.final_response
   final_response = None if final is None else str(final)
-  ordered = _starts_first(run_rows, spans, times)
-  completed = _run_completed([spans[i] for i in ordered])
+  # A resumed invocation starts again at its last INVOCATION_STARTING.
+  attempt: list[int] = []
+  for i in _run_order(run_rows, spans, times):
+    if spans[i].event_type == "INVOCATION_STARTING":
+      attempt = []
+    attempt.append(i)
+  completed = _run_completed([spans[i] for i in attempt])
   call_limit_hit = not completed and any(
-      _CALL_LIMIT_RE.search(_message(s)) for s in run
+      _CALL_LIMIT_RE.search(_message(spans[i])) for i in attempt
   )
   abort_row = None
   if not completed and not call_limit_hit:
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
-    # A resumed invocation starts again at its last INVOCATION_STARTING.
     # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
     failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
     worked_rows = {s.end_row for s in run_steps} - failed_rows
     errors = []
-    for i in ordered:
-      event = spans[i].event_type
-      if (
-          i in worked_rows
-          or event == "INVOCATION_STARTING"
-          or (event == "LLM_RESPONSE" and not _is_error(spans[i]))
+    for i in attempt:
+      if i in worked_rows or (
+          spans[i].event_type == "LLM_RESPONSE" and not _is_error(spans[i])
       ):
         errors = []
       elif _is_error(spans[i]) or i in failed_rows:
@@ -652,7 +660,7 @@ def collect_session_facts(
     # Like purposes are the same work only on the same path or, for calls
     # that name none, with the same tool.
     path = step.args.get(profile.path_arg)
-    target = ("tool", step.tool) if path is None else ("path", _text(path))
+    target = ("path", _text(path)) if path else ("tool", step.tool)
     if not norm or _withheld(step.purpose) or _withheld(target[1]):
       continue
     words = set(norm.split())
@@ -702,45 +710,81 @@ def _is_error(span: Span) -> bool:
   )
 
 
-def _starts_first(
+def _is_transfer(span: Span) -> bool:
+  return span.event_type == "AGENT_TRANSFER" or (
+      span.event_type == "TOOL_COMPLETED"
+      and _content(span).get("tool") == "transfer_to_agent"
+      and not _is_error(span)
+  )
+
+
+def _run_order(
     rows: Sequence[int],
     spans: Sequence[Span],
     times: Sequence[Optional[datetime]],
 ) -> list[int]:
-  """``rows`` by time, where of the rows logged at one time the starts lead.
+  """``rows`` by time, with the starts and transfers of a tie put in place.
 
   The session query breaks timestamp ties by ``event_type``, so an end or an
-  error can sort before the start it belongs to. Other ties keep their order,
-  and so do all rows when one has no timestamp.
+  error can sort before the start it belongs to, and a transfer after the
+  agent it starts. In a tie, the starts go first, but after the last row that
+  ends what was already running: that start belongs to the next attempt or
+  turn. Other rows keep their order, and so do all rows when one has no
+  timestamp.
   """
   if any(times[i] is None for i in rows):
     return list(rows)
+  order: list[int] = []
+  running: set[tuple[str, Optional[str]]] = set()
 
-  def key(i: int) -> tuple[datetime, int]:
-    event = str(spans[i].event_type)
-    if event == "INVOCATION_STARTING":
-      return times[i], 0
-    return times[i], 1 if event.endswith("_STARTING") else 2
+  def scope(i: int) -> tuple[str, Optional[str]]:
+    kind = str(spans[i].event_type).split("_")[0]
+    return kind, _usable_text(spans[i].agent) if kind == "AGENT" else None
 
-  return sorted(rows, key=key)
+  def rank(i: int) -> int:
+    if _is_transfer(spans[i]):  # from the agent that is running, if any
+      return 2 if any(kind == "AGENT" for kind, _ in running) else 4
+    return {"INVOCATION_STARTING": 0, "TOOL_STARTING": 1}.get(
+        spans[i].event_type, 3
+    )
+
+  def ends(i: int) -> bool:
+    return spans[i].event_type in _RUN_END_EVENTS and scope(i) in running
+
+  for _, group in itertools.groupby(
+      sorted(rows, key=times.__getitem__), key=times.__getitem__
+  ):
+    tied = list(group)
+    if len(tied) > 1:
+      moved, rest = [], []
+      for i in tied:
+        start = str(spans[i].event_type).endswith("_STARTING")
+        (moved if start or _is_transfer(spans[i]) else rest).append(i)
+      cut = max((n for n, i in enumerate(rest, 1) if ends(i)), default=0)
+      tied = rest[:cut] + sorted(moved, key=rank) + rest[cut:]
+    order += tied
+    for i in tied:
+      if str(spans[i].event_type).startswith("INVOCATION_"):
+        running.clear()
+      if spans[i].event_type in ("INVOCATION_STARTING", "AGENT_STARTING"):
+        running.add(scope(i))
+      elif spans[i].event_type in _RUN_END_EVENTS:
+        running.discard(scope(i))
+  return order
 
 
 def _run_completed(run: Sequence[Span]) -> bool:
   """Whether the run finished on its own, not on an error.
 
-  The last INVOCATION_COMPLETED or INVOCATION_ERROR since the run's last
-  INVOCATION_STARTING decides, including whether that terminal row is itself
-  an error: an invocation that was resumed is not done until it ends again.
-  Without either row (some writers log no invocation events), an
+  ``run`` starts at the run's last INVOCATION_STARTING: an invocation that was
+  resumed is not done until it ends again. The last INVOCATION_COMPLETED or
+  INVOCATION_ERROR decides, including whether that terminal row is itself an
+  error. Without either row (some writers log no invocation events), an
   AGENT_COMPLETED counts only when it and every following row are not errors,
   and only from the turn's outer agent, the first to start: the others are its
   sub-agents. After ``transfer_to_agent`` only the agent that took over logs
-  AGENT_COMPLETED, so there the first to start after the transfer counts.
+  AGENT_COMPLETED, so from there that one counts.
   """
-  starts = [
-      n for n, s in enumerate(run) if s.event_type == "INVOCATION_STARTING"
-  ]
-  run = run[starts[-1] :] if starts else run
   ends = [
       s
       for s in run
@@ -752,13 +796,19 @@ def _run_completed(run: Sequence[Span]) -> bool:
   outer: Optional[str] = None  # also None when its row has no name
   outer_open = False  # it started and did not complete yet
   below: set[Optional[str]] = set()  # the agents that started under it
+  target: Optional[str] = None  # of the last call of transfer_to_agent
   for span in run:
     agent = _usable_text(span.agent)
-    if (
-        span.event_type == "AGENT_TRANSFER"
-        or _content(span).get("tool") == "transfer_to_agent"
-    ):
-      completed, outer, outer_open, below = False, None, False, set()
+    content = _content(span)
+    if _is_transfer(span):
+      # Without a target, the first agent to start from here takes over.
+      outer = _usable_text(content.get("to_agent")) or target
+      completed, outer_open, below = False, outer is not None, set()
+    elif span.event_type == "TOOL_STARTING":
+      if content.get("tool") == "transfer_to_agent":
+        args = content.get("args")
+        args = args if isinstance(args, Mapping) else {}
+        target = _usable_text(args.get("agent_name"))
     elif span.event_type == "AGENT_STARTING":
       if outer_open and agent != outer:
         below.add(agent)
@@ -929,7 +979,7 @@ def _rule_turn_waste(facts: SessionFacts) -> Optional[RuleFailureLabel]:
     message = next(
         (
             _message(s)
-            for s in facts.spans
+            for s in reversed(facts.spans)  # the last attempt's
             if facts.in_run(_usable_text(s.invocation_id))
             and _CALL_LIMIT_RE.search(_message(s))
         ),
@@ -1248,16 +1298,21 @@ def _matches(pattern: Optional[str], result: str) -> bool:
 
   ``re`` has no timeout, and ``.*failed`` takes minutes on one line of 500 KB.
   So only the ends of a long result are searched, where tools put an exit
-  code or an error. They are searched as one text, so ``\\A`` and ``\\Z`` still
-  mean the ends of the result.
+  code or an error. Where they were cut, ``^``, ``$`` and ``\\b`` can match by
+  mistake, so a match counts only if the whole result has it there too.
   """
   if pattern is None:
     return False
-  if len(result) > 2 * PATTERN_SEARCH_CHARS:
-    result = "\n".join(
-        (result[:PATTERN_SEARCH_CHARS], result[-PATTERN_SEARCH_CHARS:])
-    )
-  return re.search(pattern, result) is not None
+  regex = re.compile(pattern)
+  tail = len(result) - PATTERN_SEARCH_CHARS
+  if tail <= PATTERN_SEARCH_CHARS:
+    return regex.search(result) is not None
+  ends = result[:PATTERN_SEARCH_CHARS] + "\n" + result[tail:]
+  # search() still sees what is before its start, but not what is after its end.
+  return regex.search(result, tail) is not None or any(
+      m.start() < PATTERN_SEARCH_CHARS and regex.match(result, m.start())
+      for m in regex.finditer(ends)
+  )
 
 
 def _output(step: ToolStep, profile: ToolProfile) -> str:
@@ -1273,11 +1328,12 @@ def _printed(
 
   The diagnostic of a failed tool is not printed output, and some writers
   log it as the result too. So a failed tool's result counts only when its
-  error is logged apart and does not show the value itself.
+  error is logged apart and does not have the value itself.
   """
-  if _tool_failed(step, profile) and (
-      step.error_message is None
-      or _reference_seen_in(step.error_message, reference)
+  if _matches(profile.tool_error_pattern, step.result):
+    return False
+  if step.status == "ERROR" and (
+      step.error_message is None or _answer_holds(step.error_message, reference)
   ):
     return False
   return _reference_seen_in(_output(step, profile), reference)
@@ -1558,8 +1614,10 @@ def _answer_holds(answer: str, reference: _Reference) -> bool:
         _close_at(value, reference.value, reference.decimals)
         for value, _ in _numbers_in(_UNIT_GAP_RE.sub(" ", answer))
     )
-  # The choice "A" and the country "US" are common words in lower case.
-  words = _tokens if len(reference.value.strip()) > 2 else _WORD_RE.findall
+  # The choice "(A)" and the country "US" are common words in lower case.
+  value = " ".join(_WORD_RE.findall(reference.value))
+  short = len(value) <= 2 and value != value.lower()
+  words = _WORD_RE.findall if short else _tokens
   value = " ".join(words(reference.value))
   return f" {value} " in f" {' '.join(words(answer))} "
 

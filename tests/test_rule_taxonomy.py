@@ -20,6 +20,7 @@ BigQuery.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from datetime import datetime
 from datetime import timedelta
@@ -230,6 +231,14 @@ class TestRuleFailureLabel:
       _label(rule_id="")
 
 
+def _tie(session, start, end):
+  """Gives these rows one time, in the order the session query has them."""
+  rows = session.rows[start:end]
+  for row in rows:
+    row["timestamp"] = rows[0]["timestamp"]
+  session.rows[start:end] = sorted(rows, key=lambda row: row["event_type"])
+
+
 class TestToolProfile:
 
   def test_tool_names_become_frozensets(self):
@@ -291,6 +300,32 @@ class TestToolProfile:
     session.tool("t", {}, "y" * 3997 + "Key" + "y" * 99 + "Error" + "y" * 3995)
     facts = collect_session_facts(session.rows, profile=profile)
     assert facts.failed_steps == (1,)
+
+  @pytest.mark.parametrize(
+      "pattern, before, text, after",
+      [
+          (r"(?m)^ERROR:", 5000, "NO_ERROR: 0", 3992),
+          (r"\bfailed\b", 3993, " failed_count", 5000),
+          (r"(?m)failed$", 3994, "failed_ok", 5000),
+          (r"\bfailed\b", 5000, "unfailed ", 3993),
+          (r"failed\Z", 3994, "failed", 9000),
+      ],
+  )
+  def test_patterns_do_not_match_where_a_long_result_is_cut(
+      self, pattern, before, text, after
+  ):
+    result = "x" * before + text + "y" * after
+    assert re.search(pattern, result) is None
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result)
+    assert _rules(session, profile=profile) == ()
+    assert _rules(session.answer("1"), profile=profile) == ()
+
+  def test_a_pattern_can_span_the_whole_of_a_long_result(self):
+    profile = ToolProfile(tool_error_pattern=r"(?s)\AERROR.*code 1\Z")
+    session = _Session().start()
+    session.tool("t", {}, "ERROR" + "y" * 9000 + "code 1").answer("1")
+    assert _ids(_rules(session, profile=profile)) == ["TB-UNRECOVERED"]
 
   def test_a_slow_pattern_ends_on_a_long_line(self):
     # On all of this line, one search takes minutes.
@@ -679,6 +714,8 @@ class TestSessionFacts:
           (("preview", {"path": "a.csv"}), ("run_code", {"code": "a"}), False),
           (("preview", {"path": "a.csv"}), ("preview", {"rows": 9}), False),
           (("a.csv", {"q": 1}), ("preview", {"path": "a.csv"}), False),
+          (("preview", {"path": ""}), ("run_sql", {"path": ""}), False),
+          (("preview", {"path": ""}), ("preview", {"path": ""}), True),
           ((None, {"q": 1}), (None, {"q": 2}), False),
           (("[REDACTED]", {"q": 1}), ("[REDACTED]", {"q": 2}), False),
           (
@@ -1254,6 +1291,84 @@ class TestToolBlockers:
     (label,) = label_failed_session_rules(session.rows)
     assert (label.rule_id, label.span_id) == ("TB-ABORT", "e")
 
+  @pytest.mark.parametrize("target", ["specialist", None])
+  @pytest.mark.parametrize("event_type", ["AGENT_TRANSFER", "TOOL_COMPLETED"])
+  def test_a_transfer_tied_with_the_start_of_its_agent(
+      self, event_type, target
+  ):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    if event_type == "AGENT_TRANSFER":
+      session.add(event_type, {"to_agent": target}, agent="root")
+    else:
+      args = {"agent_name": target} if target else None
+      session.tool("transfer_to_agent", args, None)
+    session.add("AGENT_STARTING", agent="specialist")
+    n = len(session.rows)
+    session.add("AGENT_COMPLETED", agent="specialist")
+    everything = copy.deepcopy(session)
+    _tie(everything, 0, n + 1)
+    assert collect_session_facts(everything.rows).completed
+    # Only the transfer and the start; a helper must not complete the run.
+    del session.rows[n:]
+    _tie(session, n - 2, n)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_attempt_that_starts_when_the_last_one_ends(self):
+    session = _Session().start().answer("1").add("INVOCATION_STARTING")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    assert not collect_session_facts(session.rows).completed
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="400 bad", span_id="late"
+    )
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_a_turn_that_starts_when_the_last_one_ends(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    _tie(session.add("AGENT_STARTING"), 1, 3)
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_attempt_whose_agent_starts_and_ends_at_one_time(self):
+    # The first attempt never ended; its agent is not the one that ends here.
+    session = _Session().start().start().add("AGENT_COMPLETED")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_names_the_agent_that_takes_over(self):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent="root")
+    session.add("AGENT_STARTING", agent="specialist")
+    _tie(session, 0, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("event_type", ["TOOL_ERROR", "TOOL_COMPLETED"])
+  def test_a_failed_transfer_does_not_hand_the_run_over(self, event_type):
+    session = _Session().add("AGENT_STARTING")
+    args = {"agent_name": "nobody"}
+    session.tool("transfer_to_agent", args, "no such agent", error=True)
+    session.rows[-1]["event_type"] = event_type
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_call_limit_counts_only_for_its_own_attempt(self):
+    session = _Session().start().call_limit(10)
+    session.add("INVOCATION_STARTING")
+    resumed = copy.deepcopy(session)
+    session.add("LLM_ERROR", status="ERROR", error_message="400 bad")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", session.last_span())
+    (label,) = label_failed_session_rules(resumed.call_limit(30).rows)
+    assert label.rule_id == "TW-CALL-CAP" and "30-call" in label.evidence
+
   def test_an_earlier_error_is_not_the_abort_of_a_resumed_run(self):
     # Only rows logged at the same time as a start move behind it.
     session = _Session().add("LLM_ERROR", status="ERROR", error_message="429")
@@ -1484,6 +1599,7 @@ class TestFinalization:
           ("Boston is the city, population 650000", "Boston", "city: Boston"),
           ("BOSTON leads, with 3 stations", "Boston", "city: Boston"),
           ("A is right, B is not", "A", "answer: A"),
+          ("The country is UK, population 67M", "uk", "country: UK"),
           (
               "Boston and Chicago, of 9",
               ["Chicago", "Boston"],
@@ -1511,6 +1627,7 @@ class TestFinalization:
           ("It is in the Bostonian area, I think", "Boston", "city: Boston"),
           ("B, because a larger sample was used", "A", "answer: A"),
           ("B, because a larger sample was used", '"  A  "', "answer: A"),
+          ("B, because a larger sample was used", "(A)", "answer: (A)"),
           (
               "Boston and Denver, of 9",
               ["Chicago", "Boston"],
@@ -1536,6 +1653,7 @@ class TestFinalization:
           ({"error": "HTTP 404"}, {"error_message": "HTTP 404"}),
           ("HTTP 404", {"status": "ERROR"}),
           ("ERROR: HTTP 404", {}),  # tool_error_pattern
+          ("ERROR: HTTP 404", {"error_message": "tool execution failed"}),
       ],
   )
   def test_seen_ignores_the_diagnostic_of_a_failed_tool(self, result, fields):
@@ -1545,6 +1663,23 @@ class TestFinalization:
     session.answer("unknown")
     profile = dataclasses.replace(_PROFILE, output_filter=None)
     assert _rules(session, reference_answer=404, profile=profile) == ()
+
+  @pytest.mark.parametrize(
+      "message, result, reference",
+      [
+          ("HTTP 2002 connection reset", "code: 2002", 2002),
+          ("Boston lookup timed out", "target: Boston", "Boston"),
+      ],
+  )
+  def test_seen_ignores_a_value_that_the_error_message_has(
+      self, message, result, reference
+  ):
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    session.rows[-1].update(event_type="TOOL_ERROR", error_message=message)
+    session.tool("run_code", {"code": "y"}, "no rows").answer("unknown")
+    profile = dataclasses.replace(_PROFILE, output_filter=None)
+    labels = _rules(session, reference_answer=reference, profile=profile)
+    assert labels == ()
 
   def test_seen_reads_what_a_failed_tool_printed(self):
     session = _Session().start()
