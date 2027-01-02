@@ -25,9 +25,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+import json
+from types import SimpleNamespace
 from typing import Optional
 
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import bigquery
 import pytest
+import requests
 
 # ------------------------------------------------------------------ #
 # Fakes                                                                #
@@ -920,6 +925,69 @@ class TestInsufficientPermissions:
     ]
     assert len(perm) >= 1
     assert perm[0].bq_ref == "p.d.decision_points"
+
+
+class TestRealClientErrors:
+  """The errors of the real client, whose messages contain the request URL."""
+
+  @pytest.mark.parametrize(
+      "status, message, expected",
+      [
+          (404, "Not found: Table p:d.decision_points", "missing_table"),
+          (404, "Not found: Dataset p:d", "missing_dataset"),
+          (
+              404,
+              "Not found: Dataset p:d was not found in location US",
+              "missing_dataset",
+          ),
+          (404, "Not found: Project p", "missing_dataset"),
+          (
+              403,
+              "Access Denied: Table p:d.decision_points: Permission"
+              " bigquery.tables.get denied on table p:d.decision_points (or it"
+              " may not exist).",
+              "insufficient_permissions",
+          ),
+          (
+              403,
+              "Access Denied: Table p:d.decision_points: User does not have"
+              " permission to query table p:d.decision_points, or perhaps it"
+              " does not exist.",
+              "insufficient_permissions",
+          ),
+          (
+              401,
+              "Request had invalid authentication credentials.",
+              "insufficient_permissions",
+          ),
+      ],
+  )
+  def test_failure_code(self, status, message, expected):
+    from bigquery_agent_analytics.binding_validation import validate_binding_against_bigquery
+
+    def request(method, url, **_):
+      response = requests.Response()
+      response.status_code = status
+      response.url = url
+      response.request = requests.Request(method, url).prepare()
+      response.headers["Content-Type"] = "application/json"
+      response._content = json.dumps({"error": {"message": message}}).encode()
+      return response
+
+    client = bigquery.Client(
+        project="p",
+        credentials=AnonymousCredentials(),
+        _http=SimpleNamespace(request=request, is_mtls=False),
+    )
+    ontology, binding = _ontology_and_binding()
+
+    report = validate_binding_against_bigquery(
+        ontology=ontology, binding=binding, bq_client=client
+    )
+
+    assert {f.code.value for f in report.failures} == {expected}
+    assert "/datasets/d/tables/" in report.failures[0].detail
+    assert message in report.failures[0].detail
 
 
 class TestKeyColumnNullable:

@@ -301,7 +301,8 @@ for ref, status in result.table_statuses.items():
    the staged row count matches before running the `DELETE`. A load or count
    failure stops writes to that target and records the reason in
    `TableStatus.insert_error`.
-2. `DELETE` existing session rows from the target
+2. `DELETE` existing session rows from the target. If BigQuery denies it, the
+   target is left unchanged and `TableStatus.insert_error` records the reason.
 3. `INSERT INTO target SELECT * FROM staging`. If the insert fails,
    `TableStatus.insert_error` records the reason.
 4. Drop the staging table

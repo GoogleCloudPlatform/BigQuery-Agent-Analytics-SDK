@@ -611,7 +611,8 @@ load job per session per attempt. Multiply by scheduled runs and
 include retries when checking [BigQuery load job quotas](https://cloud.google.com/bigquery/quotas#load_jobs).
 For example, 100 sessions touching five tables every six hours
 use 2,000 loads per day, or 6,000 with two full retries each.
-Loads run sequentially alongside extraction and DML. Measure a
+Sessions run one after another; after its extraction, each
+session's tables are written up to eight at a time. Measure a
 representative window against the deploy script's 30-minute task
 timeout. Set `--max-sessions` (`BQAA_MAX_SESSIONS`) to bound work
 per attempt, including repeated `AI.GENERATE` calls on persistent
@@ -784,7 +785,8 @@ that look identical from `rows_materialized` alone:
   interval with `--backfill` as described above.
   (`cleanup_status="delete_failed"` alone —
   streaming-buffer pinning — is non-fatal and does not fail the
-  session.) The `failures[].error_detail`
+  session. If BigQuery denies the DELETE, nothing is inserted into
+  that table, so the session fails.) The `failures[].error_detail`
   names the specific tables (e.g.,
   `DecisionExecution: rows_attempted=3, insert_status='insert_failed'`),
   and includes `insert_error` when a reason is available. The

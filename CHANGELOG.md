@@ -136,6 +136,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`materialize-window` and `ontology-build` write the graph tables
+  together** — each table waited for every step of the one before it: a
+  staging load, delete and insert in `materialize-window`, and a delete and
+  streaming insert in `ontology-build`, which also creates the tables this
+  way. Up to eight tables now run at a time. The jobs, their order on each
+  table and the results are the same. If the client's HTTP session can't be
+  set up, for example because its certificate is missing, the error is now
+  raised before any table is written. Before, only the first request failed
+  and the rest were sent without the certificate.
+
+- **`Client.insights` waits less for the Gemini API** — the seven analysis
+  prompts ran one after another, and so did the per-session calls when
+  BigQuery can't extract the facets. They now run up to five at a time, like
+  the other Gemini API fallbacks. The prompts, the report and its order are
+  the same.
+
 - **Vector-search numeric arguments are validated strictly (#898)** —
   `search(since_days=0)`, which previously omitted the recency filter, now
   raises `ValueError`, as do float or string values for `top_k` and
@@ -161,6 +177,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`binding-validate` reports a missing table as `missing_table`** — the error
+  text of the BigQuery client contains the request URL, which always has the
+  word `datasets` in it, so every missing table was reported as
+  `missing_dataset`. Only a missing dataset or project gets that code now. A 401
+  or 403 is always `insufficient_permissions`, also when its text says that the
+  table may not exist. `validate_binding_against_bigquery()` and
+  `ontology-build --validate-binding` change the same way, and so does the
+  failure text of `bqaa-materialize-window`.
+- **`materialize-window` and `ontology-build` no longer add a session's rows
+  again when BigQuery denies the DELETE** — the "Access Denied" message ends in
+  "or perhaps it does not exist", so the table was taken for a missing one and
+  the insert went ahead next to the old rows. The table now fails with the
+  access error as its `insert_error`, so `materialize-window` reports
+  `materialization_failed` and keeps the checkpoint. A streaming write also
+  stops when its DELETE can't get a client.
+- **`materialize-window` reports `skipped` only when the table is missing** —
+  any "not found" error, such as a missing job or a dataset in another
+  location, used to count. Those are now `delete_failed` and not `idempotent`,
+  and so is a batch load that fails before its DELETE.
 - **`AnomalyDetector` counts a streamed model call once in hourly latency** —
   with streaming on, ADK logs one `LLM_RESPONSE` per chunk, each with the
   latency so far, and the hourly averages behind `detect_latency_anomalies()`,
@@ -364,6 +399,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Callers now also need read access to the `attributes` and `error_message`
   columns: if a policy tag denies either one, `evaluate_recent_sessions` logs
   the error and returns no scores.
+- **`BigFramesEvaluator` sees what the agent's tools returned** — the
+  transcript for `evaluate_sessions` and `extract_facets` showed only a tool's
+  name, so a wrong or failed result looked like a good one, and left out
+  structured replies and remote (A2A) agents' replies. Both now follow the same
+  rule as `LLMAsJudge`, with the same limits and the same handling of credential
+  requests. On a table without the `attributes` column, every tool event shows
+  only the tool's name, as in `BatchEvaluator`. Prompts get longer, and scores
+  and facets can change. Callers now also need read access to the `attributes`
+  and `error_message` columns; without it, both methods raise BigQuery's error.
 - **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
   `bq-agent-sdk distribution` in the `frequently_asked` and
   `frequently_unanswered` modes added up only the `top_k` questions they
