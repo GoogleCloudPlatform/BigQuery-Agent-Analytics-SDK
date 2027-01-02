@@ -1274,6 +1274,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Examples (repo side, not in the wheel)
 
+- **Semantic ontology loop demo, second of four parts (#938)** —
+  `run.py --stage m2` compiles a session read with `Client.list_traces` into a
+  derived draft, holds drafts until a steward publishes them, and serves the
+  published context from a local store. Each read checks the caller's rights, a
+  catalog push does not change what is served, and an older context keeps its
+  bytes. It runs offline on SYNTHETIC data and calls no model.
+
 - **Semantic ontology loop demo, first of four parts (#938)** —
   `examples/semantic_ontology_loop/` runs offline on SYNTHETIC data with
   `run.py --stage m1`. It reads and writes OKF concept files byte for byte,

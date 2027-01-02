@@ -44,6 +44,8 @@ ContractError = _contracts.ContractError
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 V1_BUNDLE = FIXTURES / "emea_nrr_v1" / "bundle"
 V1_IDENTITIES = FIXTURES / "emea_nrr_v1" / "identities.json"
+V2_BUNDLE = FIXTURES / "emea_nrr_v2" / "bundle"
+V2_IDENTITIES = FIXTURES / "emea_nrr_v2" / "identities.json"
 RESOLVER_MANIFEST = FIXTURES / "manifests" / "resolver-manifest.json"
 
 CONSTANTS = {

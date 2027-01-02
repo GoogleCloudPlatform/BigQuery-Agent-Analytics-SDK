@@ -1,0 +1,196 @@
+{
+  "description": "SYNTHETIC agent_events rows with the 16 columns the SDK reads; the table does not exist. The demo reads the rows of session synthetic-week-0 and synthetic-user-1. The first row is from an earlier session, and the last one is from another user with the same session ID.",
+  "now": "2026-09-21T16:00:00.000Z",
+  "rows": [
+    {
+      "timestamp": "2026-09-14T09:00:00.000Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-earlier-week",
+      "invocation_id": "synthetic-earlier-week-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-earlier-week-trace",
+      "span_id": "synthetic-earlier-week-span-1",
+      "parent_span_id": "synthetic-earlier-week-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#000000000000",
+        "rank": 1,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 11
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T14:13:20.100Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-1",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#9f5a3a49ba8b",
+        "rank": 1,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 11
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T14:13:20.200Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-2",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#9f5a3a49ba8b",
+        "rank": 2,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 12
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T14:13:20.300Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-3",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#9f5a3a49ba8b",
+        "rank": 3,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 13
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T14:13:20.400Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-4",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#9f5a3a49ba8b",
+        "rank": 4,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 14
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T14:13:22.000Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-1",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-5",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:semantic-action",
+        "action": "apply_emea_retention_credit",
+        "action_ref": "act:synthetic-week-0",
+        "context_ref": "okf:env-semantic-loop#9f5a3a49ba8b",
+        "status": "APPLIED"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 15
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    },
+    {
+      "timestamp": "2026-09-21T15:00:00.000Z",
+      "event_type": "TOOL_COMPLETED",
+      "agent": "emea_finance_agent",
+      "session_id": "synthetic-week-0",
+      "invocation_id": "synthetic-week-0-inv-1",
+      "user_id": "synthetic-user-2",
+      "trace_id": "synthetic-week-0-trace",
+      "span_id": "synthetic-week-0-span-9",
+      "parent_span_id": "synthetic-week-0-root",
+      "content": {
+        "kind": "okf-context:retrieve",
+        "context_ref": "okf:env-semantic-loop#000000000000",
+        "rank": 1,
+        "status": "OK"
+      },
+      "content_parts": [],
+      "attributes": {
+        "root_agent_name": "emea_finance_agent"
+      },
+      "latency_ms": {
+        "total_ms": 19
+      },
+      "status": "OK",
+      "error_message": null,
+      "is_truncated": false
+    }
+  ]
+}
