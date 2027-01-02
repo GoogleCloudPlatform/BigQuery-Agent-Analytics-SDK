@@ -1483,10 +1483,10 @@ regular expressions:
 
 The result is usually a dict, but can be a list or another JSON value, so
 callers that need scores check for a dict. What they do with anything else
-differs: the `ML.GENERATE_TEXT` batch judge leaves the session unscored,
-`LLMAsJudge` records a score of 0.0 with the reply as feedback, the
-performance and custom-rubric judges report the reply as unreadable, and
-facet parsing falls back to its defaults.
+differs: the `ML.GENERATE_TEXT` batch judge and `LLMAsJudge` leave the
+criterion out of `scores` (so it fails at any threshold) with the reply as
+feedback, the performance and custom-rubric judges report the reply as
+unreadable, and facet parsing falls back to its defaults.
 
 ---
 
