@@ -708,6 +708,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#1143)** — the list was split with `memories[:-preserve_recent]`, which
   is empty for 0, so nothing was summarized and every memory came back as
   recent. It now splits at `len(memories) - preserve_recent`.
+- **Numeric values in failure evidence (#1064, #1151)** — `build_evidence_packet()`
+  now withholds an amount repeated from a longer private value such as
+  `42.5 mm` or `$42.5` in both JSON and Markdown. The existing literal
+  and numeric checks still apply to every field they previously covered.
 - **Dashboards ignore blank and placeholder error messages (#623)** — the
   Streamlit and Grafana dashboards counted an `OK` event as an error when its
   `error_message` was blank or a placeholder such as `null` or `nan`. They now

@@ -234,13 +234,53 @@ counts. In both private inputs and quoted JSON, the check covers the
 original and parsed spellings of numbers, including in newline-delimited
 JSON. It also compares numeric tokens in partial quotes and records
 joined by whitespace, so a reference of `1234.5` matches `1234.50` and
-`1.2345e3`. A hyphen can start a range or separate a label from an
+`1.2345e3`.
+
+A private value can also contain an amount. For example, `42.5 mm` and
+`$42.5` both hide `Observed 42.50`. The packet still checks every private
+literal, including timestamps, addresses and text containing a comma.
+This can hide extra evidence. For example, `5 mm` occurs literally in
+`12.5 mm`. A separate bare `5` can also hide the first column of `5,000`.
+
+A hyphen can start a range or separate a label from an
 amount. The check conservatively compares magnitudes, so either sign
-can match. Exponent signs still matter. Padded integer fields like
+can match. A plain hyphen between two digits can also be part of an
+identifier, so a private `50-100` or `$50-100` does not hide `Paid 100`.
+A range does hide it with an en dash, as in `50–100`, or with a space or
+a currency next to the hyphen, as in `50 - 100` and `$50-$100`. Exponent
+signs still matter. Padded integer fields like
 `05` in `10:05` are skipped by this numeric check. It handles
-`0012.50`, but does not normalize grouping commas (`1,234.50`),
-leading-dot fractions (`.50`) or Unicode signs. It follows up to two
-embedded JSON layers in partial quotes.
+`0012.50` and leading-dot fractions such as `.50`. Grouping remains
+significant. A private `1,234.50` matches `1,234.5`, while `1234567`
+does not match `1,234,567`. For CSV with a header of plain column names
+like `order_id`, the check compares amounts in each cell, including
+quoted cells spanning multiple lines and CSV inside JSON strings. The
+fields in `.75,100` can match `0.75` and `100` in a list without
+implying an amount of `75,100`.
+
+A price without quotes can give a row more fields than its header. In
+`101,000,$5,250` below `order_id, amount, total`, the check reads the price
+as one amount. In `$45,120` below `price, qty`, each column has a field, so
+`45` and `120` are private. A first line such as `Paris, France` can be a
+header or prose. Below it, `Total €5,250` is also read both ways, but
+`Total €5,000` is one amount because `000` is rarely a field of its own.
+A currency code in capitals can touch the number, as in `USD5,000`. Other
+prefixes, as in `SKU101`, make the number part of an identifier.
+
+Punctuation can be ambiguous. The check treats `रु.500` and `₹.500`
+as 500 and a private `₹.5,100` as 5,100. It also checks `$.125` as a
+fraction. A price such as `$.75,100` or `$.125,500` can be a fraction
+followed by another field, so both readings are checked.
+
+A comma in text to be exported can group digits or separate fields, even
+before a unit. `Row 101,500 ok` therefore matches a private `$101`,
+`$500` or `101,500`. Three zeros stay with the amount before them, so
+`$5` does not hide `5,000`. In the same way, `".500` can follow a quoted
+label or start a quoted fraction. The check reads it both ways unless
+the other quotes settle it. These choices can hide extra evidence.
+
+The check does not normalize Unicode signs inside exponents. It follows
+up to two embedded JSON layers in partial quotes.
 In free text a reference of `42.5` matches `42.5mm`. In identifiers, adjacent
 ASCII letters and digits stay together, so user ID `42` matches `case-42`
 but leaves `a42f` intact. Supply `TraceIdentity.user_id` to check for
