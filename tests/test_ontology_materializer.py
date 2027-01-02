@@ -811,12 +811,9 @@ class TestCreateTables:
 
   def test_partial_failure_continues(self):
     mock_client = _mock_bq_client()
-    call_count = 0
 
     def side_effect(sql, **_kwargs):
-      nonlocal call_count
-      call_count += 1
-      if call_count == 1:
+      if "alpha_table" in sql:
         raise Exception("Table creation failed")
       mock_job = MagicMock()
       mock_job.result.return_value = None
@@ -831,9 +828,9 @@ class TestCreateTables:
         bq_client=mock_client,
     )
     result = mat.create_tables()
-    # First physical table fails; the other 2 succeed, covering
+    # One physical table fails; the other 2 succeed, covering
     # their respective spec entries.
-    assert len(result) == 2
+    assert list(result) == ["Beta", "AlphaToBeta"]
 
   def test_shared_source_merges_columns(self):
     """Two entities sharing source get one merged CREATE TABLE."""
@@ -1755,3 +1752,62 @@ class TestTablesTogether:
         ("Alpha", "p.d.alpha_table"),
         ("AlphaToBeta", "p.d.alpha_beta_edges"),
     ]
+
+  def test_tables_share_one_http_session(self):
+    client = bigquery.Client(project="p", credentials=AnonymousCredentials())
+    with (
+        patch(
+            "google.auth.transport.requests.AuthorizedSession",
+            side_effect=lambda *_, **__: time.sleep(0.05) or MagicMock(),
+        ) as session,
+        patch.object(
+            client,
+            "query",
+            side_effect=lambda *_, **__: MagicMock(session=client._http),
+        ),
+    ):
+      created = self._materializer(bq_client=client).create_tables()
+
+    session.assert_called_once()
+    assert list(created) == ["Alpha", "Beta", "AlphaToBeta"]
+
+  def test_at_most_eight_tables_at_once(self):
+    client = _mock_bq_client()
+    lock = threading.Lock()
+    running = []
+    most = 0
+
+    def query(sql, job_config=None):
+      nonlocal most
+      with lock:
+        running.append(sql)
+        most = max(most, len(running))
+      time.sleep(0.02)
+      with lock:
+        running.remove(sql)
+      return MagicMock()
+
+    client.query.side_effect = query
+    entities = tuple(
+        _make_entity(f"E{i}", source=f"p.d.t{i}") for i in range(20)
+    )
+    mat = OntologyMaterializer(
+        project_id="p",
+        dataset_id="d",
+        spec=ResolvedGraph(name="g", entities=entities, relationships=()),
+        bq_client=client,
+    )
+
+    assert len(mat.create_tables()) == 20
+    assert 1 < most <= 8
+
+  def test_empty_graph_makes_no_client(self):
+    with patch(
+        "bigquery_agent_analytics.ontology_materializer.make_bq_client"
+    ) as make_client:
+      result = self._materializer().materialize(
+          ExtractedGraph(name="empty"), session_ids=["sess1"]
+      )
+
+    assert result == {}
+    make_client.assert_not_called()
