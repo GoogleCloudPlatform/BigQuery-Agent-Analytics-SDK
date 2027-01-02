@@ -755,6 +755,15 @@ counted. A session counts as a parse error there only when `scores` is
 empty: no criterion got a usable score or recorded a failed-call zero
 score.
 
+`SessionScore.details["unscored_criteria"]` is separate from
+`parse_error`. On the BigQuery judge paths (`AI.GENERATE` and
+`ML.GENERATE_TEXT`), it lists the criteria a session got no usable score
+for, and that session fails. The Gemini API fallback doesn't set it. A
+session with one scored and one unscored criterion fails and lists the
+unscored one, but strict mode doesn't count it as a parse error, because
+its `scores` isn't empty. Strict mode only counts a session whose
+`scores` is empty, which can then carry both keys.
+
 Operational counters are placed in `report.details` (not
 `aggregate_scores`) so downstream consumers can treat scores as
 purely normalized metrics:
