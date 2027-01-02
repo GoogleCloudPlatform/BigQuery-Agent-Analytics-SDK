@@ -177,6 +177,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`binding-validate` reports a missing table as `missing_table`** — the error
+  text of the BigQuery client contains the request URL, which always has the
+  word `datasets` in it, so every missing table was reported as
+  `missing_dataset`. Only a missing dataset or project gets that code now. A 401
+  or 403 is always `insufficient_permissions`, also when its text says that the
+  table may not exist. `validate_binding_against_bigquery()` and
+  `ontology-build --validate-binding` change the same way, and so does the
+  failure text of `bqaa-materialize-window`.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
