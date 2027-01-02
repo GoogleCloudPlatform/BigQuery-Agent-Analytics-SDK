@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI for the semantic ontology loop demo. Only stage ``m1`` exists so far.
+"""CLI for the semantic ontology loop demo. Stages ``m1`` and ``m2`` exist.
 
   python examples/semantic_ontology_loop/run.py --stage m1
+  python examples/semantic_ontology_loop/run.py --stage m2
 
 Everything is SYNTHETIC and in memory: no network, no credentials, no model
 and no files written. The exit status is 0 only if each step below does what
-it should, including the two that must be refused.
+it should, including those that must be refused.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+from datetime import timezone
 import json
 from pathlib import Path
 import sys
@@ -33,7 +36,10 @@ if not __package__:  # run as a script
   sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from semantic_ontology_loop import ablation  # noqa: E402
+from semantic_ontology_loop import dual_store  # noqa: E402
+from semantic_ontology_loop import offline_store  # noqa: E402
 from semantic_ontology_loop import schema  # noqa: E402
+from semantic_ontology_loop import steward_queue  # noqa: E402
 from semantic_ontology_loop import telemetry_linter  # noqa: E402
 
 NOW = 1_790_000_000  # fixed, so every run prints the same
@@ -119,13 +125,124 @@ def run_m1() -> None:
   print("ok   the ablation matches its pinned result")
 
 
+def run_m2() -> None:
+  # Imported here because only this stage needs the SDK.
+  from semantic_ontology_loop import compiler
+
+  from bigquery_agent_analytics import TraceFilter
+
+  def denied(scope: str, call: Callable[[], object]) -> bool:
+    try:
+      call()
+    except dual_store.AccessDenied as exc:
+      return exc.scope == scope
+    return False
+
+  analyst = "analyst@example.test"
+  table = "bq://synthetic-emea-finance.revenue.renewal_cohort"
+  policy = dual_store.LocalPolicy(
+      {
+          (person, permission, resource)
+          for person in (analyst, STEWARD)
+          for permission, resource in (
+              ("discover", dual_store.ENTRY_GROUP),
+              ("read", table),
+          )
+      }
+      | {(STEWARD, "publish", dual_store.ENTRY_GROUP)}
+  )
+  store = dual_store.DualStore(policy)
+  events: list[dict] = []
+  queue = steward_queue.StewardQueue(store, events.append)
+  v1_files = schema.read_bundle()
+  v2_files = schema.read_bundle(schema.V2_BUNDLE)
+
+  v1 = store.publish(STEWARD, v1_files)
+  found = queue.ontology_search(analyst, "What was EMEA net revenue retention?")
+  _check(
+      f"{v1.context_ref} is published, and a search finds it",
+      found["context_ref"] == v1.context_ref
+      and len(found["items"]) == len(events) == len(v1_files),
+  )
+
+  rows = offline_store.load_fixture(compiler.WEEK_0_EVENTS).rows
+  derived, derived_ids = compiler.compile_session(
+      compiler.offline_client(rows),
+      TraceFilter(
+          user_id="synthetic-user-1",
+          start_time=datetime(2026, 9, 21, tzinfo=timezone.utc),
+          limit=10,
+      ),
+      "synthetic-week-0",
+      v1.context_ref,
+      "act:synthetic-week-0",
+  )
+  (path,) = derived
+  print(f"     derived snapshot_id {derived_ids['snapshot_id']}")
+  _check(
+      f"the Week 0 session compiles to {path}, the bundle stays as it was",
+      path not in v1_files and schema.read_bundle() == v1_files,
+  )
+
+  queue.submit(analyst, derived)
+  benelux = queue.draft_from_checkout(analyst, schema.V2_BUNDLE)
+  _check(
+      "two drafts wait for the steward, and a search still returns the same",
+      [d.state for d in queue.drafts(STEWARD)] == ["DRAFT", "DRAFT"]
+      and queue.ontology_search(analyst, "Benelux") == found,
+  )
+  _check(
+      "the analyst can't publish a draft",
+      denied("publish", lambda: queue.publish(analyst, benelux)),
+  )
+  snippet = "snippets/benelux-filter.md"
+  alone = queue.ontology_create_page(
+      analyst, snippet, v2_files[snippet].decode("utf-8")
+  )
+  _check(
+      "a snippet that conflicts with the published policy is refused",
+      _refuses(lambda: queue.publish(STEWARD, alone["draft_id"])),
+  )
+
+  pins = store.aspects["okf-context-runtime"]
+  store.simulate_kcmd_push(v2_files)
+  _check(
+      "a catalog push changes okf, but neither the pins nor what is served",
+      store.aspects["okf"]["snapshot_id"] != v1.snapshot_id
+      and store.aspects["okf-context-runtime"] == pins
+      and queue.ontology_search(analyst, "Benelux") == found,
+  )
+
+  v2 = queue.publish(STEWARD, benelux)
+  pinned = json.loads(schema.V2_IDENTITIES.read_text("utf-8"))
+  _check(
+      f"{v2.context_ref} is published from the draft and matches its pin",
+      v2.publication_id == pinned["publication_id"]
+      and store.current(analyst).context_ref == v2.context_ref,
+  )
+  _check(
+      f"{v1.context_ref} still gives the bytes of Week 0",
+      dict(store.fetch(analyst, v1.context_ref).payload.files) == v1_files,
+  )
+
+  policy.revoke(analyst, "read", table)
+  _check(
+      "without access to the table, the analyst gets neither of them",
+      denied("data", lambda: store.fetch(analyst, v1.context_ref))
+      and denied("data", lambda: queue.ontology_search(analyst, "Benelux")),
+  )
+
+
+STAGES = {"m1": run_m1, "m2": run_m2}
+
+
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-  parser.add_argument("--stage", choices=("m1",), required=True)
-  parser.parse_args(argv)
+  parser.add_argument("--stage", choices=STAGES, required=True)
+  args = parser.parse_args(argv)
   print("SYNTHETIC demo data, nothing leaves this process")
   try:
-    run_m1()
+    STAGES[args.stage]()
   except (schema.ContractError, ablation.AblationError) as exc:
     print(f"FAIL {exc}")
     return 1

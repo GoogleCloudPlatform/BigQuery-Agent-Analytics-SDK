@@ -14,5 +14,5 @@
 
 """Semantic ontology loop demo (example only; no SDK API changes).
 
-Milestone M1 of issue #938. See README.md for what it does and does not do.
+Milestones M1 and M2 of issue #938. See README.md for what it does and does not do.
 """

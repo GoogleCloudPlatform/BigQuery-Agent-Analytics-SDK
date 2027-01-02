@@ -201,13 +201,16 @@ def _with(value, *path):
         (_without("deterministic_rules"), "deterministic_rules"),
         (_without("reversibility"), "reversibility"),
         (_with("v2", "action_schema"), "action_schema"),
+        (_with("", "action"), "action must be"),
+        (_with(None, "declared_impact", 0, "operation"), "declared operation"),
+        (_with(["x"], "declared_impact", 0, "target"), "declared target"),
         (_with("STRING", "grounded_inputs", "segment"), "concept types"),
         (_with("STRING", "grounded_inputs", "customer_id"), "other than"),
         (_with([], "declared_impact"), "non-empty"),
         (_with("arr", "declared_impact", 0, "metric"), "declared metric"),
         (_with("0", "deterministic_rules", "max_amount_eur"), "positive"),
         (_without("reversibility", "undo_action"), "undo_action"),
-        (_with("", "reversibility", "undo_action"), "undo action"),
+        (_with("", "reversibility", "undo_action"), "undo_action"),
         (_without("reversibility", "undo_window_seconds"), "undo_window"),
         (_with(0, "reversibility", "undo_window_seconds"), "undo_window"),
         (_with(True, "reversibility", "undo_window_seconds"), "undo_window"),
@@ -336,6 +339,14 @@ def test_adding_an_approver_later_does_not_allow_them():
   with pytest.raises(schema.ContractError, match="approver"):
     ledger.apply(_request(), approval, NOW)
   assert ledger.entries == []
+
+
+@pytest.mark.parametrize(
+    "approvers", [STEWARD, STEWARD.encode(), {STEWARD: False}, {""}, {1}, None]
+)
+def test_approvers_must_be_a_set_of_ids(approvers):
+  with pytest.raises(schema.ContractError, match="approver"):
+    schema.CreditLedger(ACTION, CONCEPTS, approvers)
 
 
 @pytest.mark.parametrize("now", [False, float(NOW), float("nan"), None])
@@ -572,9 +583,11 @@ def test_ablation_reports_drift(cases, monkeypatch):
 # Runs a script as ``python script args`` would and then fails if it loaded
 # the SDK or a Google client.
 _RUN_SCRIPT = """
-import runpy, sys
+import os, runpy, sys
 sys.argv = sys.argv[1:]
-sys.path[0] = sys.argv[0].rpartition("/")[0]
+if sys.path[0] == "":  # not there with PYTHONSAFEPATH
+  del sys.path[0]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
 try:
   runpy.run_path(sys.argv[0], run_name="__main__")
 except SystemExit as exc:

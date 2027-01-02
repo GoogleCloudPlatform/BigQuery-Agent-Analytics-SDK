@@ -44,6 +44,8 @@ ContractError = _contracts.ContractError
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 V1_BUNDLE = FIXTURES / "emea_nrr_v1" / "bundle"
 V1_IDENTITIES = FIXTURES / "emea_nrr_v1" / "identities.json"
+V2_BUNDLE = FIXTURES / "emea_nrr_v2" / "bundle"
+V2_IDENTITIES = FIXTURES / "emea_nrr_v2" / "identities.json"
 RESOLVER_MANIFEST = FIXTURES / "manifests" / "resolver-manifest.json"
 
 CONSTANTS = {
@@ -62,6 +64,8 @@ CONSTANTS = {
 # --------------------------------------------------------------------------
 # OKF concept codec
 # --------------------------------------------------------------------------
+
+_PATH_RE = re.compile(r"[a-z0-9-]+/[a-z0-9-]+\.md")
 
 
 def encode_concept(meta: dict, body: str) -> bytes:
@@ -86,6 +90,8 @@ def decode_concept(raw: bytes) -> tuple[dict, str]:
   keys, other quoting. OKF allows those forms; this example's fixtures don't
   use them.
   """
+  if not isinstance(raw, (bytes, bytearray)):
+    raise ContractError("a concept file must be given as bytes")
   try:
     frontmatter, body = _adapter.split_frontmatter(raw.decode("utf-8"))
     meta = yaml.safe_load(frontmatter)
@@ -99,15 +105,26 @@ def decode_concept(raw: bytes) -> tuple[dict, str]:
 
 
 def read_bundle(directory: Path = V1_BUNDLE) -> dict[str, bytes]:
-  """Bundle-relative path -> file bytes."""
-  return {
-      p.relative_to(directory).as_posix(): p.read_bytes()
-      for p in sorted(directory.rglob("*.md"))
-  }
+  """Bundle-relative path -> file bytes.
+
+  A link could point out of ``directory``, so it is refused. ``rglob`` doesn't
+  go into linked folders.
+  """
+  paths = sorted(directory.rglob("*.md"))
+  if any(p.is_symlink() or not p.is_file() for p in paths):
+    raise ContractError("a bundle may hold only regular .md files")
+  return {p.relative_to(directory).as_posix(): p.read_bytes() for p in paths}
 
 
 def decode_bundle(files: dict[str, bytes]) -> dict[str, dict]:
-  """Bundle-relative path -> frontmatter, for files that round-trip."""
+  """Bundle-relative path -> frontmatter, for files that round-trip.
+
+  Names such as ``index.md`` are refused, because the adapter gives those files
+  no ID of their own.
+  """
+  for path in files:
+    if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
+      raise ContractError("a concept path must look like <folder>/<name>.md")
   return {path: decode_concept(raw)[0] for path, raw in files.items()}
 
 
@@ -161,6 +178,11 @@ def _require_type(concepts: dict, path: Any, type_: str, what: str) -> None:
     raise ContractError(f"{what} is not a {type_} concept in the bundle")
 
 
+def _require_text(value: object, name: str) -> None:
+  if not isinstance(value, str) or not value:
+    raise ContractError(f"{name} must be a non-empty string")
+
+
 def validate_action(action: dict, concepts: dict[str, dict]) -> None:
   """Check the four declared properties of the action's frontmatter."""
   _contracts.require_keys(
@@ -177,6 +199,7 @@ def validate_action(action: dict, concepts: dict[str, dict]) -> None:
   )
   if action["action_schema"] != ACTION_SCHEMA:
     raise ContractError("unsupported action_schema")
+  _require_text(action["action"], "action")
 
   inputs = _exact_keys(
       action["grounded_inputs"], ("segment",), "grounded_inputs"
@@ -190,6 +213,8 @@ def validate_action(action: dict, concepts: dict[str, dict]) -> None:
   for impact in impacts:
     _exact_keys(impact, ("metric", "operation", "target"), "declared_impact")
     _require_type(concepts, impact["metric"], "Metric", "declared metric")
+    _require_text(impact["operation"], "declared operation")
+    _require_text(impact["target"], "declared target")
 
   rules = _exact_keys(
       action["deterministic_rules"], ("max_amount_eur",), "deterministic_rules"
@@ -205,8 +230,7 @@ def validate_action(action: dict, concepts: dict[str, dict]) -> None:
   )
   if undo["confirmation"] != "required":
     raise ContractError("the action must require a human confirmation")
-  if not isinstance(undo["undo_action"], str) or not undo["undo_action"]:
-    raise ContractError("the action must name its undo action")
+  _require_text(undo["undo_action"], "undo_action")
   window = undo["undo_window_seconds"]
   if type(window) is not int or window <= 0:
     raise ContractError("undo_window_seconds must be a positive integer")
@@ -285,6 +309,11 @@ class CreditLedger:
 
   def __init__(self, action: dict, concepts: dict, approvers: frozenset[str]):
     validate_action(action, concepts)
+    # A plain string would count each of its letters as an approver.
+    if not isinstance(approvers, (set, frozenset)):
+      raise ContractError("approvers must be a set of ids")
+    for approver in approvers:
+      _require_text(approver, "approver")
     # Copies, so a later edit by the caller can't raise the declared limit or
     # add an approver.
     self._action, self._concepts = copy.deepcopy((action, concepts))
