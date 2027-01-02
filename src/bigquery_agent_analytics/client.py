@@ -945,7 +945,7 @@ _MAX_SHOWN_SCORE_CHARS = 40
 def _shown_judge_value(value: Any) -> str:
   """Renders a judge reply value as JSON for feedback, cut to a short length."""
   try:
-    text = json.dumps(value)
+    text = json.dumps(value, ensure_ascii=False)
   except (TypeError, ValueError):
     # ValueError: an integer longer than Python's digit limit.
     text = "an unreadable value"
@@ -954,12 +954,23 @@ def _shown_judge_value(value: Any) -> str:
   return text
 
 
+def _rejected_judge_score(criterion_name: str, value: Any) -> str:
+  """The feedback for a score the judge gave outside 0-10 or not as a number.
+
+  Same message as the Gemini API judge, plus the value it got.
+  """
+  return (
+      f"Invalid judge score for {criterion_name}: expected a number"
+      f" from 0 to 10, got {_shown_judge_value(value)}."
+  )
+
+
 def _judge_feedback_text(value: Any) -> Optional[str]:
   """Returns a judge's justification as text, writing a list or object as JSON."""
   if value is None or isinstance(value, str):
     return value
   try:
-    return json.dumps(value)
+    return json.dumps(value, ensure_ascii=False)
   except (TypeError, ValueError):
     return str(value)
 
@@ -3451,20 +3462,23 @@ class Client:
         if raw is not None:
           scores[criterion.name] = raw / 10.0
         else:
-          # Same message as the Gemini API judge, plus the value it got.
-          rejected = (
-              f"Invalid judge score for {criterion.name}: expected a number"
-              " from 0 to 10, got"
-              f" {_shown_judge_value(parsed[criterion.score_key])}."
+          rejected = _rejected_judge_score(
+              criterion.name, parsed[criterion.score_key]
           )
       elif parsed:
         for k, v in parsed.items():
           if k == "justification":
             # The judge's explanation, not a score, even when it's a number.
             continue
-          raw = _judge_score(v) if isinstance(v, (int, float)) else None
+          numeric = isinstance(v, (int, float)) and not isinstance(v, bool)
+          raw = _judge_score(v) if numeric else None
           if raw is not None:
             scores[k] = raw / 10.0
+          elif numeric and k == criterion.name:
+            # A number under the criterion's own name instead of its
+            # score key. This fallback doesn't read strings, so only a
+            # number gets the reason.
+            rejected = _rejected_judge_score(criterion.name, v)
 
       passed = bool(scores) and all(
           s >= criterion.threshold for s in scores.values()
