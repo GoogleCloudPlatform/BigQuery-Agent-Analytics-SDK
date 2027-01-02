@@ -532,6 +532,18 @@ _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL = _JUDGE_EVENT_TEXT_SQL.replace(
     _JUDGE_CREDENTIAL_PAUSE_SQL, f"event_type IN {_JUDGE_TOOL_EVENTS}"
 )
 
+
+def _is_missing_attributes_error(error: Exception) -> bool:
+  """Whether BigQuery rejected a query for lack of an ``attributes`` column."""
+  return bool(
+      re.search(
+          r"Unrecognized name:\s*(?:`attributes`|attributes\b)",
+          str(error),
+          re.IGNORECASE,
+      )
+  )
+
+
 # The sessions that the judge scores, with each transcript cut to its limit.
 _JUDGE_SESSION_TRACES_SQL = (
     """\

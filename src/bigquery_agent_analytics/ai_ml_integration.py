@@ -66,7 +66,6 @@ import json
 import logging
 import math
 import numbers
-import re
 from typing import Any, Optional
 
 from google.api_core.exceptions import BadRequest
@@ -83,6 +82,7 @@ from .client import _CheckedProjectAndDataset
 from .client import _CheckedTableId
 from .evaluators import _escape_sql_quoted
 from .evaluators import _finite_float
+from .evaluators import _is_missing_attributes_error
 from .evaluators import _judge_cut_sql
 from .evaluators import _JUDGE_EVENT_TEXT_NO_ATTRIBUTES_SQL
 from .evaluators import _JUDGE_EVENT_TEXT_SQL
@@ -1915,11 +1915,7 @@ class BatchEvaluator(_CheckedProjectAndDataset, _CheckedTableId):
           job_config=job_config,
       )
     except BadRequest as e:
-      return not re.search(
-          r"Unrecognized name:\s*(?:`attributes`|attributes\b)",
-          str(e),
-          re.IGNORECASE,
-      )
+      return not _is_missing_attributes_error(e)
     except Exception:
       return True
     return True
