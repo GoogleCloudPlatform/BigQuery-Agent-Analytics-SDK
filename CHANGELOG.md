@@ -171,14 +171,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`materialize-window` and `ontology-build` no longer take a denied DELETE
-  for a missing table** — BigQuery's "Access Denied" message ends in "or
-  perhaps it does not exist", so the table was reported as `skipped` and
-  `idempotent` although the session's old rows were still there. Only a
-  BigQuery `NotFound` error counts as a missing table now; anything else is
-  `delete_failed`. Also, a streaming write now stops when its DELETE could not
-  get a client, instead of inserting the rows a second time if the next try
-  succeeds.
+- **`materialize-window` and `ontology-build` no longer add a session's rows
+  again when BigQuery denies the DELETE** — the "Access Denied" message ends in
+  "or perhaps it does not exist", so the table was taken for a missing one and
+  the insert went ahead next to the old rows. The table now fails with the
+  access error as its `insert_error`, so `materialize-window` reports
+  `materialization_failed` and keeps the checkpoint. A streaming write also
+  stops when its DELETE can't get a client.
+- **`materialize-window` reports `skipped` only when the table is missing** —
+  any "not found" error, such as a missing job or a dataset in another
+  location, used to count. Those are now `delete_failed` and not `idempotent`,
+  and so is a batch load that fails before its DELETE.
 - **`AnomalyDetector` counts a streamed model call once in hourly latency** —
   with streaming on, ADK logs one `LLM_RESPONSE` per chunk, each with the
   latency so far, and the hourly averages behind `detect_latency_anomalies()`,

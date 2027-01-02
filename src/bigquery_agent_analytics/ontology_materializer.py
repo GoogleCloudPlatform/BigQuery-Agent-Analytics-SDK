@@ -57,7 +57,9 @@ import re
 from typing import Any, Optional
 import uuid
 
+from google.api_core.exceptions import Forbidden
 from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import Unauthorized
 from google.cloud import bigquery
 
 from ._ontology_routing import build_name_to_column
@@ -172,6 +174,17 @@ def _format_error_entry(entry: dict, message: str) -> str:
   return " ".join(
       part for part in (reason[:64], location[:128], message) if part
   )
+
+
+def _is_table_missing(error: NotFound, table_ref: str) -> bool:
+  """Whether *error* names *table_ref* as the missing resource.
+
+  A missing job or project is a ``NotFound`` too, and so is a dataset in
+  another location, where the table can still exist.
+  """
+  project, dataset, table = map(re.escape, table_ref.rsplit(".", 2))
+  name = rf"{project}[:.]{dataset}\.{table}"
+  return bool(re.search(rf"\bTable {name} was not found\b", str(error)))
 
 
 def _format_insert_error(
@@ -808,8 +821,8 @@ class OntologyMaterializer:
         exist, or ``'delete_failed'`` on other errors.
 
     Raises:
-        Exception: If there is no usable client. The caller must not go on to
-            insert, since a later try could get one and duplicate the rows.
+        Exception: If there is no usable client or BigQuery denies the DELETE.
+            The caller must not go on to insert, or it duplicates the rows.
     """
     client = self.bq_client
     job_config = bigquery.QueryJobConfig(
@@ -825,10 +838,12 @@ class OntologyMaterializer:
       )
       job.result()
       return "deleted"
-    except NotFound as e:
-      logger.debug("Table %s does not exist yet: %s", table_ref, e)
-      return "skipped"
+    except (Forbidden, Unauthorized):
+      raise
     except Exception as e:
+      if isinstance(e, NotFound) and _is_table_missing(e, table_ref):
+        logger.debug("Table %s does not exist yet: %s", table_ref, e)
+        return "skipped"
       logger.warning("Delete for sessions failed on %s: %s", table_ref, e)
       return "delete_failed"
 
@@ -857,7 +872,7 @@ class OntologyMaterializer:
     """
     staging_suffix = uuid.uuid4().hex[:8]
     staging_ref = f"{table_ref}_staging_{staging_suffix}"
-    cleanup_status = "skipped"
+    cleanup_status = "delete_failed"
     insert_status = "insert_failed"
     insert_error = None
     rows_inserted = 0
@@ -919,7 +934,7 @@ class OntologyMaterializer:
 
     except Exception as e:
       logger.warning(
-          "Batch load to staging failed for %s: %s",
+          "Batch load failed for %s: %s",
           table_ref,
           e,
       )

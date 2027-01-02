@@ -27,6 +27,7 @@ from unittest.mock import PropertyMock
 from google.api_core.exceptions import BadRequest
 from google.api_core.exceptions import Forbidden
 from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import Unauthorized
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import MutualTLSChannelError
 from google.auth.transport.requests import AuthorizedSession
@@ -39,6 +40,7 @@ from bigquery_agent_analytics.extracted_models import ExtractedNode
 from bigquery_agent_analytics.extracted_models import ExtractedProperty
 from bigquery_agent_analytics.ontology_materializer import _ddl_type
 from bigquery_agent_analytics.ontology_materializer import _format_insert_error
+from bigquery_agent_analytics.ontology_materializer import _is_table_missing
 from bigquery_agent_analytics.ontology_materializer import _parse_key_segment
 from bigquery_agent_analytics.ontology_materializer import _route_edge
 from bigquery_agent_analytics.ontology_materializer import _route_node
@@ -1914,30 +1916,81 @@ class TestTablesTogether:
     inserted = [c.args[0] for c in client.insert_rows_json.call_args_list]
     assert inserted == self._TABLES[1:]
 
+  def _write_with_delete_error(self, write_mode, error):
+    """Every DELETE fails; *error* gets the table as ``p:d.name``."""
+    client = _mock_bq_client()
+    client.get_table.return_value.schema = []
+    client.load_table_from_json.return_value.output_rows = 1
+    client.insert_rows_json.return_value = []
+    inserts = []
+
+    def query(sql, job_config=None):
+      if sql.startswith("INSERT"):
+        inserts.append(sql)
+        return MagicMock()
+      (table,) = [t for t in self._TABLES if t in sql]
+      failure = error(table.replace(".", ":", 1))
+      return MagicMock(result=MagicMock(side_effect=failure))
+
+    client.query.side_effect = query
+    result = self._materializer(
+        bq_client=client, write_mode=write_mode
+    ).materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])
+    inserts += client.insert_rows_json.call_args_list
+    assert len(result.table_statuses) == 3
+    return list(result.table_statuses.values()), len(inserts)
+
+  @pytest.mark.parametrize("write_mode", ["batch_load", "streaming"])
   @pytest.mark.parametrize(
-      "error, cleanup_status",
+      "error, skipped",
       [
-          (NotFound("Not found: Table p:d.alpha_table"), "skipped"),
-          (
-              Forbidden(
-                  "Access Denied: Table p:d.alpha_table: User does not have"
-                  " permission to query table p:d.alpha_table, or perhaps it"
-                  " does not exist."
-              ),
-              "delete_failed",
-          ),
+          (lambda t: NotFound(f"Not found: Table {t} was not found"), True),
+          (lambda t: NotFound(f"Not found: Table {t}2 was not found"), False),
+          (lambda t: NotFound(f"Not found: Table x{t} was not found"), False),
+          (lambda t: NotFound("Not found: Table p:d.t was not found"), False),
+          (lambda t: NotFound("Not found: Dataset p:d was not found"), False),
+          (lambda t: NotFound("Not found: Project p"), False),
+          (lambda t: NotFound(f"Not found: Job p:US.{t}"), False),
+          (lambda t: BadRequest(f"Table {t} was not found"), False),
+          (lambda t: BadRequest("rows in the streaming buffer"), False),
       ],
   )
-  def test_only_a_missing_table_needs_no_delete(self, error, cleanup_status):
-    client = _mock_bq_client()
-    client.query.return_value.result.side_effect = error
-    client.insert_rows_json.return_value = []
-    result = self._materializer(bq_client=client).materialize_with_status(
-        TestMaterialize()._make_graph(), ["sess1"]
+  def test_only_a_missing_table_needs_no_delete(
+      self, write_mode, error, skipped, caplog
+  ):
+    statuses, inserts = self._write_with_delete_error(write_mode, error)
+    assert inserts == 3
+    for status in statuses:
+      assert status.insert_status == "inserted"
+      assert status.cleanup_status == (
+          "skipped" if skipped else "delete_failed"
+      )
+      assert status.idempotent == skipped
+      warning = f"Delete for sessions failed on {status.table_ref}"
+      assert (warning in caplog.text) == (not skipped)
+
+  @pytest.mark.parametrize("write_mode", ["batch_load", "streaming"])
+  @pytest.mark.parametrize("error_type", [Forbidden, Unauthorized])
+  def test_denied_delete_inserts_nothing(self, write_mode, error_type):
+    statuses, inserts = self._write_with_delete_error(
+        write_mode,
+        lambda t: error_type(
+            f"Access Denied: Table {t}: User does not have permission to query"
+            f" table {t}, or perhaps it does not exist."
+        ),
     )
-    for status in result.table_statuses.values():
-      assert status.cleanup_status == cleanup_status
-      assert status.idempotent == (cleanup_status == "skipped")
+    assert inserts == 0
+    for status in statuses:
+      assert (status.cleanup_status, status.insert_status) == (
+          "delete_failed",
+          "insert_failed",
+      )
+      assert not status.idempotent
+      assert "Access Denied" in status.insert_error
+
+  def test_missing_table_in_a_domain_project(self):
+    message = "Not found: Table example.com:p:d.t was not found in location US"
+    assert _is_table_missing(NotFound(message), "example.com:p.d.t")
 
   def test_at_most_eight_tables_at_once(self):
     client = _mock_bq_client()
