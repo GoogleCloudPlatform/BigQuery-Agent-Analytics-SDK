@@ -2003,7 +2003,9 @@ class TestSpan:
     assert span.summary == "hello"
 
   @pytest.mark.parametrize(
-      "numpy", [None, object()], ids=["none", "non-module"]
+      "numpy",
+      [None, object(), types.SimpleNamespace(ndarray=str)],
+      ids=["none", "non-module", "simple-namespace"],
   )
   def test_summary_with_numpy_entry_that_is_not_a_module(
       self, monkeypatch, numpy
@@ -2016,6 +2018,23 @@ class TestSpan:
         content={"response": "hello"},
     )
     assert span.summary == "hello"
+
+  def test_summary_with_numpy_module_subclass(self, monkeypatch):
+    np = pytest.importorskip("numpy")
+
+    class NumpyModule(types.ModuleType):
+      pass
+
+    numpy = NumpyModule("numpy")
+    numpy.ndarray = np.ndarray
+    monkeypatch.setitem(sys.modules, "numpy", numpy)
+    span = Span(
+        event_type="LLM_RESPONSE",
+        agent=None,
+        timestamp=datetime.now(timezone.utc),
+        content={"response": np.array([]), "text": "later"},
+    )
+    assert span.summary == "later"
 
   def test_summary_truncation(self):
     long_text = "x" * 200
