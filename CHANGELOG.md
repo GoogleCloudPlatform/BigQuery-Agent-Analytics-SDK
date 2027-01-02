@@ -297,8 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one shows `threshold=...`.
 - **Span summaries read non-string answers (#631)** — `Span.summary` raised a
   `TypeError` for content such as `{"response": 0.93}` and returned a list or
-  object as it was. It now shows both as text, and skips a NaN or `pd.NA`
-  field so that the next one is used.
+  object as it was. It now shows both as text, and skips NaN, `pd.NA`, or a
+  plain NumPy array of length 0 so that the next field is used.
 - **Structured answers with infinity or NaN are written as valid JSON (#631)**
   — When the SDK writes a dict or list answer as text for `final_response`, a
   bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
