@@ -28,10 +28,12 @@ from datetime import timezone
 import json
 import re
 import sqlite3
+import sys
 import threading
 from types import MappingProxyType
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 from google.api_core.exceptions import BadRequest
 from google.api_core.exceptions import Forbidden
@@ -45,6 +47,7 @@ from bigquery_agent_analytics import evaluators
 from bigquery_agent_analytics._telemetry import LabeledBigQueryClient
 from bigquery_agent_analytics._telemetry import with_sdk_labels
 from bigquery_agent_analytics.ai_ml_integration import BatchEvaluator
+from bigquery_agent_analytics.bigframes_evaluator import BigFramesEvaluator
 from bigquery_agent_analytics.client import _judge_event_text
 from bigquery_agent_analytics.client import Client
 from bigquery_agent_analytics.system_evaluator import SessionScore
@@ -269,6 +272,8 @@ def connection():
   db = sqlite3.connect(":memory:")
   db.create_function("JSON_QUERY", 2, _json_query)
   db.create_function("JSON_VALUE", 2, _json_value)
+  # The legacy name of JSON_VALUE.
+  db.create_function("JSON_EXTRACT_SCALAR", 2, _json_value)
   db.create_function("JSON_TYPE", 1, _json_type)
   db.create_function("TO_JSON_STRING", 1, _to_json_string)
   db.create_function("CONCAT", -1, _concat)
@@ -297,10 +302,10 @@ def _transcript_lines(
   )[1]
   connection.execute(
       "CREATE TABLE agent_events"
-      " (event_type, content, error_message, attributes)"
+      " (event_type, content, error_message, attributes, agent)"
   )
   connection.executemany(
-      "INSERT INTO agent_events VALUES (?, ?, ?, ?)",
+      "INSERT INTO agent_events VALUES (?, ?, ?, ?, 'shop')",
       [
           (
               event_type,
@@ -437,6 +442,17 @@ def _events_table_client(columns, denied=()):
 _COLUMNS = ["timestamp", "session_id", "event_type", "content", "error_message"]
 
 
+def _expected_lines(has_attributes):
+  """The transcript of ``_EVENTS`` with or without the ``attributes`` column."""
+  # Without the column any tool event could be a credential request.
+  return [
+      f"{event_type}: {content['tool']}"
+      if event_type.startswith("TOOL_") and not has_attributes
+      else line
+      for (event_type, content, _, _), line in zip(_EVENTS, _LINES)
+  ]
+
+
 @pytest.mark.parametrize("has_attributes", [True, False])
 def test_batch_evaluator_reads_a_table_with_or_without_attributes(
     connection, has_attributes
@@ -448,18 +464,11 @@ def test_batch_evaluator_reads_a_table_with_or_without_attributes(
   results = asyncio.run(evaluator.evaluate_recent_sessions())
   assert [result.session_id for result in results] == ["s1"]
 
-  # Without the column any tool event could be a credential request.
-  expected = [
-      f"{event_type}: {content['tool']}"
-      if event_type.startswith("TOOL_") and not has_attributes
-      else line
-      for (event_type, content, _, _), line in zip(_EVENTS, _LINES)
-  ]
   query = client.query.call_args.args[0]
   lines = _transcript_lines(
       connection, query, _EVENTS, has_attributes=has_attributes
   )
-  assert lines == expected
+  assert lines == _expected_lines(has_attributes)
   assert "s3cret" not in "".join(lines)
 
 
@@ -640,6 +649,100 @@ def test_bigquery_judge_transcript_has_a_total_limit(connection, template):
   assert connection.execute(cut_sql).fetchall() == [
       ("long", _cut("y" * 200_001, 200_000), "a"),
       ("short", "y" * 200_000, "b"),
+  ]
+
+
+def _bigframes_queries(method, read=lambda query: None):
+  """The queries that a ``BigFramesEvaluator`` method sends to BigQuery.
+
+  *read* gets each one and can raise the error that BigQuery answers with.
+  """
+  text = MagicMock()
+  text.__radd__ = MagicMock()
+  frame = MagicMock()
+  frame.__getitem__.return_value = text
+  queries = []
+
+  def read_gbq(query):
+    queries.append(query)
+    read(query)
+    return frame
+
+  pandas = MagicMock(read_gbq=read_gbq)
+  modules = {
+      "bigframes": MagicMock(pandas=pandas),
+      "bigframes.pandas": pandas,
+      "bigframes.bigquery": MagicMock(),
+  }
+  with patch.dict(sys.modules, modules):
+    getattr(BigFramesEvaluator("proj", "ds"), method)(max_sessions=2)
+  return queries
+
+
+_BIGFRAMES_METHODS = pytest.mark.parametrize(
+    "method", ["evaluate_sessions", "extract_facets"]
+)
+
+
+@_BIGFRAMES_METHODS
+@pytest.mark.parametrize("has_attributes", [True, False])
+def test_bigframes_evaluator_transcript_lines(
+    connection, method, has_attributes
+):
+  def read(query):
+    if "attributes" in query and not has_attributes:
+      raise BadRequest("Unrecognized name: attributes at [1:99]")
+
+  queries = _bigframes_queries(method, read)
+  lines = _transcript_lines(
+      connection, queries[-1], _EVENTS, has_attributes=has_attributes
+  )
+  expected = _expected_lines(has_attributes)
+  if method == "extract_facets":
+    expected = [line.replace(":", " [shop]:", 1) for line in expected]
+  assert lines == expected
+  assert "s3cret" not in "".join(lines)
+  assert len(queries) == (1 if has_attributes else 2)
+
+
+@_BIGFRAMES_METHODS
+@pytest.mark.parametrize(
+    "error",
+    [
+        BadRequest("Syntax error: Unexpected end of script at [1:9]"),
+        BadRequest("Unrecognized name: attributes_extra at [1:9]"),
+        Forbidden("Access Denied: no permission on column attributes"),
+    ],
+    ids=["syntax", "other_column", "denied"],
+)
+def test_bigframes_evaluator_raises_another_error(method, error):
+  read = MagicMock(side_effect=error)
+  with pytest.raises(type(error)) as raised:
+    _bigframes_queries(method, read)
+  assert raised.value is error
+  read.assert_called_once()
+
+
+@_BIGFRAMES_METHODS
+def test_bigframes_evaluator_transcript_has_a_total_limit(connection, method):
+  """The newest sessions come first, each cut to the limit."""
+  (query,) = _bigframes_queries(method)
+  column = "transcript" if method == "extract_facets" else "trace_text"
+  connection.execute(
+      f"CREATE TABLE full_traces (session_id, {column}, last_timestamp)"
+  )
+  connection.executemany(
+      "INSERT INTO full_traces VALUES (?, ?, ?)",
+      [
+          ("old", "y", 1),
+          ("short", "y" * 200_000, 2),
+          ("long", "y" * 200_001, 3),
+      ],
+  )
+  last_select = query[query.rindex("SELECT") :]
+  assert connection.execute(last_select).fetchall() == [
+      ("long", _cut("y" * 200_001, 200_000)),
+      ("short", "y" * 200_000),
   ]
 
 

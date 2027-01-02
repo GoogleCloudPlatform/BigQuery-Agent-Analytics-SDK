@@ -374,6 +374,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Callers now also need read access to the `attributes` and `error_message`
   columns: if a policy tag denies either one, `evaluate_recent_sessions` logs
   the error and returns no scores.
+- **`BigFramesEvaluator` sees what the agent's tools returned** — the
+  transcript for `evaluate_sessions` and `extract_facets` showed only a tool's
+  name, so a wrong or failed result looked like a good one, and left out
+  structured replies and remote (A2A) agents' replies. Both now follow the same
+  rule as `LLMAsJudge`, with the same limits and the same handling of credential
+  requests and of a table without the `attributes` column. Prompts get longer,
+  and scores and facets can change. Callers now also need read access to the
+  `attributes` and `error_message` columns; without it, both methods raise
+  BigQuery's error.
 - **Question totals no longer stop at `top_k`** — `Client.deep_analysis` and
   `bq-agent-sdk distribution` in the `frequently_asked` and
   `frequently_unanswered` modes added up only the `top_k` questions they
