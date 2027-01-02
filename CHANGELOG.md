@@ -187,6 +187,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timestamps by text length). Rows without a `trace_id` or `span_id` still
   count separately. Callers now also need read access to the `trace_id` and
   `span_id` columns.
+- **`ontology-build` exits 1 when a table was not written** — it ignored failed
+  inserts and exited 0, although the old rows of the sessions could already be
+  deleted. It now names each such table and the reason on stderr, also with
+  `--skip-property-graph`. The output and the result of
+  `build_ontology_graph()` gain `table_statuses`. A DELETE that fails while the
+  rows are still in the streaming buffer doesn't change the exit code.
 - **`binding-validate` reports a missing table as `missing_table`** — the error
   text of the BigQuery client contains the request URL, which always has the
   word `datasets` in it, so every missing table was reported as
