@@ -115,6 +115,7 @@ from .feedback import DriftReport
 from .feedback import QuestionDistribution
 from .insights import _AI_GENERATE_FACET_EXTRACTION_QUERY
 from .insights import _FACET_EXTRACTION_QUERY
+from .insights import _map_api_calls
 from .insights import _SESSION_METADATA_QUERY
 from .insights import _SESSION_TRANSCRIPT_QUERY
 from .insights import aggregate_facets
@@ -4649,14 +4650,10 @@ class Client:
         metadata_list,
     )
     prompt_names = cfg.analysis_prompts or list(ANALYSIS_PROMPTS.keys())
-    sections = []
-    for name in prompt_names:
-      section = await run_analysis_prompt(
-          name,
-          context,
-          model=api_model,
-      )
-      sections.append(section)
+    sections = await _map_api_calls(
+        lambda name: run_analysis_prompt(name, context, model=api_model),
+        prompt_names,
+    )
 
     # Step 5: Executive summary
     report = InsightsReport(
