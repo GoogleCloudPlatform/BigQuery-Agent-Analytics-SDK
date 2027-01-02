@@ -1778,7 +1778,11 @@ class TestTablesTogether:
     assert len(ready) == 1
     assert ready_at_request == [True] * 3
 
-  def test_failed_certificate_setup_sends_nothing(self, monkeypatch):
+  @pytest.mark.parametrize("write_mode", ["batch_load", "streaming"])
+  @pytest.mark.parametrize("failed_tries", [0, 1, 2])
+  def test_failed_certificate_setup_sends_nothing(
+      self, monkeypatch, failed_tries, write_mode
+  ):
     monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
     client = bigquery.Client(
         project="p",
@@ -1787,15 +1791,28 @@ class TestTablesTogether:
             "client_cert_source": MagicMock(side_effect=OSError("no cert"))
         },
     )
-    mat = self._materializer(bq_client=client)
-    with patch.object(AuthorizedSession, "request") as request:
-      for _ in range(2):  # The second call must not reuse the failed session.
-        with pytest.raises(MutualTLSChannelError, match="no cert"):
-          mat.create_tables()
-        assert client._http_internal is None
-      with pytest.raises(MutualTLSChannelError, match="no cert"):
-        mat.materialize_with_status(TestMaterialize()._make_graph(), ["sess1"])
-    request.assert_not_called()
+    graph = TestMaterialize()._make_graph()
+    for write in (
+        lambda mat: mat.create_tables(),
+        lambda mat: mat.materialize_with_status(graph, ["sess1"]),
+    ):
+      tries = [RuntimeError("no credentials")] * failed_tries + [client]
+      mat = self._materializer(write_mode=write_mode)
+      with (
+          patch(
+              "bigquery_agent_analytics.ontology_materializer.make_bq_client",
+              side_effect=tries,
+          ),
+          patch.object(AuthorizedSession, "request") as request,
+          patch.object(AuthorizedSession, "close") as close,
+      ):
+        for _ in range(2):  # The second call must not reuse the session.
+          # google-auth versions differ in which of the two they raise.
+          with pytest.raises((MutualTLSChannelError, OSError)):
+            write(mat)
+          assert client._http_internal is None
+      request.assert_not_called()
+      assert close.call_count >= 2
 
   def test_client_needs_no_http_session(self):
     all_running = threading.Barrier(3, timeout=5)

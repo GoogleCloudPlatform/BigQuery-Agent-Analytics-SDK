@@ -615,7 +615,7 @@ class OntologyMaterializer:
 
   @property
   def bq_client(self) -> bigquery.Client:
-    """Lazily initializes the BigQuery client."""
+    """Lazily initializes the BigQuery client and its HTTP session."""
     if self._bq_client is None:
       self._bq_client = make_bq_client(self.project_id, location=self.location)
     elif isinstance(self._bq_client, bigquery.Client) and not isinstance(
@@ -630,7 +630,18 @@ class OntologyMaterializer:
             "or pass a LabeledBigQueryClient directly."
         )
         self._warned_unlabeled_client = True
-    return self._bq_client
+    client = self._bq_client
+    if isinstance(client, bigquery.Client):
+      try:
+        client._http
+      except Exception:
+        # The client keeps a session whose certificate setup failed, and would
+        # send the next request without the certificate.
+        session, client._http_internal = client._http_internal, None
+        if session is not None:
+          session.close()
+        raise
+    return client
 
   def _table_ref(self, binding_source: str) -> str:
     """Resolve a binding source to a fully qualified table reference."""
@@ -765,24 +776,27 @@ class OntologyMaterializer:
     """
     if not tables:
       return {}
-    workers = min(_TABLE_WORKERS, len(tables))
-    # Create the client and its HTTP session once, before the threads share
-    # them. The client makes the session on first use, without a lock.
-    try:
-      client = self.bq_client
-    except Exception:
-      workers = 1  # Nothing to share: each table tries again and reports it.
-    else:
-      if isinstance(client, bigquery.Client):
-        try:
-          client._http
-        except Exception:
-          # The client keeps a session whose certificate setup failed, and
-          # would send the next request without the certificate.
-          client._http_internal = None
-          raise
-    with ThreadPoolExecutor(workers) as pool:
-      return dict(zip(tables, pool.map(fn, tables, tables.values())))
+
+    def has_client() -> bool:
+      try:
+        self.bq_client
+      except Exception:
+        if self._bq_client is not None:
+          raise  # Its HTTP session can't be set up: write no table at all.
+        return False
+      return True
+
+    # Create the client and its HTTP session before the threads share them.
+    if has_client():
+      with ThreadPoolExecutor(min(_TABLE_WORKERS, len(tables))) as pool:
+        return dict(zip(tables, pool.map(fn, tables, tables.values())))
+
+    # Nothing to share: each table in turn tries again and reports the failure.
+    results = {}
+    for table_ref, value in tables.items():
+      has_client()
+      results[table_ref] = fn(table_ref, value)
+    return results
 
   # ---- Materialization --------------------------------------------
 
