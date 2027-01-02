@@ -338,7 +338,9 @@ def build_ontology_graph(
 
   Returns:
       A dict with keys: ``spec``, ``graph``, ``tables_created``,
-      ``rows_materialized``, ``property_graph_created``,
+      ``rows_materialized``, ``table_statuses`` (table ref to
+      ``TableStatus``; a table whose ``insert_status`` is
+      ``"insert_failed"`` is missing rows), ``property_graph_created``,
       ``property_graph_status`` (one of ``"created"``, ``"failed"``,
       ``"skipped:user_requested"``), ``skipped_reason`` (only set
       when phase 5 was skipped, e.g. ``"user_requested"``),
@@ -403,8 +405,8 @@ def build_ontology_graph(
     )
 
   # 4. Materialize.
-  rows_materialized = materializer.materialize(graph, session_ids)
-  logger.info("Rows materialized: %s", rows_materialized)
+  materialized = materializer.materialize_with_status(graph, session_ids)
+  logger.info("Rows materialized: %s", materialized.row_counts)
 
   graph_ref = f"{project_id}.{dataset_id}.{name}"
 
@@ -413,7 +415,8 @@ def build_ontology_graph(
       "spec": spec,
       "graph": graph,
       "tables_created": tables_created,
-      "rows_materialized": rows_materialized,
+      "rows_materialized": materialized.row_counts,
+      "table_statuses": materialized.table_statuses,
       "graph_name": name,
       "graph_ref": graph_ref,
   }
