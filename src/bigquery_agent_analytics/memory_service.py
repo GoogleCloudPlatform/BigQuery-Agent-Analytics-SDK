@@ -179,20 +179,87 @@ class BigQuerySessionMemory(_CheckedProjectAndDataset, _CheckedTableId):
     GROUP BY session_id
     ORDER BY start_time DESC
     LIMIT @lookback_sessions
+  ),
+  events AS (
+    SELECT
+      e.session_id,
+      e.event_type,
+      e.timestamp,
+      NULLIF(e.trace_id, '') AS trace_id,
+      NULLIF(e.span_id, '') AS span_id,
+      JSON_EXTRACT_SCALAR(e.content, '$.text_summary') AS content_summary,
+      JSON_EXTRACT_SCALAR(e.content, '$.response') AS response,
+      e.agent
+    FROM `{project}.{dataset}.{table}` e
+    JOIN recent_sessions rs ON e.session_id = rs.session_id
+    WHERE e.event_type IN (
+      'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
+    )
+  ),
+  -- A streamed call logs one LLM_RESPONSE per chunk on the call's span.
+  -- Keep one row per span before LIMIT so chunks do not crowd out turns.
+  deduped_responses AS (
+    SELECT
+      session_id,
+      event_type,
+      timestamp,
+      content_summary,
+      response,
+      agent,
+      ROW_NUMBER() OVER (
+        PARTITION BY session_id, trace_id, span_id
+        ORDER BY
+          CASE
+            WHEN COALESCE(
+              NULLIF(response, ''), NULLIF(content_summary, '')
+            ) IS NOT NULL
+            THEN 0
+            ELSE 1
+          END,
+          timestamp DESC,
+          LENGTH(COALESCE(
+            NULLIF(response, ''), NULLIF(content_summary, '')
+          )) DESC,
+          COALESCE(NULLIF(response, ''), NULLIF(content_summary, '')) DESC
+      ) AS row_num
+    FROM events
+    WHERE event_type = 'LLM_RESPONSE'
+      AND trace_id IS NOT NULL
+      AND span_id IS NOT NULL
+  ),
+  deduped_events AS (
+    SELECT
+      session_id,
+      event_type,
+      timestamp,
+      content_summary,
+      response,
+      agent
+    FROM deduped_responses
+    WHERE row_num = 1
+    UNION ALL
+    -- Without both IDs, even identical rows may be separate calls.
+    SELECT
+      session_id,
+      event_type,
+      timestamp,
+      content_summary,
+      response,
+      agent
+    FROM events
+    WHERE COALESCE(event_type, '') != 'LLM_RESPONSE'
+      OR trace_id IS NULL
+      OR span_id IS NULL
   )
   SELECT
-    e.session_id,
-    e.event_type,
-    e.timestamp,
-    JSON_EXTRACT_SCALAR(e.content, '$.text_summary') as content_summary,
-    JSON_EXTRACT_SCALAR(e.content, '$.response') as response,
-    e.agent
-  FROM `{project}.{dataset}.{table}` e
-  JOIN recent_sessions rs ON e.session_id = rs.session_id
-  WHERE e.event_type IN (
-    'USER_MESSAGE_RECEIVED', 'LLM_RESPONSE', 'AGENT_COMPLETED'
-  )
-  ORDER BY e.timestamp DESC
+    session_id,
+    event_type,
+    timestamp,
+    content_summary,
+    response,
+    agent
+  FROM deduped_events
+  ORDER BY timestamp DESC
   LIMIT @max_events
   """
 
