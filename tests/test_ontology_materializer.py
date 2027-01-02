@@ -1922,6 +1922,40 @@ class TestTablesTogether:
     inserted = [c.args[0] for c in client.insert_rows_json.call_args_list]
     assert inserted == self._TABLES[1:]
 
+  def test_no_insert_when_the_delete_had_no_http_session(self):
+    """The certificate is missing for the first DELETE and there after it."""
+    requests = []
+
+    def request(session, method, url, data=None, **_):
+      requests.append(f"{url} {data}")
+      raise RuntimeError("offline")
+
+    client = bigquery.Client(project="p", credentials=AnonymousCredentials())
+    with (
+        patch(
+            "bigquery_agent_analytics.ontology_materializer.make_bq_client",
+            side_effect=[RuntimeError("no credentials"), client],
+        ),
+        patch.object(
+            AuthorizedSession,
+            "configure_mtls_channel",
+            side_effect=[OSError("no cert"), None],
+        ),
+        patch.object(AuthorizedSession, "request", request),
+    ):
+      result = self._materializer().materialize_with_status(
+          TestMaterialize()._make_graph(), ["sess1"]
+      )
+
+    first, *others = result.table_statuses.values()
+    assert (first.cleanup_status, first.insert_status) == (
+        "delete_failed",
+        "insert_failed",
+    )
+    assert first.insert_error == "no cert"
+    assert not any("alpha_table" in request for request in requests)
+    assert [status.insert_error for status in others] == ["offline"] * 2
+
   def _write_with_delete_error(self, write_mode, error):
     """Every DELETE fails; *error* gets the table as ``p:d.name``."""
     client = _mock_bq_client()
