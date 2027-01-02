@@ -656,6 +656,7 @@ class OntologyMaterializer:
         if session is not None:
           with contextlib.suppress(Exception):
             client._http_internal = None
+          with contextlib.suppress(Exception):
             session.close()
         raise
     return client

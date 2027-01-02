@@ -1847,6 +1847,12 @@ class TestTablesTogether:
     with pytest.raises(OSError, match="no cert"):
       self._materializer(bq_client=client).create_tables()
 
+    session = MagicMock()
+    type(client)._http_internal = property(lambda self: session)  # Read-only.
+    with pytest.raises(OSError, match="no cert"):
+      self._materializer(bq_client=client).create_tables()
+    session.close.assert_called()
+
   def test_client_needs_no_http_session(self):
     all_running = threading.Barrier(3, timeout=5)
 
