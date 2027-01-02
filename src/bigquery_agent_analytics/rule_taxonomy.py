@@ -225,7 +225,8 @@ class ToolProfile:
       return their output (for example ``run_python`` or ``execute_sql``).
     preview_tools: tools that return an excerpt of a data source.
     code_arg: the argument of a compute tool that holds the code.
-    path_arg: the argument of a preview tool that names the source.
+    path_arg: the argument of a preview tool that names the source. Calls
+      on different sources are never near-duplicates.
     purpose_arg: an argument in which the agent states why it makes the
       call, if the agent's tools have one. Excluded when comparing calls
       for exact repeats, and used to find near-duplicate calls.
@@ -322,6 +323,8 @@ class SessionFacts:
     ``ToolStep.index`` of steps in ``run_steps`` (look them up with
     ``step``); ``wasted`` is their union, ``waste_ratio`` its share of
     ``run_steps``, and ``top_duplicate`` the run's most repeated purpose.
+    Purposes are compared between calls with the same
+    ``ToolProfile.path_arg`` value or, when neither has one, the same tool.
     Repeats and near-duplicates compare a call with earlier calls of the
     run that have a TOOL_STARTING row. A call whose tool or arguments were
     not logged or were redacted (``[REDACTED]``) is never a repeat.
@@ -640,15 +643,19 @@ def collect_session_facts(
     seen_calls.add(key)
 
   near_duplicates = []
-  earlier: list[tuple[str, set[str]]] = []
-  counts: Counter[str] = Counter()
+  earlier: dict[tuple[str, str], list[tuple[str, set[str]]]] = {}
+  counts: Counter[tuple[tuple[str, str], str]] = Counter()
   for step in started:
     norm = _norm_words(step.purpose)
-    if not norm:
+    # Like purposes are the same work only on the same path or, for calls
+    # that name none, with the same tool.
+    path = step.args.get(profile.path_arg)
+    target = ("tool", step.tool) if path is None else ("path", _text(path))
+    if not norm or _withheld(step.purpose) or _withheld(target[1]):
       continue
     words = set(norm.split())
-    counts[norm] += 1
-    for prev_norm, prev_words in earlier:
+    counts[target, norm] += 1
+    for prev_norm, prev_words in earlier.get(target, ()):
       if norm == prev_norm or (
           len(words) >= NEAR_DUPLICATE_MIN_WORDS
           and len(prev_words) >= NEAR_DUPLICATE_MIN_WORDS
@@ -656,10 +663,10 @@ def collect_session_facts(
       ):
         near_duplicates.append(step.index)
         break
-    earlier.append((norm, words))
+    earlier.setdefault(target, []).append((norm, words))
   top_duplicate = None
   if counts:
-    norm, count = counts.most_common(1)[0]
+    (_, norm), count = counts.most_common(1)[0]
     if count >= 2:
       original = next(
           s.purpose for s in started if _norm_words(s.purpose) == norm

@@ -600,14 +600,62 @@ class TestSessionFacts:
     session = _Session().start()
     first = "load the rain data file"
     session.tool("preview", {"path": "a.csv", "purpose": first}, "x")
-    session.tool("preview", {"path": "b.csv", "purpose": second}, "y")
+    args = {"path": "a.csv", "rows": 9, "purpose": second}
+    session.tool("preview", args, "y")
     facts = collect_session_facts(session.rows, profile=_PROFILE)
     assert facts.near_duplicates == ((2,) if duplicate else ())
 
+  @pytest.mark.parametrize(
+      "first, second, duplicate",
+      [
+          (
+              ("preview", {"path": "a.csv"}),
+              ("preview", {"path": "b.csv"}),
+              False,
+          ),
+          (
+              ("preview", {"path": "a.csv"}),
+              ("describe", {"path": "a.csv"}),
+              True,
+          ),
+          (("run_code", {"code": "a"}), ("run_code", {"code": "b"}), True),
+          (("run_code", {"code": "a"}), ("run_sql", {"code": "a"}), False),
+          (("preview", {"path": "a.csv"}), ("run_code", {"code": "a"}), False),
+          (("preview", {"path": "a.csv"}), ("preview", {"rows": 9}), False),
+          (("a.csv", {"q": 1}), ("preview", {"path": "a.csv"}), False),
+          ((None, {"q": 1}), (None, {"q": 2}), False),
+          (("[REDACTED]", {"q": 1}), ("[REDACTED]", {"q": 2}), False),
+          (
+              ("preview", {"path": "[REDACTED]"}),
+              ("preview", {"path": "[REDACTED]"}),
+              False,
+          ),
+      ],
+  )
+  def test_near_duplicates_need_one_path_or_tool(
+      self, first, second, duplicate
+  ):
+    session = _Session().start()
+    for n, (tool, args) in enumerate((first, second)):
+      args = dict(args, n=n, purpose="preview the data file")
+      session.tool(tool, args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.near_duplicates == ((2,) if duplicate else ())
+    assert (facts.top_duplicate is not None) is duplicate
+
+  def test_redacted_purposes_are_not_near_duplicates(self):
+    session = _Session().start()
+    for n in range(2):
+      args = {"code": str(n), "purpose": "[REDACTED]"}
+      session.tool("run_code", args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert (facts.near_duplicates, facts.top_duplicate) == ((), None)
+
   def test_top_duplicate_counts_identical_purposes(self):
     session = _Session().start()
-    for path in ("a.csv", "b.csv", "c.csv"):
-      session.tool("preview", {"path": path, "purpose": "Load it"}, "x")
+    for n in range(3):
+      args = {"path": "a.csv", "rows": n, "purpose": "Load it"}
+      session.tool("preview", args, "x")
     facts = collect_session_facts(session.rows, profile=_PROFILE)
     assert facts.top_duplicate == ("Load it", 3)
 
@@ -1734,6 +1782,17 @@ class TestTurnWaste:
       assert labels[0].span_id == _steps(session)[0].span_id
       assert not labels[0].primary
       assert primary_label(labels) is None
+
+  @pytest.mark.parametrize("same_file", [False, True])
+  def test_one_purpose_is_thrash_only_on_one_file(self, same_file):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    for n in range(9):
+      args = {"path": "a.csv" if same_file else f"{n}.csv", "rows": n}
+      args["purpose"] = "preview the data file"
+      session.tool("preview", args, "x")
+    labels = _rules(session.answer("1"))
+    assert _ids(labels) == (["TW-THRASH"] if same_file else [])
 
 
 class TestIncompleteEvidence:

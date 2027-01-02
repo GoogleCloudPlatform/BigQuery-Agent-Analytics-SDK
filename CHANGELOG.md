@@ -230,6 +230,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   argument. Repeated calls with the same logged arguments, or with
   `"args": {}`, still count. `IE-PREVIEW-ONLY` needs the name of every tool the
   session called.
+- **One purpose for several files no longer counts as thrash (#600)** — calls
+  with like purposes counted as near-duplicates whatever they did, so "preview
+  the data file" on nine files gave `TW-THRASH`. Purposes are now compared only
+  between calls with the same `ToolProfile.path_arg` value or, when neither
+  call has one, the same tool.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and
