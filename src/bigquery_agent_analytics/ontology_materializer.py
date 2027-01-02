@@ -57,6 +57,9 @@ import re
 from typing import Any, Optional
 import uuid
 
+from google.api_core.exceptions import Forbidden
+from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import Unauthorized
 from google.cloud import bigquery
 
 from ._ontology_routing import build_name_to_column
@@ -171,6 +174,17 @@ def _format_error_entry(entry: dict, message: str) -> str:
   return " ".join(
       part for part in (reason[:64], location[:128], message) if part
   )
+
+
+def _is_table_missing(error: NotFound, table_ref: str) -> bool:
+  """Whether *error* names *table_ref* as the missing resource.
+
+  A missing job or project is a ``NotFound`` too, and so is a dataset in
+  another location, where the table can still exist.
+  """
+  project, dataset, table = map(re.escape, table_ref.rsplit(".", 2))
+  name = rf"{project}[:.]{dataset}\.{table}"
+  return bool(re.search(rf"\bTable {name} was not found\b", str(error)))
 
 
 def _format_insert_error(
@@ -639,8 +653,9 @@ class OntologyMaterializer:
         # The client keeps a session whose certificate setup failed, and would
         # send the next request without the certificate.
         session = getattr(client, "_http_internal", None)
-        client._http_internal = None
         if session is not None:
+          with contextlib.suppress(Exception):
+            client._http_internal = None
           with contextlib.suppress(Exception):
             session.close()
         raise
@@ -805,7 +820,12 @@ class OntologyMaterializer:
     Returns:
         ``'deleted'`` on success, ``'skipped'`` if the table does not
         exist, or ``'delete_failed'`` on other errors.
+
+    Raises:
+        Exception: If there is no usable client or BigQuery denies the DELETE.
+            The caller must not go on to insert, or it duplicates the rows.
     """
+    client = self.bq_client
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ArrayQueryParameter("session_ids", "STRING", session_ids),
@@ -813,20 +833,20 @@ class OntologyMaterializer:
     )
     job_config = with_sdk_labels(job_config, feature="ontology-build")
     try:
-      job = self.bq_client.query(
+      job = client.query(
           _DELETE_FOR_SESSIONS.format(table_ref=table_ref),
           job_config=job_config,
       )
       job.result()
       return "deleted"
+    except (Forbidden, Unauthorized):
+      raise
     except Exception as e:
-      err_msg = str(e).lower()
-      if "not found" in err_msg or "does not exist" in err_msg:
+      if isinstance(e, NotFound) and _is_table_missing(e, table_ref):
         logger.debug("Table %s does not exist yet: %s", table_ref, e)
         return "skipped"
-      else:
-        logger.warning("Delete for sessions failed on %s: %s", table_ref, e)
-        return "delete_failed"
+      logger.warning("Delete for sessions failed on %s: %s", table_ref, e)
+      return "delete_failed"
 
   def _batch_load_table(
       self,
@@ -853,7 +873,7 @@ class OntologyMaterializer:
     """
     staging_suffix = uuid.uuid4().hex[:8]
     staging_ref = f"{table_ref}_staging_{staging_suffix}"
-    cleanup_status = "skipped"
+    cleanup_status = "delete_failed"
     insert_status = "insert_failed"
     insert_error = None
     rows_inserted = 0
@@ -915,7 +935,7 @@ class OntologyMaterializer:
 
     except Exception as e:
       logger.warning(
-          "Batch load to staging failed for %s: %s",
+          "Batch load failed for %s: %s",
           table_ref,
           e,
       )
@@ -948,11 +968,12 @@ class OntologyMaterializer:
       return self._batch_load_table(table_ref, rows, session_ids)
 
     # Streaming insert path.
-    cleanup_status = self._delete_for_sessions(table_ref, session_ids)
+    cleanup_status = "delete_failed"
     insert_status = "insert_failed"
     insert_error = None
     rows_inserted = 0
     try:
+      cleanup_status = self._delete_for_sessions(table_ref, session_ids)
       errors = self.bq_client.insert_rows_json(table_ref, rows)
       if errors:
         logger.error("Insert errors for %s: %s", table_ref, errors)
