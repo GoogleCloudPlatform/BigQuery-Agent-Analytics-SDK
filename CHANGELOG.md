@@ -177,6 +177,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`binding-validate` reports a missing table as `missing_table`** — the error
+  text of the BigQuery client contains the request URL, which always has the
+  word `datasets` in it, so every missing table was reported as
+  `missing_dataset`. Only a missing dataset or project gets that code now. A 401
+  or 403 is always `insufficient_permissions`, also when its text says that the
+  table may not exist. `validate_binding_against_bigquery()` and
+  `ontology-build --validate-binding` change the same way, and so does the
+  failure text of `bqaa-materialize-window`.
 - **`AnomalyDetector` counts a streamed model call once in hourly latency** —
   with streaming on, ADK logs one `LLM_RESPONSE` per chunk, each with the
   latency so far, and the hourly averages behind `detect_latency_anomalies()`,
