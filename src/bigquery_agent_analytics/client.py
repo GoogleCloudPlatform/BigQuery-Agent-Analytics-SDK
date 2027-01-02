@@ -3005,7 +3005,11 @@ class Client:
         authoritative ``user_id``, ``root_agent_name``, and
         ``scope_signature`` attribution. These keys are SDK-reserved
         and strict mode preserves them while adding
-        ``parse_error=True``.
+        ``parse_error=True``. On the BigQuery judge paths
+        (``AI.GENERATE`` and ``ML.GENERATE_TEXT``), a session that got
+        no usable score for some criteria lists them in
+        ``SessionScore.details["unscored_criteria"]``; the session
+        fails. The Gemini API fallback doesn't set this key.
 
     Raises:
         ValueError: If *dataset* is neither one BigQuery table name nor
