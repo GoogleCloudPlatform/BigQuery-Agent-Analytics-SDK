@@ -33,7 +33,6 @@ from semantic_ontology_loop.dual_store import DualStore
 from semantic_ontology_loop.dual_store import Publication
 
 ContractError = schema.ContractError
-_PATH_RE = re.compile(r"[a-z0-9-]+/[a-z0-9-]+\.md")
 
 
 class Draft(NamedTuple):
@@ -66,6 +65,8 @@ class StewardQueue:
     exactly what the caller saw.
     """
     context_ref, payload = self._store.current(principal)
+    if not isinstance(query, str):
+      raise ContractError("the query must be text")
     texts = [raw.decode("utf-8") for _, raw in payload.files]
     words = set(re.findall(r"\w{3,}", query.lower()))
     if not words & set(re.findall(r"\w{3,}", " ".join(texts).lower())):
@@ -94,7 +95,11 @@ class StewardQueue:
 
   def ontology_create_page(self, principal: str, path: str, text: str) -> dict:
     """Propose one new or changed file. It is kept as a draft."""
-    draft_id = self.submit(principal, {path: text.encode("utf-8")})
+    try:
+      raw = text.encode("utf-8")
+    except (AttributeError, UnicodeEncodeError):  # not text, or half a pair
+      raw = None
+    draft_id = self.submit(principal, {path: raw})
     return {"draft_id": draft_id, "state": "DRAFT"}
 
   # ------------------------------------------------------------------------
@@ -104,18 +109,15 @@ class StewardQueue:
   def submit(self, principal: str, files: dict[str, bytes]) -> str:
     """Keep ``files`` as one draft and return its ID. Only stewards see it."""
     served = dict(self._store.current(principal).payload.files)
-    files = {path: bytes(raw) for path, raw in files.items()}
     if not files:
       raise ContractError("the draft changes nothing")
-    for path, meta in schema.decode_bundle(files).items():
-      if not _PATH_RE.fullmatch(path):
-        raise ContractError("a draft path must look like <folder>/<name>.md")
+    for meta in schema.decode_bundle(files).values():
       if (meta.get("origin"), meta.get("status")) != ("derived", "draft"):
         raise ContractError("a draft must be marked derived and draft")
     draft = Draft(
         draft_id=f"draft-{len(self._drafts) + 1}",
         state="DRAFT",
-        files=tuple(files.items()),
+        files=tuple((path, bytes(raw)) for path, raw in files.items()),
         base=tuple((path, served.get(path)) for path in files),
     )
     self._drafts[draft.draft_id] = draft
@@ -137,13 +139,19 @@ class StewardQueue:
   # What the steward can call
   # ------------------------------------------------------------------------
 
-  def drafts(self, principal: str) -> tuple[Draft, ...]:
+  def _served(self, principal: str) -> dict[str, bytes]:
+    """The served files, for a steward who may also read them."""
     self._store.require_steward(principal)
+    return dict(self._store.current(principal).payload.files)
+
+  def drafts(self, principal: str) -> tuple[Draft, ...]:
+    """All drafts. They hold served files, so the caller must see those too."""
+    self._served(principal)
     return tuple(self._drafts.values())
 
   def citations(self, principal: str) -> dict[tuple[str, str], int]:
     """Citations per ``(context_ref, path)``. Many don't mean it was right."""
-    self._store.require_steward(principal)
+    self._served(principal)
     return dict(self._citations)
 
   def publish(self, principal: str, draft_id: str) -> Publication:
@@ -151,11 +159,10 @@ class StewardQueue:
 
     If that is refused, the draft stays a ``DRAFT``.
     """
-    self._store.require_steward(principal)
+    served = self._served(principal)
     draft = self._drafts.get(draft_id)
     if draft is None or draft.state != "DRAFT":
       raise ContractError("there is no open draft with this ID")
-    served = dict(self._store.current(principal).payload.files)
     if any(served.get(path) != raw for path, raw in draft.base):
       raise ContractError("a file changed after the draft was made")
     publication = self._store.publish(

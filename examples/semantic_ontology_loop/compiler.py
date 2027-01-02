@@ -94,7 +94,9 @@ def compile_session(
   Raises ``TelemetryRejected`` if the content of any row is not an event the
   gate would have written for this run.
   """
-  if not _SESSION_ID_RE.fullmatch(session_id):
+  if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(
+      session_id
+  ):
     raise schema.ContractError("session_id must be lower case, like week-0")
   traces = [
       t for t in client.list_traces(criteria) if t.session_id == session_id

@@ -102,8 +102,8 @@ query of SDK 0.8.0 with a user, a start time and a limit, and raises
 Every row must hold an event the telemetry gate accepts, or nothing is compiled.
 The result is one file under `derived/` with the number of events per status and
 a hash of the rows. It has its own `bundle_key`. An edit to a row changes its
-`snapshot_id`, in any column the SDK returns. The canonical bundle is not read
-or written.
+`snapshot_id`, in any column the SDK returns except `user_id`, which is left out
+for privacy. The canonical bundle is not read or written.
 
 ### Publishing and serving
 
@@ -134,6 +134,9 @@ queue; the `status: draft` in the files stays as it is. Publishing is refused if
 - the draft names a source that the resolver manifest doesn't list, or would
   change which tables the context is drawn from, or
 - a file changed after the draft was made.
+
+A draft holds a copy of the served file it changes. So a steward needs the same
+rights as any reader to list the drafts, see the citations or publish.
 
 `ontology_submit_feedback` adds one to the citations of an item. The counts
 change neither the order nor a draft. Comparing them with outcomes is left to

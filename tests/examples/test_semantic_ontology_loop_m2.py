@@ -238,6 +238,7 @@ def test_compiling_neither_reads_nor_changes_the_canonical_bundle(
         ("agent", "another_agent"),
         ("session_id", "synthetic-week-9"),
         ("invocation_id", "synthetic-week-0-inv-2"),
+        # Not in the digest. The filter drops the row, and that changes it.
         ("user_id", "synthetic-user-3"),
         ("trace_id", "synthetic-week-0-other-trace"),
         ("span_id", "synthetic-week-0-span-0"),
@@ -322,8 +323,9 @@ def test_compiler_needs_exactly_one_trace(rows):
     _compile(rows, user_id=None)
   with pytest.raises(schema.ContractError, match="0 traces"):
     _compile(rows, session_id="synthetic-week-9")
-  with pytest.raises(schema.ContractError, match="session_id"):
-    _compile(rows, session_id="../policies/week-0")
+  for bad in ("../policies/week-0", "week-0/../../x", "week-0\n", "", None, 5):
+    with pytest.raises(schema.ContractError, match="session_id"):
+      _compile(rows, session_id=bad)
 
 
 # --------------------------------------------------------------------------
@@ -358,8 +360,8 @@ class World:
         dict(self.store._payloads._payloads),
         dict(self.store._publications),
         dict(self.store._refs),
-        self.queue.drafts(STEWARD),
-        self.queue.citations(STEWARD),
+        dict(self.queue._drafts),
+        dict(self.queue._citations),
         list(self.events),
     )
 
@@ -445,12 +447,13 @@ def test_payload_store_refuses_a_second_payload_and_an_unknown_key():
 
 def test_later_edits_by_the_caller_change_nothing():
   files = {path: bytearray(raw) for path, raw in V1_FILES.items()}
-  manifests = schema.load_manifests()
+  manifests = {n: bytearray(raw) for n, raw in schema.load_manifests().items()}
   world = World(files, manifests)
   before = world.state()
   files[POLICY][:] = b"changed"
   del files[METRIC]
-  manifests["resolver-manifest"] = b"{}"
+  manifests["resolver-manifest"][:] = b"{}"
+  manifests["semantic-config"][:] = b"{}"
   aspects = world.store.aspects
   aspects["okf-context-runtime"]["publication_id"] = "sha256:0"
   assert world.state() == before
@@ -473,6 +476,33 @@ def test_catalog_push_moves_okf_only(world):
   _denied("discovery", lambda: world.store.fetch(ANALYST, V2_REF))
 
 
+# What no store or queue takes, whoever brings it.
+BAD_FILES = [
+    ({POLICY: b"no frontmatter"}, "frontmatter"),
+    ({POLICY: V2_FILES[POLICY].decode("utf-8")}, "as bytes"),
+    ({POLICY: 5}, "as bytes"),
+    ({"policy.md": V2_FILES[POLICY]}, "concept path"),
+    ({"index.md": V2_FILES[POLICY]}, "concept path"),
+    ({"../policies/x.md": V2_FILES[POLICY]}, "concept path"),
+    ({"policies/x.md\n": V2_FILES[POLICY]}, "concept path"),
+    ({"policies/x.txt": V2_FILES[POLICY]}, "concept path"),
+    ({"policies/UPPER.md": V2_FILES[POLICY]}, "concept path"),
+    ({5: V2_FILES[POLICY]}, "concept path"),
+]
+
+
+@pytest.mark.parametrize("files, reason", BAD_FILES)
+def test_malformed_bundle_is_refused_by_publish_and_push(world, files, reason):
+  before = world.state()
+  for call in (
+      lambda: world.store.publish(STEWARD, {**V1_FILES, **files}),
+      lambda: world.store.simulate_kcmd_push({**V1_FILES, **files}),
+  ):
+    with pytest.raises(schema.ContractError, match=reason):
+      call()
+  assert world.state() == before
+
+
 def test_empty_manifests_do_not_fall_back_to_the_files(world):
   with pytest.raises(KeyError, match="resolver-manifest"):
     dual_store.DualStore(world.policy, {})
@@ -493,7 +523,6 @@ CRM = LINK + "&d=crm&t=contracts"
     "files, reason",
     [
         ({}, "needs a metric"),
-        ({**V1_FILES, POLICY: b"no frontmatter"}, "frontmatter"),
         ({p: r for p, r in V1_FILES.items() if p != METRIC}, "needs a metric"),
         (_edited(V1_FILES, METRIC, resource=None), "bound to a table"),
         (_edited(V1_FILES, METRIC, resource=CRM), "unresolved"),
@@ -605,6 +634,9 @@ def test_access_6_no_policy_no_access(world, monkeypatch):
     for call in (
         lambda: world.store.current(ANALYST),
         lambda: world.store.fetch(ANALYST, V1_REF),
+        lambda: world.store.fetch(ANALYST, "okf:x#0"),
+        lambda: world.store.fetch(ANALYST, ""),
+        lambda: dual_store.DualStore(world.policy).current(ANALYST),
         lambda: world.queue.ontology_search(ANALYST, "EMEA"),
         lambda: world.queue.ontology_submit_feedback(ANALYST, V1_REF, 1),
         lambda: world.queue.submit(ANALYST, {SNIPPET: V2_FILES[SNIPPET]}),
@@ -745,6 +777,20 @@ def test_snippet_must_restate_a_fact_of_its_page(changes, reason):
   assert world.state() == before
 
 
+@pytest.mark.parametrize(
+    "fact, claim", [(True, 1), (0, False), (1, 1.0), ([True], [1])]
+)
+def test_snippet_must_restate_a_fact_with_its_type(world, fact, claim):
+  page = _edited(V2_FILES, POLICY, fact=fact)
+  before = world.state()
+  with pytest.raises(schema.ContractError, match="conflicts"):
+    world.store.publish(
+        STEWARD, _edited(page, SNIPPET, asserts={"fact": claim})
+    )
+  assert world.state() == before
+  world.store.publish(STEWARD, _edited(page, SNIPPET, asserts={"fact": fact}))
+
+
 def _manifests_with(*links) -> dict[str, bytes]:
   manifests = schema.load_manifests()
   resolver = json.loads(manifests["resolver-manifest"])
@@ -779,6 +825,22 @@ def test_draft_from_a_restricted_table_is_blocked(table, status, reason, field):
   assert world.state() == before
 
 
+@pytest.mark.parametrize(
+    "grants",
+    [
+        {(ANALYST, *PUBLISH): False},
+        [(ANALYST, *PUBLISH)],
+        {(ANALYST, "publish")},
+        {(ANALYST, "publish", 5)},
+        {("", *PUBLISH)},
+        {"abc"},
+    ],
+)
+def test_policy_takes_only_a_set_of_grants(grants):
+  with pytest.raises(schema.ContractError, match="grants"):
+    dual_store.LocalPolicy(grants)
+
+
 def test_every_table_of_the_publication_is_checked():
   files = _edited(V1_FILES, POLICY, resource=CRM)
   world = World(files, _manifests_with((CRM, RESTRICTED, "resolved")))
@@ -803,11 +865,19 @@ def test_dropping_a_restricted_table_is_blocked():
   assert world.state() == before
 
 
-def test_steward_must_be_able_to_read_what_is_published(world):
+@pytest.mark.parametrize(
+    "right, scope", [(READ, "data"), (DISCOVER, "discovery")]
+)
+def test_steward_must_be_able_to_read_what_is_published(world, right, scope):
   draft = world.queue.draft_from_checkout(ANALYST, schema.V2_BUNDLE)
-  world.policy.revoke(STEWARD, *READ)
+  world.queue.ontology_submit_feedback(ANALYST, V1_REF, 1)
+  assert dict(world.queue.drafts(STEWARD)[0].base)[POLICY] == V1_FILES[POLICY]
+  world.policy.revoke(STEWARD, *right)
   before = world.state()
-  _denied("data", lambda: world.queue.publish(STEWARD, draft))
+  _denied(scope, lambda: world.queue.drafts(STEWARD))
+  _denied(scope, lambda: world.queue.citations(STEWARD))
+  _denied(scope, lambda: world.queue.publish(STEWARD, draft))
+  _denied(scope, lambda: world.queue.publish(STEWARD, "draft-99"))
   assert world.state() == before
 
 
@@ -826,11 +896,7 @@ def test_draft_of_an_outdated_file_is_blocked(world):
     "files, reason",
     [
         ({}, "changes nothing"),
-        ({POLICY: b"no frontmatter"}, "frontmatter"),
-        ({"policy.md": V2_FILES[POLICY]}, "draft path"),
-        ({"../policies/x.md": V2_FILES[POLICY]}, "draft path"),
-        ({"policies/x.md\n": V2_FILES[POLICY]}, "draft path"),
-        ({"policies/x.txt": V2_FILES[POLICY]}, "draft path"),
+        *BAD_FILES,
         ({POLICY: _edited(V2_FILES, POLICY, origin=None)[POLICY]}, "derived"),
         ({POLICY: _edited(V2_FILES, POLICY, origin="a")[POLICY]}, "derived"),
         ({POLICY: _edited(V2_FILES, POLICY, status="stable")[POLICY]}, "draft"),
@@ -849,6 +915,39 @@ def test_draft_can_not_be_edited_after_it_was_submitted(world):
   world.queue.publish(STEWARD, draft)
   served = dict(world.store.current(ANALYST).payload.files)
   assert served[POLICY] == V2_FILES[POLICY]
+
+
+@pytest.mark.parametrize("text", [None, 5, b"---", "\ud800"])
+def test_agent_input_that_is_no_text_is_refused(world, text):
+  before = world.state()
+  with pytest.raises(schema.ContractError, match="as bytes"):
+    world.queue.ontology_create_page(ANALYST, POLICY, text)
+  with pytest.raises(schema.ContractError, match="concept path"):
+    world.queue.ontology_create_page(ANALYST, 5, "text")
+  with pytest.raises(schema.ContractError, match="must be text"):
+    world.queue.ontology_search(ANALYST, text and [text])
+  assert world.state() == before
+
+
+def test_checkout_with_links_out_of_it_is_refused(world, tmp_path):
+  outside, checkout = tmp_path / "outside", tmp_path / "checkout"
+  for folder in (outside, checkout / "policies"):
+    folder.mkdir(parents=True)
+  (outside / "secret.md").write_bytes(V2_FILES[POLICY])
+  (checkout / POLICY).write_bytes(V2_FILES[POLICY])
+  (checkout / "linked").symlink_to(outside)  # a linked folder is not read
+  assert schema.read_bundle(checkout) == {POLICY: V2_FILES[POLICY]}
+
+  before = world.state()
+  link = checkout / "policies" / "secret.md"
+  link.symlink_to(outside / "secret.md")
+  with pytest.raises(schema.ContractError, match="regular"):
+    world.queue.draft_from_checkout(ANALYST, checkout)
+  link.unlink()
+  link.mkdir()
+  with pytest.raises(schema.ContractError, match="regular"):
+    world.queue.draft_from_checkout(ANALYST, checkout)
+  assert world.state() == before
 
 
 def test_checkout_without_changes_gives_no_draft(world):
@@ -930,19 +1029,25 @@ def test_search_without_a_match_returns_no_item(world):
 
 # Runs the script as ``python script args`` would, with connections refused.
 _RUN_SCRIPT = """
-import runpy, socket, sys
+import os, runpy, socket, sys
 def refuse(*args, **kwargs):
   sys.exit("the demo opened a connection")
 socket.socket.connect = socket.getaddrinfo = refuse
 sys.argv = sys.argv[1:]
-sys.path[0] = sys.argv[0].rpartition("/")[0]
-runpy.run_path(sys.argv[0], run_name="__main__")
+if sys.path[0] == "":  # not there with PYTHONSAFEPATH
+  del sys.path[0]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+try:
+  runpy.run_path(sys.argv[0], run_name="__main__")
+finally:
+  print(sys.modules["bigquery_agent_analytics"].__file__, file=sys.stderr)
 """
 
 
-def test_cli_stage_m2(tmp_path):
+@pytest.mark.parametrize("safe_path", ["", "1"])
+def test_cli_stage_m2(tmp_path, safe_path):
   env = {k: v for k, v in os.environ.items() if not k.startswith("GOOGLE_")}
-  env["PYTHONPATH"] = str(ROOT / "src")
+  env |= {"PYTHONPATH": str(ROOT / "src"), "PYTHONSAFEPATH": safe_path}
   done = subprocess.run(
       [
           sys.executable,
@@ -962,6 +1067,7 @@ def test_cli_stage_m2(tmp_path):
   assert "SYNTHETIC" in done.stdout
   assert "FAIL" not in done.stdout
   assert done.stdout.count("ok  ") == 9
+  assert str(ROOT / "src" / "bigquery_agent_analytics") in done.stderr
   assert list(tmp_path.iterdir()) == []
 
 

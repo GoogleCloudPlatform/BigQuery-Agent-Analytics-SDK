@@ -583,9 +583,11 @@ def test_ablation_reports_drift(cases, monkeypatch):
 # Runs a script as ``python script args`` would and then fails if it loaded
 # the SDK or a Google client.
 _RUN_SCRIPT = """
-import runpy, sys
+import os, runpy, sys
 sys.argv = sys.argv[1:]
-sys.path[0] = sys.argv[0].rpartition("/")[0]
+if sys.path[0] == "":  # not there with PYTHONSAFEPATH
+  del sys.path[0]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
 try:
   runpy.run_path(sys.argv[0], run_name="__main__")
 except SystemExit as exc:

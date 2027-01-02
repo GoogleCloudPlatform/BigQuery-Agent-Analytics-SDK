@@ -70,6 +70,14 @@ class LocalPolicy:
   """Grants as ``(principal, permission, resource)``."""
 
   def __init__(self, grants: set[tuple[str, str, str]]):
+    # The keys of a dict like {grant: False} would all count as granted.
+    if not isinstance(grants, (set, frozenset)) or not all(
+        isinstance(grant, tuple)
+        and len(grant) == 3
+        and all(isinstance(part, str) and part for part in grant)
+        for grant in grants
+    ):
+      raise ContractError("grants must be a set of tuples of 3 strings")
     self._grants = set(grants)
 
   def allows(self, principal: str, permission: str, resource: str) -> bool:
@@ -102,6 +110,13 @@ def _links(path: str, meta: dict) -> list[Any]:
   return links + [meta["resource"]] if "resource" in meta else links
 
 
+def _same(x: Any, y: Any) -> bool:
+  """Equal as YAML. In Python, True == 1 == 1.0."""
+  return schema.encode_concept({"": x}, "") == schema.encode_concept(
+      {"": y}, ""
+  )
+
+
 def _check_snippets(concepts: dict[str, dict]) -> None:
   """A snippet may restate facts of the page it is about, never change them."""
   for path, meta in concepts.items():
@@ -114,7 +129,7 @@ def _check_snippets(concepts: dict[str, dict]) -> None:
     if not isinstance(facts, dict) or not facts:
       raise ContractError(f"{path} asserts no fact")
     for key, value in facts.items():
-      if key not in page or page[key] != value:
+      if key not in page or not _same(page[key], value):
         raise ContractError(f"{path} conflicts with {about} on {key}")
 
 
@@ -125,9 +140,8 @@ class DualStore:
       self, policy: LocalPolicy, manifests: dict[str, bytes] | None = None
   ):
     self._policy = policy
-    self._manifests = dict(
-        schema.load_manifests() if manifests is None else manifests
-    )
+    given = schema.load_manifests() if manifests is None else manifests
+    self._manifests = {name: bytes(raw) for name, raw in given.items()}
     resolver = json.loads(self._manifests["resolver-manifest"])
     self._tables = {
         link["authored"]: link["canonical"]
@@ -216,8 +230,8 @@ class DualStore:
     nothing.
     """
     self.require_steward(principal)
-    files = {path: bytes(raw) for path, raw in files.items()}
     concepts = schema.decode_bundle(files)
+    files = {path: bytes(raw) for path, raw in files.items()}
     if not {meta["type"] for meta in concepts.values()} <= set(TYPE_ORDER):
       raise ContractError("a concept has a type this demo does not serve")
     if len(files) > MAX_ITEMS:

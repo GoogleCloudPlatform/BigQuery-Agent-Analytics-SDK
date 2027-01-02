@@ -65,6 +65,8 @@ CONSTANTS = {
 # OKF concept codec
 # --------------------------------------------------------------------------
 
+_PATH_RE = re.compile(r"[a-z0-9-]+/[a-z0-9-]+\.md")
+
 
 def encode_concept(meta: dict, body: str) -> bytes:
   """Write one concept file. Every emitter option is fixed here."""
@@ -88,6 +90,8 @@ def decode_concept(raw: bytes) -> tuple[dict, str]:
   keys, other quoting. OKF allows those forms; this example's fixtures don't
   use them.
   """
+  if not isinstance(raw, (bytes, bytearray)):
+    raise ContractError("a concept file must be given as bytes")
   try:
     frontmatter, body = _adapter.split_frontmatter(raw.decode("utf-8"))
     meta = yaml.safe_load(frontmatter)
@@ -101,15 +105,26 @@ def decode_concept(raw: bytes) -> tuple[dict, str]:
 
 
 def read_bundle(directory: Path = V1_BUNDLE) -> dict[str, bytes]:
-  """Bundle-relative path -> file bytes."""
-  return {
-      p.relative_to(directory).as_posix(): p.read_bytes()
-      for p in sorted(directory.rglob("*.md"))
-  }
+  """Bundle-relative path -> file bytes.
+
+  A link could point out of ``directory``, so it is refused. ``rglob`` doesn't
+  go into linked folders.
+  """
+  paths = sorted(directory.rglob("*.md"))
+  if any(p.is_symlink() or not p.is_file() for p in paths):
+    raise ContractError("a bundle may hold only regular .md files")
+  return {p.relative_to(directory).as_posix(): p.read_bytes() for p in paths}
 
 
 def decode_bundle(files: dict[str, bytes]) -> dict[str, dict]:
-  """Bundle-relative path -> frontmatter, for files that round-trip."""
+  """Bundle-relative path -> frontmatter, for files that round-trip.
+
+  Names such as ``index.md`` are refused, because the adapter gives those files
+  no ID of their own.
+  """
+  for path in files:
+    if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
+      raise ContractError("a concept path must look like <folder>/<name>.md")
   return {path: decode_concept(raw)[0] for path, raw in files.items()}
 
 
