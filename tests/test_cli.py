@@ -22,6 +22,8 @@ import re
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import Forbidden
 import pytest
 from typer.testing import CliRunner
 
@@ -3898,6 +3900,108 @@ class TestOntologyBuild:
     )
     assert result.exit_code == 1
     assert "Property Graph creation failed" in result.output
+
+  @pytest.mark.parametrize("graph", ["created", "failed", "skipped"])
+  @pytest.mark.parametrize(
+      "delete_error, insert_errors",
+      [
+          (None, [{"index": 0, "errors": [{"message": "no such field"}]}]),
+          (Forbidden("Access Denied: Table p.d.rejection_reasons"), []),
+      ],
+  )
+  def test_table_not_written_exit_1(self, delete_error, insert_errors, graph):
+    """A table whose rows weren't written fails the build and is named."""
+    reason = str(delete_error) if delete_error else "no such field"
+    result = self._build(
+        graph, {"p.d.rejection_reasons": (delete_error, insert_errors)}
+    )
+
+    assert result.exit_code == 1
+    assert "writing 1 rows to p.d.rejection_reasons failed" in result.stderr
+    assert reason in result.stderr
+    assert "p.d.decision_points" not in result.stderr
+    assert ("Property Graph creation failed" in result.stderr) == (
+        graph == "failed"
+    )
+    assert "were materialized" not in result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed["rows_materialized"] == {"mako_DecisionPoint": 1}
+    assert {
+        ref: status["insert_status"]
+        for ref, status in parsed["table_statuses"].items()
+    } == {
+        "p.d.decision_points": "inserted",
+        "p.d.rejection_reasons": "insert_failed",
+    }
+
+  @pytest.mark.parametrize("graph", ["created", "skipped"])
+  @pytest.mark.parametrize(
+      "delete_error", [None, BadRequest("rows are in the streaming buffer")]
+  )
+  def test_every_table_written_exit_0(self, delete_error, graph):
+    """A failed DELETE alone doesn't fail the build: the rows were written."""
+    result = self._build(graph, {"p.d.rejection_reasons": (delete_error, [])})
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert json.loads(result.stdout)["rows_materialized"] == {
+        "mako_DecisionPoint": 1,
+        "mako_RejectionReason": 1,
+    }
+
+  def _build(self, graph, table_errors):
+    """Run the command with one node in each of two tables.
+
+    ``table_errors`` maps a table to its DELETE error and insert errors.
+    """
+    from bigquery_agent_analytics.extracted_models import ExtractedGraph
+    from bigquery_agent_analytics.extracted_models import ExtractedNode
+
+    def query(sql, **_):
+      job = MagicMock()
+      for table_ref, (delete_error, _) in table_errors.items():
+        if "DELETE" in sql and table_ref in sql:
+          job.result.side_effect = delete_error
+      if "PROPERTY GRAPH" in sql and graph == "failed":
+        job.result.side_effect = BadRequest("graph")
+      return job
+
+    client = MagicMock()
+    client.query.side_effect = query
+    client.insert_rows_json.side_effect = lambda ref, rows: table_errors.get(
+        ref, (None, [])
+    )[1]
+    nodes = [
+        ExtractedNode(node_id=f"sess1:{name}:id=1", entity_name=name)
+        for name in ("mako_DecisionPoint", "mako_RejectionReason")
+    ]
+    package = "bigquery_agent_analytics"
+    with (
+        patch(
+            f"{package}.ontology_graph.OntologyGraphManager.extract_graph",
+            return_value=ExtractedGraph(name="test", nodes=nodes),
+        ),
+        patch(
+            f"{package}.ontology_materializer.make_bq_client",
+            return_value=client,
+        ),
+        patch(
+            f"{package}.ontology_property_graph.make_bq_client",
+            return_value=client,
+        ),
+    ):
+      return runner.invoke(
+          app,
+          [
+              "ontology-build",
+              "--project-id=proj",
+              "--dataset-id=ds",
+              f"--spec-path={self._SPEC_PATH}",
+              "--session-ids=sess1",
+              "--env=p.d",
+          ]
+          + (["--skip-property-graph"] if graph == "skipped" else []),
+      )
 
 
 # ------------------------------------------------------------------ #
