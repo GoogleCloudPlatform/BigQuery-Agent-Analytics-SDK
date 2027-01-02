@@ -25,6 +25,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import json
+import re
 import time
 
 import pytest
@@ -243,6 +244,61 @@ class TestToolProfile:
   def test_rejects_an_invalid_pattern(self):
     with pytest.raises(Exception):
       ToolProfile(tool_error_pattern="(")
+
+  @pytest.mark.parametrize(
+      "name", ["tool_error_pattern", "failed_call_pattern"]
+  )
+  @pytest.mark.parametrize("pattern", [b"ERROR", re.compile(b"ERROR")])
+  def test_rejects_a_bytes_pattern(self, name, pattern):
+    with pytest.raises(TypeError, match=f"{name} must be a str pattern"):
+      ToolProfile(**{name: pattern})
+
+  def test_accepts_a_compiled_str_pattern(self):
+    profile = ToolProfile(tool_error_pattern=re.compile("^error", re.I))
+    session = _Session().start().tool("t", {}, "Error: down").answer("1")
+    assert _ids(_rules(session, profile=profile)) == ["TB-UNRECOVERED"]
+
+  @pytest.mark.parametrize(
+      "name", ["tool_error_pattern", "failed_call_pattern"]
+  )
+  @pytest.mark.parametrize(
+      "pattern, before, after, failed",
+      [
+          (r"\Aexit code 1", "exit code 1\n", "", True),
+          (r"KeyError: \w+\Z", "", "KeyError: x", True),
+          (r"\AKeyError", "", "KeyError: x", False),
+          (r"exit code 1\Z", "exit code 1\n", "", False),
+          (r"(?s)\A\{.*\"error\".*\}\Z", "{", '"error": 1}', True),
+          (r"exit code 1", "exit code 0\n", "done", False),
+      ],
+  )
+  @pytest.mark.parametrize("size", [100, 50_000])
+  def test_patterns_see_both_ends_of_a_result(
+      self, name, pattern, before, after, failed, size
+  ):
+    profile = ToolProfile(compute_tools={"run_code"}, **{name: pattern})
+    result = before + "y" * size + after
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    facts = collect_session_facts(session.rows, profile=profile)
+    assert facts.failed_steps == ((1,) if failed else ())
+
+  def test_patterns_skip_the_middle_of_a_long_result(self):
+    profile = ToolProfile(compute_tools={"t"}, failed_call_pattern="KeyError")
+    session = _Session().start()
+    for size in (3996, 4100):  # 8,000 characters are searched as they are
+      session.tool("t", {}, "y" * size + "KeyError" + "y" * size)
+    # The two ends don't make a match together.
+    session.tool("t", {}, "y" * 3997 + "Key" + "y" * 99 + "Error" + "y" * 3995)
+    facts = collect_session_facts(session.rows, profile=profile)
+    assert facts.failed_steps == (1,)
+
+  def test_a_slow_pattern_ends_on_a_long_line(self):
+    # On all of this line, one search takes minutes.
+    profile = ToolProfile(tool_error_pattern=".*failed")
+    session = _Session().start().tool("t", {}, "y" * 500_000).answer("1")
+    started = time.perf_counter()
+    assert _rules(session, profile=profile) == ()
+    assert time.perf_counter() - started < 10
 
   def test_rejects_an_output_filter_that_is_not_callable(self):
     with pytest.raises(TypeError, match="output_filter"):

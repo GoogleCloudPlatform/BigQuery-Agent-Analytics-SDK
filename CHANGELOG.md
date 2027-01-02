@@ -235,6 +235,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the data file" on nine files gave `TW-THRASH`. Purposes are now compared only
   between calls with the same `ToolProfile.path_arg` value or, when neither
   call has one, the same tool.
+- **`ToolProfile` patterns can no longer hang on a long result (#600)** —
+  `tool_error_pattern` and `failed_call_pattern` were searched in the whole
+  result, where a pattern such as `.*failed` takes minutes on a 500 KB line.
+  They now see only the first and last 4,000 characters of a longer result, so
+  a match in its middle is missed. A bytes pattern raises `TypeError` when the
+  profile is made, not at the first search.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

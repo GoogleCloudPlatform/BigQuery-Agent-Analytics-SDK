@@ -118,6 +118,8 @@ PASTED_MIN_LINE_CHARS = 8
 SEEN_MIN_SIGNIFICANT_DIGITS = 3
 DENSE_SERIES_MIN = 20
 YEAR_RANGE = (1800, 2100)
+# ToolProfile patterns are searched in this much of each end of a result.
+PATTERN_SEARCH_CHARS = 4000
 
 _CALL_LIMIT_RE = re.compile(r"Max number of llm calls|LlmCallsLimitExceeded")
 _CALL_LIMIT_SIZE_RE = re.compile(r"limit of `?(\d+)`? exceeded")
@@ -234,6 +236,9 @@ class ToolProfile:
       means the tool itself failed, like a TOOL_ERROR row.
     failed_call_pattern: regex; a compute result it matches means the
       agent's code ran but failed (for example a nonzero exit code).
+      Both patterns are ``str`` and see only the first and the last
+      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a longer result, on
+      separate lines, so a match in its middle is missed.
     output_filter: maps a compute result to the part the agent's code
       printed (for example dropping an exit-code header or stderr).
   """
@@ -255,8 +260,10 @@ class ToolProfile:
       object.__setattr__(self, name, frozenset(value))
     for name in ("tool_error_pattern", "failed_call_pattern"):
       pattern = getattr(self, name)
-      if pattern is not None:
-        re.compile(pattern)
+      if pattern is not None and not isinstance(
+          re.compile(pattern).pattern, str
+      ):
+        raise TypeError(f"{name} must be a str pattern, not bytes")
     if self.output_filter is not None and not callable(self.output_filter):
       raise TypeError("output_filter must be callable")
 
@@ -1228,18 +1235,33 @@ def _text(value: Any) -> str:
 
 def _tool_failed(step: ToolStep, profile: ToolProfile) -> bool:
   """The tool itself failed (a TOOL_ERROR row, or its error pattern)."""
-  if step.status == "ERROR":
-    return True
-  pattern = profile.tool_error_pattern
-  return pattern is not None and re.search(pattern, step.result) is not None
+  return step.status == "ERROR" or _matches(
+      profile.tool_error_pattern, step.result
+  )
 
 
 def _call_failed(step: ToolStep, profile: ToolProfile) -> bool:
   """A compute call that did not run to completion."""
-  if _tool_failed(step, profile):
-    return True
-  pattern = profile.failed_call_pattern
-  return pattern is not None and re.search(pattern, step.result) is not None
+  return _tool_failed(step, profile) or _matches(
+      profile.failed_call_pattern, step.result
+  )
+
+
+def _matches(pattern: Optional[str], result: str) -> bool:
+  """Whether a ``ToolProfile`` pattern matches ``result``.
+
+  ``re`` has no timeout, and ``.*failed`` takes minutes on one line of 500 KB.
+  So only the ends of a long result are searched, where tools put an exit
+  code or an error. They are searched as one text, so ``\\A`` and ``\\Z`` still
+  mean the ends of the result.
+  """
+  if pattern is None:
+    return False
+  if len(result) > 2 * PATTERN_SEARCH_CHARS:
+    result = "\n".join(
+        (result[:PATTERN_SEARCH_CHARS], result[-PATTERN_SEARCH_CHARS:])
+    )
+  return re.search(pattern, result) is not None
 
 
 def _output(step: ToolStep, profile: ToolProfile) -> str:
