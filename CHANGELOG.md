@@ -212,6 +212,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table may not exist. `validate_binding_against_bigquery()` and
   `ontology-build --validate-binding` change the same way, and so does the
   failure text of `bqaa-materialize-window`.
+- **`FIN-SEEN-NOT-REPORTED` no longer fires on an answer that has the value
+  (#600)** — a session whose tool printed `mean = 812.45` and whose answer was
+  "The mean is 812.45 mm at 3 stations" was labeled as if the agent had never
+  reported the mean. The rule now looks for the reference value anywhere in the
+  final response: a number, a string, or every item of a list.
+  `FIN-IN-ANSWER` still needs the answer to state the value as its result, so
+  such a session may have no `finalization` label.
+- **The rules no longer read a failed tool's diagnostic as its output (#600)** —
+  a request that failed with `HTTP 404` gave `FIN-SEEN-NOT-REPORTED` for the
+  reference `404`. A failed tool's result now counts as output only when its
+  error is logged apart from it and doesn't have the value itself.
+  `ToolStep.result` is empty for a `TOOL_ERROR` row without a result, so read
+  `ToolStep.error_message` in `checks`, and a dossier shows the message once.
+  This changes the `digest` of the dossier of such a session.
+- **`FIN-IN-ANSWER` skips more counts that only look like the answer (#600)** —
+  for the reference `3`, `812.6, computed over 3 files` was already skipped. An
+  article or `all`, `these` or `those` before the count, bold around it, and an
+  `n=` in parentheses after another number are now skipped too, as in
+  `812.6 from the 3 files`, `over **3** files` and `812.6 (sample size n=3)`.
+- **The rules tell better whether a run completed, and what stopped it (#600)** —
+  an invocation that was resumed still counted as completed from its first
+  attempt's `INVOCATION_COMPLETED`, which hid the error that stopped it. Only
+  rows since the last `INVOCATION_STARTING` count now, also for the LLM call
+  limit, whose row is the new `SessionFacts.call_limit_row`. Without an
+  `INVOCATION_COMPLETED` or `INVOCATION_ERROR` row, a sub-agent's
+  `AGENT_COMPLETED` no longer completes the run while the agent above it is
+  still open, except after `transfer_to_agent`. A last tool result that matches
+  `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
+  there, as a `TOOL_ERROR` row does, and a dossier shows that result under
+  Outcome. Rows logged at one time are read in the order an attempt logs them,
+  not by event type: starts, work, errors, ends.
+- **`label_failed_session_rules()` keeps the other labels when one has no
+  `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
+  raised `ValueError`, and every other label was lost. Only that rule or check
+  now gives no label. The error is still raised when no label is left.
+- **Calls with unknown arguments no longer count as exact repeats (#600)** —
+  calls whose arguments were not logged or were `[REDACTED]` all looked the
+  same, so seven different ones could give `TW-THRASH`. A call now counts as an
+  exact repeat only when its `TOOL_STARTING` row shows the tool and every
+  argument. Repeated calls with the same logged arguments, or with
+  `"args": {}`, still count. `IE-PREVIEW-ONLY` needs the name of every tool the
+  session called.
+- **One purpose for several files no longer counts as thrash (#600)** — calls
+  with like purposes counted as near-duplicates whatever they did, so "preview
+  the data file" on nine files gave `TW-THRASH`. Purposes are now compared only
+  between calls with the same `ToolProfile.path_arg` value or, when neither
+  call has one, the same tool.
+- **`ToolProfile` patterns no longer search all of a long result (#600)** —
+  `tool_error_pattern` and `failed_call_pattern` were searched in the whole
+  result, where a pattern such as `.*failed` takes minutes on a 500 KB line.
+  Of more than 9,000 characters they now see the first and the last 4,000, or
+  a few hundred more, so a match in the middle is missed. A bytes pattern
+  raises `TypeError` when the profile is made, not at the first search.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

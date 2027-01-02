@@ -20,10 +20,13 @@ BigQuery.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import json
+import re
 import time
 
 import pytest
@@ -31,6 +34,7 @@ import pytest
 from bigquery_agent_analytics import failure_taxonomy
 from bigquery_agent_analytics import rule_taxonomy
 from bigquery_agent_analytics.rule_taxonomy import _answer_contains_reference
+from bigquery_agent_analytics.rule_taxonomy import _answer_holds
 from bigquery_agent_analytics.rule_taxonomy import _parse_reference
 from bigquery_agent_analytics.rule_taxonomy import _reference_seen_in
 from bigquery_agent_analytics.rule_taxonomy import _reports_value
@@ -228,6 +232,14 @@ class TestRuleFailureLabel:
       _label(rule_id="")
 
 
+def _tie(session, start, end):
+  """Gives these rows one time, in the order the session query has them."""
+  rows = session.rows[start:end]
+  for row in rows:
+    row["timestamp"] = rows[0]["timestamp"]
+  session.rows[start:end] = sorted(rows, key=lambda row: row["event_type"])
+
+
 class TestToolProfile:
 
   def test_tool_names_become_frozensets(self):
@@ -242,6 +254,185 @@ class TestToolProfile:
   def test_rejects_an_invalid_pattern(self):
     with pytest.raises(Exception):
       ToolProfile(tool_error_pattern="(")
+
+  @pytest.mark.parametrize(
+      "name", ["tool_error_pattern", "failed_call_pattern"]
+  )
+  @pytest.mark.parametrize("pattern", [b"ERROR", re.compile(b"ERROR")])
+  def test_rejects_a_bytes_pattern(self, name, pattern):
+    with pytest.raises(TypeError, match=f"{name} must be a str pattern"):
+      ToolProfile(**{name: pattern})
+
+  def test_accepts_a_compiled_str_pattern(self):
+    profile = ToolProfile(tool_error_pattern=re.compile("^error", re.I))
+    session = _Session().start().tool("t", {}, "Error: down").answer("1")
+    assert _ids(_rules(session, profile=profile)) == ["TB-UNRECOVERED"]
+
+  @pytest.mark.parametrize(
+      "name", ["tool_error_pattern", "failed_call_pattern"]
+  )
+  @pytest.mark.parametrize(
+      "pattern, before, after, failed",
+      [
+          (r"\Aexit code 1", "exit code 1\n", "", True),
+          (r"KeyError: \w+\Z", "", "KeyError: x", True),
+          (r"\AKeyError", "", "KeyError: x", False),
+          (r"exit code 1\Z", "exit code 1\n", "", False),
+          (r"(?s)\A\{.*\"error\".*\}\Z", "{", '"error": 1}', True),
+          (r"exit code 1", "exit code 0\n", "done", False),
+      ],
+  )
+  @pytest.mark.parametrize("size", [100, 50_000])
+  def test_patterns_see_both_ends_of_a_result(
+      self, name, pattern, before, after, failed, size
+  ):
+    profile = ToolProfile(compute_tools={"run_code"}, **{name: pattern})
+    result = before + "y" * size + after
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    facts = collect_session_facts(session.rows, profile=profile)
+    assert facts.failed_steps == ((1,) if failed else ())
+
+  def test_patterns_skip_the_middle_of_a_long_result(self):
+    profile = ToolProfile(compute_tools={"t"}, failed_call_pattern="KeyError")
+    session = _Session().start()
+    for size in (4400, 4600):  # up to 9,000 characters are searched as they are
+      session.tool("t", {}, "y" * size + "KeyError" + "y" * size)
+    # The two ends don't make a match together.
+    session.tool("t", {}, "y" * 4497 + "Key" + "y" * 99 + "Error" + "y" * 4495)
+    facts = collect_session_facts(session.rows, profile=profile)
+    assert facts.failed_steps == (1,)
+
+  @pytest.mark.parametrize(
+      "pattern, before, text, after",
+      [
+          (r"(?m)^ERROR:", 5000, "NO_ERROR: 0", 3992),
+          (r"\bfailed\b", 3993, " failed_count", 5000),
+          (r"(?m)failed$", 3994, "failed_ok", 5000),
+          (r"\bfailed\b", 5000, "unfailed ", 3993),
+          (r"failed\Z", 3994, "failed", 9000),
+          # One word of 10,000 characters is cut in two, 4,500 from its ends.
+          (r"(?m)^.*failed$", 4494, "failed_ok", 5500),
+          (r".*failed\b", 4494, "failed_ok", 5500),
+          (r"\bfailed", 5494, "unfailed", 4494),
+          (r"(?m)^ERROR", 5498, "NO_ERROR", 4495),
+          # A word at the cut is kept whole.
+          (r"failed(?!_)", 3994, "failed_count ", 9000),
+          (r"(?<!_)failed", 9000, " un_failed", 3994),
+          (r"(?m)exit \w+$", 3996, "exit code 0 ", 9000),
+          (r"failed(?!_)", 4000, f" {'x' * 493}failed_count", 9000),
+          (r"(?<!_)failed", 9000, f"un_failed{'x' * 493} ", 4000),
+          # The two ends are not on one line.
+          (
+              r"failed.*done",
+              3000,
+              f" failed {'x' * 4000}\n{'x' * 4000} done ",
+              3000,
+          ),
+      ],
+  )
+  def test_patterns_do_not_match_where_a_long_result_is_cut(
+      self, pattern, before, text, after
+  ):
+    result = "x" * before + text + "y" * after
+    assert re.search(pattern, result) is None
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result)
+    assert _rules(session, profile=profile) == ()
+    assert _rules(session.answer("1"), profile=profile) == ()
+
+  @pytest.mark.parametrize(
+      "pattern, result",
+      [
+          # The first part ends after 4,500 characters.
+          (
+              r"exit code:\s*(?!0\b)\S+",
+              f"{'a' * 4489}exit code: 0 {'b' * 9000}",
+          ),
+          (r"exit code:\s*[^0\s]", f"{'a' * 4489}exit code: 0 {'b' * 9000}"),
+          (r'"error":\s*\w+', f"""{'a' * 4491}"error": ""{'b' * 9000}"""),
+          (r"stderr:\n\S+", f"{'a' * 4492}stderr:\n\n{'b' * 9000}"),
+          (r"(?m)^(?!\{).+", '{"ok": true}\n' * 900),
+          (r"\x00", "a b\n" * 4000),
+          (r"[^\x00-\x7f]", "a b\n" * 4000),
+          (r"(?a)\bfailed\b", f"{'x,' * 2247}failed_x,{'y,' * 6000}"),
+          (r"failed(?!_)", f"{'x,' * 2247}failed_x,{'y,' * 6000}"),
+          # What is left out still counts as a distance, and as characters.
+          (
+              r"(?s)ERROR.{0,20}code 1",
+              f"{'x' * 4493} ERROR {'y' * 50_000} code 1 {'z' * 4492}",
+          ),
+          (r"(?s)ERROR[^|]*code 1", f"ERROR{'x' * 9000}|{'x' * 9000}code 1"),
+          # Both ends count when the pattern looks for what is not there.
+          (r"(?s)\A(?!.*exit code: 0)", f"{'a' * 30_000}exit code: 0\n"),
+          (
+              r"(?s)\AERROR.*\bfailed\b",
+              f"ERROR_COUNT{'x' * 20_000}unfailed {'y' * 4493}",
+          ),
+      ],
+  )
+  def test_patterns_do_not_match_what_a_long_result_does_not_have(
+      self, pattern, result
+  ):
+    assert re.search(pattern, result) is None
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result)
+    assert _rules(session, profile=profile) == ()
+    assert _rules(session.answer("1"), profile=profile) == ()
+
+  @pytest.mark.parametrize(
+      "pattern, result",
+      [
+          (
+              r"(?m)foo.*bar$|ERROR",
+              "foo ERROR " + "x" * 3987 + "bar" + "z" * 9000,
+          ),
+          (r"(?m)^failed$", "x\n" * 2000 + "failed\n" + "x\n" * 4000),
+          (r"(?m)^failed$", "x\n" * 4000 + "failed\n" + "x\n" * 1997),
+          (r"(?m)^ERROR.*$", "ERROR " + "x" * 20_000),
+          (r"\bfailed\b", "x" * 3994 + " failed " + "x" * 9000),
+          # One that the cut makes comes before one that is there.
+          (
+              r"(?m)foo.*bar$|ERROR",
+              f"foo ERROR {'x' * 4487}bar{'z' * 5000}\n{'z' * 5000}",
+          ),
+          (r"(?s)Traceback.*KeyError", f"Traceback{'y' * 50_000}KeyError: 1"),
+          (
+              r"(?s)\AERROR[^|]*\|[^|]*code 1\Z",
+              f"ERROR{'x' * 5000}|{'x' * 5000}code 1",
+          ),
+          (r"(?s)\A(?!.*exit code: 0)", f"{'a' * 30_000}exit code: 1\n"),
+      ],
+  )
+  def test_patterns_match_up_to_where_a_long_result_is_cut(
+      self, pattern, result
+  ):
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result).answer("1")
+    assert _ids(_rules(session, profile=profile)) == ["TB-UNRECOVERED"]
+
+  def test_a_pattern_can_span_the_whole_of_a_long_result(self):
+    profile = ToolProfile(tool_error_pattern=r"(?s)\AERROR.*code 1\Z")
+    session = _Session().start()
+    session.tool("t", {}, "ERROR" + "y" * 9000 + "code 1").answer("1")
+    assert _ids(_rules(session, profile=profile)) == ["TB-UNRECOVERED"]
+
+  @pytest.mark.parametrize(
+      "pattern, result",
+      [
+          (".*failed", "y" * 500_000),
+          (
+              "(?m)^.*ERROR.*failed$",
+              "ERROR" * 798 + "xxxxfailed" + "ERROR" * 200_000,
+          ),
+      ],
+  )
+  def test_a_slow_pattern_ends_on_a_long_line(self, pattern, result):
+    # On all of these lines, one search takes minutes.
+    profile = ToolProfile(tool_error_pattern=pattern)
+    session = _Session().start().tool("t", {}, result).answer("1")
+    started = time.perf_counter()
+    assert _rules(session, profile=profile) == ()
+    assert time.perf_counter() - started < 10
 
   def test_rejects_an_output_filter_that_is_not_callable(self):
     with pytest.raises(TypeError, match="output_filter"):
@@ -561,6 +752,32 @@ class TestSessionFacts:
     assert facts.repeats == (2,)
 
   @pytest.mark.parametrize(
+      "content, repeats",
+      [
+          ({"tool": "run_code", "args": {"code": "x"}}, (2, 3)),
+          ({"tool": "run_code", "args": {}}, (2, 3)),
+          ({"tool": "run_code"}, ()),
+          ({"tool": "run_code", "args": None}, ()),
+          ({"tool": "run_code", "args": "[REDACTED]"}, ()),
+          ({"tool": "run_code", "args": {"code": "[REDACTED]"}}, ()),
+          (
+              {"tool": "run_code", "args": {"c": "[REDACTED_SENSITIVE_TEXT]"}},
+              (),
+          ),
+          ({"tool": "run_code", "args": {"c": ["-H x: [REDACTED]"]}}, ()),
+          ({"args": {"code": "x"}}, ()),
+          ({"tool": "[REDACTED]", "args": {"code": "x"}}, ()),
+          (None, ()),
+      ],
+  )
+  def test_repeats_need_the_whole_call(self, content, repeats):
+    session = _Session().start()
+    for _ in range(3):
+      session.add("TOOL_STARTING", content, span_id=f"c{len(session.rows)}")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.repeats == repeats
+
+  @pytest.mark.parametrize(
       "second, duplicate",
       [
           ("Load the rain data file!", True),
@@ -573,16 +790,76 @@ class TestSessionFacts:
     session = _Session().start()
     first = "load the rain data file"
     session.tool("preview", {"path": "a.csv", "purpose": first}, "x")
-    session.tool("preview", {"path": "b.csv", "purpose": second}, "y")
+    args = {"path": "a.csv", "rows": 9, "purpose": second}
+    session.tool("preview", args, "y")
     facts = collect_session_facts(session.rows, profile=_PROFILE)
     assert facts.near_duplicates == ((2,) if duplicate else ())
 
+  @pytest.mark.parametrize(
+      "first, second, duplicate",
+      [
+          (
+              ("preview", {"path": "a.csv"}),
+              ("preview", {"path": "b.csv"}),
+              False,
+          ),
+          (
+              ("preview", {"path": "a.csv"}),
+              ("describe", {"path": "a.csv"}),
+              True,
+          ),
+          (("run_code", {"code": "a"}), ("run_code", {"code": "b"}), True),
+          (("run_code", {"code": "a"}), ("run_sql", {"code": "a"}), False),
+          (("preview", {"path": "a.csv"}), ("run_code", {"code": "a"}), False),
+          (("preview", {"path": "a.csv"}), ("preview", {"rows": 9}), False),
+          (("a.csv", {"q": 1}), ("preview", {"path": "a.csv"}), False),
+          (("preview", {"path": ""}), ("run_sql", {"path": ""}), False),
+          (("preview", {"path": ""}), ("preview", {"path": ""}), True),
+          ((None, {"q": 1}), (None, {"q": 2}), False),
+          (("[REDACTED]", {"q": 1}), ("[REDACTED]", {"q": 2}), False),
+          (
+              ("preview", {"path": "[REDACTED]"}),
+              ("preview", {"path": "[REDACTED]"}),
+              False,
+          ),
+      ],
+  )
+  def test_near_duplicates_need_one_path_or_tool(
+      self, first, second, duplicate
+  ):
+    session = _Session().start()
+    for n, (tool, args) in enumerate((first, second)):
+      args = dict(args, n=n, purpose="preview the data file")
+      session.tool(tool, args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.near_duplicates == ((2,) if duplicate else ())
+    assert (facts.top_duplicate is not None) is duplicate
+
+  def test_redacted_purposes_are_not_near_duplicates(self):
+    session = _Session().start()
+    for n in range(2):
+      args = {"code": str(n), "purpose": "[REDACTED]"}
+      session.tool("run_code", args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert (facts.near_duplicates, facts.top_duplicate) == ((), None)
+
   def test_top_duplicate_counts_identical_purposes(self):
     session = _Session().start()
-    for path in ("a.csv", "b.csv", "c.csv"):
-      session.tool("preview", {"path": path, "purpose": "Load it"}, "x")
+    for n in range(3):
+      args = {"path": "a.csv", "rows": n, "purpose": "Load it"}
+      session.tool("preview", args, "x")
     facts = collect_session_facts(session.rows, profile=_PROFILE)
     assert facts.top_duplicate == ("Load it", 3)
+
+  def test_top_duplicate_keeps_the_wording_of_its_own_path(self):
+    session = _Session().start()
+    for n, (path, purpose) in enumerate(
+        [("a.csv", "LOAD IT"), ("b.csv", "Load it"), ("b.csv", "load it")]
+    ):
+      args = {"path": path, "rows": n, "purpose": purpose}
+      session.tool("preview", args, "x")
+    facts = collect_session_facts(session.rows, profile=_PROFILE)
+    assert facts.top_duplicate == ("Load it", 2)
 
   def test_rows_are_ordered_by_timestamp(self):
     session = _Session().start().answer("42")
@@ -802,6 +1079,35 @@ class TestToolBlockers:
     )
     assert _by_rule(_rules(session))["TB-ABORT"].span_id == "llm-err"
 
+  def test_abort_on_a_result_that_reports_a_tool_failure(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "ERROR: disk full\ntrace")
+    (label,) = _rules(session)
+    assert (label.rule_id, label.span_id) == (
+        "TB-ABORT",
+        _steps(session)[0].span_id,
+    )
+    assert label.evidence == (
+        "TOOL_COMPLETED logged an error that stopped the run after 1 tool"
+        " call(s): ERROR: disk full; the run did not complete"
+    )
+    # Without the pattern, or after a model response, it is no such error.
+    assert label_failed_session_rules(session.rows) == ()
+    assert _rules(session.llm("I will try again")) == ()
+
+  def test_abort_prefers_the_error_after_a_result_that_reports_one(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "ERROR: disk full")
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="429", span_id="llm-err"
+    )
+    assert _by_rule(_rules(session))["TB-ABORT"].span_id == "llm-err"
+
+  def test_code_that_failed_is_not_an_abort(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 1\nKeyError")
+    assert _rules(session) == ()
+
   def test_abort_on_parallel_tool_errors_anchors_to_the_last(self):
     session = _Session().start()
     session.llm("call: run_code | call: run_code")
@@ -951,6 +1257,501 @@ class TestToolBlockers:
     session.add("INVOCATION_STARTING")
     session.answer("1")
     assert collect_session_facts(session.rows).completed
+
+  def test_a_resumed_invocation_is_not_done_until_it_ends_again(self):
+    # The first attempt answered and completed; the resumed one failed.
+    session = _Session().start().tool("preview", {"path": "a"}, "x")
+    session.answer("40 mm").add("INVOCATION_STARTING")
+    assert not collect_session_facts(session.rows).completed
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="400 bad", span_id="late"
+    )
+    for rows in (session.rows, list(reversed(session.rows))):
+      (label,) = label_failed_session_rules(rows)
+      assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+      assert "400 bad" in label.evidence
+
+  def test_a_paused_run_that_goes_silent_after_its_resume(self):
+    session = _Session().start().tool("run_code", {"code": "x"}, "pending")
+    session.add("INVOCATION_COMPLETED")
+    assert _ids(_rules(session)) == ["FIN-NO-ANSWER"]
+    assert _rules(session.add("INVOCATION_STARTING")) == ()
+
+  def test_a_silent_parent_did_not_complete_with_its_sub_agent(self):
+    session = _Session().start()
+    session.add("AGENT_STARTING", agent="helper")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    assert _rules(session) == ()
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+    assert _ids(_rules(session)) == ["FIN-NO-ANSWER"]
+
+  def test_a_silent_parent_in_a_later_turn(self):
+    # Without invocation ids or rows, the whole session is the run.
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    session.add("AGENT_STARTING").add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_sub_agent_without_a_start_row_does_not_complete_its_parent(self):
+    session = _Session().start().add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_outer_agent_completes_for_its_sub_agents(self):
+    # seed_events logs AGENT_COMPLETED only for the outermost agent.
+    session = _Session().start().add("AGENT_STARTING", agent="helper")
+    assert collect_session_facts(session.add("AGENT_COMPLETED").rows).completed
+
+  def test_an_unnamed_parent_did_not_complete_with_its_sub_agent(self):
+    session = _Session().add("AGENT_STARTING", agent=None)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent=None)
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_silent_parent_in_the_turn_after_a_transfer(self):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent="root")
+    session.add("AGENT_STARTING", agent="specialist")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+    session.add("AGENT_STARTING", agent="root")
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    assert _rules(session) == ()
+    session.add("AGENT_COMPLETED", agent="root")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_error_after_the_completion_is_not_undone_by_a_later_row(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    session.add("LLM_ERROR", status="ERROR", error_message="boom")
+    session.add("USER_MESSAGE_RECEIVED", {"text": "hello?"})
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_agent_completion_without_its_start_counts(self):
+    session = _Session().add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_agent_completion_without_a_name_counts(self):
+    session = _Session().start().add("AGENT_COMPLETED", agent=None)
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize(
+      "event_type, content",
+      [
+          ("TOOL_COMPLETED", {"tool": "transfer_to_agent", "result": None}),
+          ("AGENT_TRANSFER", {"to_agent": "specialist"}),
+      ],
+  )
+  def test_a_transfer_hands_the_run_over(self, event_type, content):
+    session = _Session().start().add(event_type, content)
+    session.add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_does_not_hide_how_the_invocation_ended(self):
+    session = _Session().start().add("INVOCATION_ERROR", status="ERROR")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"})
+    session.add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_end_sorted_before_its_start_completes_the_run(self):
+    # Rows logged at one time are fetched in the order of their event type.
+    session = _Session().start().answer("1")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    session.rows.sort(key=lambda row: row["event_type"])
+    assert collect_session_facts(session.rows).completed
+    session.rows = [
+        r for r in session.rows if not r["event_type"].startswith("INVOC")
+    ]
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("event_type", ["INVOCATION_ERROR", "AGENT_ERROR"])
+  def test_an_error_sorted_before_its_start_is_the_abort(self, event_type):
+    session = _Session()
+    session.add(event_type, status="ERROR", error_message="boom", span_id="e")
+    session.add("INVOCATION_STARTING").add("AGENT_STARTING")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    facts = collect_session_facts(session.rows)
+    assert (facts.completed, facts.abort_row) == (False, 0)
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "e")
+
+  @pytest.mark.parametrize("target", ["specialist", None])
+  @pytest.mark.parametrize("event_type", ["AGENT_TRANSFER", "TOOL_COMPLETED"])
+  def test_a_transfer_tied_with_the_start_of_its_agent(
+      self, event_type, target
+  ):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    if event_type == "AGENT_TRANSFER":
+      session.add(event_type, {"to_agent": target}, agent="root")
+    else:
+      args = {"agent_name": target} if target else None
+      session.tool("transfer_to_agent", args, None)
+    session.add("AGENT_STARTING", agent="specialist")
+    n = len(session.rows)
+    session.add("AGENT_COMPLETED", agent="specialist")
+    everything = copy.deepcopy(session)
+    _tie(everything, 0, n + 1)
+    assert collect_session_facts(everything.rows).completed
+    # Only the transfer and the start; a helper must not complete the run.
+    del session.rows[n:]
+    _tie(session, n - 2, n)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_an_attempt_that_starts_when_the_last_one_ends(self):
+    session = _Session().start().answer("1").add("INVOCATION_STARTING")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    assert not collect_session_facts(session.rows).completed
+    session.add(
+        "LLM_ERROR", status="ERROR", error_message="400 bad", span_id="late"
+    )
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_an_attempt_that_starts_when_the_agent_of_the_last_one_ends(self):
+    session = _Session().start().answer("1").add("INVOCATION_STARTING")
+    _tie(session, len(session.rows) - 3, len(session.rows))
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_attempt_that_starts_and_fails_at_one_time(self):
+    session = _Session().start().answer("1").add("INVOCATION_STARTING")
+    session.add("INVOCATION_ERROR", error_message="boom", span_id="late")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("closed", [True, False])
+  def test_an_error_goes_after_the_work_of_the_last_attempt(self, closed):
+    session = _Session().start().llm("text: 'x'")
+    if closed:
+      session.add("AGENT_COMPLETED").add("INVOCATION_COMPLETED")
+    session.add("INVOCATION_STARTING")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    _tie(session, 3, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("failed", [True, False])
+  def test_an_error_goes_after_a_tool_call_that_worked(self, failed):
+    session = _Session().start()
+    session.tool("t", {}, "ERROR: down" if failed else "1")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    session.tool("t", {}, "1")
+    _tie(session, 3, len(session.rows))
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    (label,) = _rules(session, profile=profile)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_a_failed_tool_call_goes_after_one_that_worked(self):
+    session = _Session().start().tool("t", {}, "ERROR: down")
+    failed = session.last_span()
+    _tie(session.tool("t", {}, "1"), 3, len(session.rows))
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    (label,) = _rules(session, profile=profile)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", failed)
+
+  def test_an_attempt_that_fails_when_the_last_one_never_ended(self):
+    session = _Session().start().llm("x").add("INVOCATION_STARTING")
+    session.add("INVOCATION_ERROR", error_message="boom", span_id="late")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("resumed", [True, False])
+  def test_an_attempt_that_fails_as_it_starts_when_none_is_open(self, resumed):
+    session = _Session()
+    if resumed:
+      session.start().answer("1")
+    session.add("INVOCATION_STARTING")
+    session.add("LLM_ERROR", error_message="boom", span_id="late")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    session.add("INVOCATION_ERROR", error_message="boom")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_a_retry_that_fails_at_once_with_the_same_error(self):
+    session = _Session().start()
+    for event_type in ("AGENT_ERROR", "INVOCATION_ERROR"):
+      session.add(event_type, error_message="429")
+    session.add("INVOCATION_STARTING")
+    session.add("AGENT_ERROR", error_message="429", span_id="late")
+    _tie(session, len(session.rows) - 4, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("event_type", ["LLM_ERROR", "AGENT_ERROR"])
+  def test_an_error_is_of_the_attempt_that_logs_no_more(self, event_type):
+    session = _Session().start().call_limit(10)
+    session.rows[-2]["event_type"] = event_type
+    del session.rows[-1]  # no INVOCATION_ERROR
+    _tie(session.add("INVOCATION_STARTING"), 3, len(session.rows))
+    silent = copy.deepcopy(session).add("LLM_REQUEST")
+    facts = collect_session_facts(silent.rows)
+    assert (facts.abort_row, facts.call_limit_row) == (None, None)
+    limited = copy.deepcopy(session).call_limit(30)
+    (label,) = label_failed_session_rules(limited.rows)
+    assert label.rule_id == "TW-CALL-CAP" and "30-call" in label.evidence
+    session.add("LLM_ERROR", error_message="400 bad", span_id="late")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("agent_error", [True, False])
+  def test_a_call_limit_tied_with_an_attempt_that_fails(self, agent_error):
+    session = _Session().start().call_limit(10)
+    if not agent_error:
+      session.rows[-2].update(
+          event_type="LLM_REQUEST", status="OK", error_message=None
+      )
+    session.add("INVOCATION_STARTING")
+    session.add("AGENT_ERROR", error_message="400 bad", span_id="late")
+    _tie(session, 3, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_rows_of_one_time_keep_an_order_that_no_start_changes(self):
+    session = _Session().add("AGENT_STARTING")
+    session.add("LLM_ERROR", error_message="429").add("AGENT_COMPLETED")
+    session.rows[2]["timestamp"] = session.rows[1]["timestamp"]
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_turn_that_starts_when_the_last_one_ends(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    _tie(session.add("AGENT_STARTING"), 1, 3)
+    assert not collect_session_facts(session.rows).completed
+
+  def test_an_attempt_whose_agent_starts_and_ends_at_one_time(self):
+    # The first attempt never ended; its agent is not the one that ends here.
+    session = _Session().start().start().add("AGENT_COMPLETED")
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("end", ["INVOCATION_COMPLETED", "INVOCATION_ERROR"])
+  @pytest.mark.parametrize("agent_ended", [True, False])
+  def test_an_error_of_an_attempt_that_starts_when_the_last_one_ends(
+      self, end, agent_ended
+  ):
+    session = _Session().start()
+    if agent_ended:
+      session.add("AGENT_COMPLETED")
+    message = "first" if end == "INVOCATION_ERROR" else None
+    session.add(end, error_message=message).add("INVOCATION_STARTING")
+    session.add("AGENT_ERROR", error_message="second", span_id="late")
+    _tie(session, len(session.rows) - 3, len(session.rows))
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  def test_an_error_logged_twice_belongs_to_the_attempt_it_ended(self):
+    session = _Session().start().call_limit().add("INVOCATION_STARTING")
+    _tie(session, len(session.rows) - 3, len(session.rows))
+    session.add("LLM_ERROR", error_message="400 bad", span_id="late")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", "late")
+
+  @pytest.mark.parametrize("event_type", ["INVOCATION_ERROR", "AGENT_ERROR"])
+  def test_an_error_goes_after_what_led_to_it(self, event_type):
+    session = _Session().start().llm("x").add(event_type, error_message="429")
+    _tie(session, 3, 5)
+    assert _by_rule(_rules(session))["TB-ABORT"].span_id == "span-5"
+    session = _Session().start().add("LLM_ERROR", error_message="429")
+    session.add(event_type, error_message="429")
+    _tie(session, 3, 5)
+    assert _by_rule(_rules(session))["TB-ABORT"].span_id == "span-4"
+
+  def test_a_sub_agent_that_starts_and_ends_when_its_parent_ends(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_STARTING", agent="a")
+    session.add("AGENT_COMPLETED", agent="a").add("AGENT_COMPLETED")
+    _tie(session, 1, 4)
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_whole_turn_when_the_last_one_ends(self):
+    session = _Session().add("AGENT_STARTING").add("AGENT_COMPLETED")
+    session.add("AGENT_STARTING").add("AGENT_COMPLETED")
+    _tie(session, 1, 4)
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("sender", ["root", "analyst", None])
+  def test_a_turn_after_a_transfer_that_starts_and_ends_at_one_time(
+      self, sender
+  ):
+    # The root agent never completed, but it isn't running.
+    session = _Session().add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent=sender)
+    session.add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_COMPLETED", agent="specialist")
+    session.add("AGENT_STARTING", agent="root")
+    session.add("AGENT_COMPLETED", agent="root")
+    _tie(session, 4, 6)
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("sender", ["root", "other", None])
+  @pytest.mark.parametrize("by_tool", [True, False])
+  def test_a_transfer_without_a_target_tied_with_both_starts(
+      self, by_tool, sender
+  ):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    if by_tool:
+      content = {"tool": "transfer_to_agent", "args": None}
+      session.add("TOOL_COMPLETED", content, agent=sender)
+    else:
+      session.add("AGENT_TRANSFER", {"to_agent": None}, agent=sender)
+    session.add("AGENT_STARTING", agent="specialist")
+    _tie(session, 0, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_tied_with_the_starts_in_any_order(self):
+    session = _Session().add("AGENT_STARTING", agent="specialist")
+    session.add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {}, agent="root")
+    _tie(session, 0, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_call_tied_with_its_end_names_the_agent(self):
+    session = _Session().add("AGENT_STARTING", agent="root").llm("x")
+    args = {"agent_name": "specialist"}
+    session.tool("transfer_to_agent", args, None)
+    _tie(session, len(session.rows) - 2, len(session.rows))
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize(
+      "end, event_type, content",
+      [
+          ("TOOL_COMPLETED", "AGENT_TRANSFER", {}),
+          ("TOOL_ERROR", "AGENT_TRANSFER", {}),
+          (None, "AGENT_TRANSFER", {}),
+          ("TOOL_ERROR", "TOOL_COMPLETED", {"tool": "transfer_to_agent"}),
+      ],
+  )
+  def test_a_transfer_without_a_target_ignores_an_earlier_call(
+      self, end, event_type, content
+  ):
+    session = _Session().add("AGENT_STARTING")
+    call = {"tool": "transfer_to_agent", "args": {"agent_name": "first"}}
+    session.add("TOOL_STARTING", call, span_id="call")
+    if end:  # TOOL_ERROR rows have the arguments too
+      session.add(end, call, span_id="call")
+    session.add(event_type, content).add("AGENT_STARTING", agent="second")
+    session.add("AGENT_COMPLETED", agent="second")
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("ended", [True, False])
+  def test_a_transfer_ignores_a_call_of_an_earlier_turn(self, ended):
+    session = _Session().add("AGENT_STARTING")
+    call = {"tool": "transfer_to_agent", "args": {"agent_name": "first"}}
+    session.add("TOOL_STARTING", call, span_id="call")
+    if ended:
+      session.add("AGENT_COMPLETED")
+    else:
+      session.add("AGENT_STARTING")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"})
+    session.add("AGENT_STARTING", agent="second")
+    session.add("AGENT_COMPLETED", agent="second")
+    assert collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize(
+      "named",
+      [{"args": {"agent_name": "specialist"}}, {"to_agent": "specialist"}],
+  )
+  def test_the_end_of_a_transfer_call_can_name_the_agent(self, named):
+    session = _Session().add("AGENT_STARTING")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent", **named})
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED", agent="specialist")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_transfer_logged_twice_at_one_time_keeps_its_name(self):
+    session = _Session().add("AGENT_STARTING")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"})
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"})
+    _tie(session, 1, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("tied", [2, 3])
+  def test_a_transfer_call_tied_with_the_start_of_its_sender(self, tied):
+    session = _Session().add("AGENT_STARTING")
+    call = {"tool": "transfer_to_agent", "args": {"agent_name": "specialist"}}
+    session.add("TOOL_STARTING", call, span_id="call")
+    session.add("TOOL_COMPLETED", {"tool": "transfer_to_agent"}, span_id="call")
+    _tie(session, 0, tied)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  def test_a_transfer_names_the_agent_that_takes_over(self):
+    session = _Session().add("AGENT_STARTING", agent="root")
+    session.add("AGENT_TRANSFER", {"to_agent": "specialist"}, agent="root")
+    session.add("AGENT_STARTING", agent="specialist")
+    _tie(session, 0, 3)
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+
+  @pytest.mark.parametrize("event_type", ["TOOL_ERROR", "TOOL_COMPLETED"])
+  def test_a_failed_transfer_does_not_hand_the_run_over(self, event_type):
+    session = _Session().add("AGENT_STARTING")
+    args = {"agent_name": "nobody"}
+    session.tool("transfer_to_agent", args, "no such agent", error=True)
+    session.rows[-1]["event_type"] = event_type
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
+    session.add("AGENT_COMPLETED")
+    assert collect_session_facts(session.rows).completed
+
+  def test_a_call_limit_counts_only_for_its_own_attempt(self):
+    session = _Session().start().call_limit(10)
+    session.add("INVOCATION_STARTING")
+    resumed = copy.deepcopy(session)
+    session.add("LLM_ERROR", status="ERROR", error_message="400 bad")
+    (label,) = label_failed_session_rules(session.rows)
+    assert (label.rule_id, label.span_id) == ("TB-ABORT", session.last_span())
+    (label,) = label_failed_session_rules(resumed.call_limit(30).rows)
+    assert label.rule_id == "TW-CALL-CAP" and "30-call" in label.evidence
+
+  def test_an_earlier_error_is_not_the_abort_of_a_resumed_run(self):
+    # Only rows logged at the same time as a start move behind it.
+    session = _Session().add("LLM_ERROR", status="ERROR", error_message="429")
+    session.add("INVOCATION_STARTING")
+    assert collect_session_facts(session.rows).abort_row is None
+
+  def test_an_agent_start_sorted_before_its_invocation_is_the_parent(self):
+    session = _Session().add("AGENT_STARTING").add("INVOCATION_STARTING")
+    for row in session.rows:
+      row["timestamp"] = _T0
+    session.add("AGENT_STARTING", agent="helper")
+    session.add("AGENT_COMPLETED", agent="helper")
+    assert not collect_session_facts(session.rows).completed
 
   def test_without_invocation_rows_an_agent_completion_counts(self):
     session = _Session().start().answer("1")
@@ -1155,6 +1956,136 @@ class TestFinalization:
     labels = _rules(session, reference_answer=812.45)
     assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
 
+  @pytest.mark.parametrize(
+      "answer, reference, printed",
+      [
+          ("The mean is 812.45 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("812.45 mm (2024 data)", 812.45, "mean = 812.45"),
+          ("Mean: 812.45, from 12 files", 812.45, "mean = 812.45"),
+          ("**812.45mm** at 3 stations", 812.45, "mean = 812.45"),
+          ("8.1245e2 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("There are 1,234 rows in 3 files", 1234, "rows: 1234"),
+          ("2002 was the wettest, with 900 mm", 2002, "year: 2002"),
+          ("Boston is the city, population 650000", "Boston", "city: Boston"),
+          ("BOSTON leads, with 3 stations", "Boston", "city: Boston"),
+          ("A is right, B is not", "A", "answer: A"),
+          ("The country is UK, population 67M", "uk", "country: UK"),
+          (
+              "Boston and Chicago, of 9",
+              ["Chicago", "Boston"],
+              "['Boston', 'Chicago']",
+          ),
+      ],
+  )
+  def test_seen_skips_an_answer_that_holds_the_value(
+      self, answer, reference, printed
+  ):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, f"exit code 0\n{printed}")
+    session.answer(answer)
+    assert _rules(session, reference_answer=reference) == ()
+
+  @pytest.mark.parametrize(
+      "answer, reference, printed",
+      [
+          ("The mean is 790.1 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("The mean is 1812.45 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("About 812 mm at 3 stations", 812.45, "mean = 812.45"),
+          ("790.1, see plot_812.45.png", 812.45, "mean = 812.45"),
+          ("2001 was the wettest, with 900 mm", 2002, "year: 2002"),
+          ("Chicago is the city, population 2.7M", "Boston", "city: Boston"),
+          ("It is in the Bostonian area, I think", "Boston", "city: Boston"),
+          ("B, because a larger sample was used", "A", "answer: A"),
+          ("B, because a larger sample was used", '"  A  "', "answer: A"),
+          ("B, because a larger sample was used", "(A)", "answer: (A)"),
+          (
+              "Boston and Denver, of 9",
+              ["Chicago", "Boston"],
+              "['Boston', 'Chicago']",
+          ),
+      ],
+  )
+  def test_seen_keeps_an_answer_without_the_value(
+      self, answer, reference, printed
+  ):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, f"exit code 0\n{printed}")
+    session.answer(answer)
+    labels = _rules(session, reference_answer=reference)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  @pytest.mark.parametrize(
+      "result, fields",
+      [
+          # The ADK plugin logs a failed tool without a result.
+          (None, {"event_type": "TOOL_ERROR", "error_message": "HTTP 404"}),
+          # The bundled tracing writer also keeps the failed response.
+          ({"error": "HTTP 404"}, {"error_message": "HTTP 404"}),
+          ("HTTP 404", {"status": "ERROR"}),
+          ("ERROR: HTTP 404", {}),  # tool_error_pattern
+          ("ERROR: HTTP 404", {"error_message": "tool execution failed"}),
+      ],
+  )
+  def test_seen_ignores_the_diagnostic_of_a_failed_tool(self, result, fields):
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    session.rows[-1].update(fields)
+    session.tool("run_code", {"code": "y"}, "no rows")
+    session.answer("unknown")
+    profile = dataclasses.replace(_PROFILE, output_filter=None)
+    assert _rules(session, reference_answer=404, profile=profile) == ()
+
+  @pytest.mark.parametrize(
+      "message, result, reference",
+      [
+          ("HTTP 2002 connection reset", "code: 2002", 2002),
+          ("Boston lookup timed out", "target: Boston", "Boston"),
+      ],
+  )
+  def test_seen_ignores_a_value_that_the_error_message_has(
+      self, message, result, reference
+  ):
+    session = _Session().start().tool("run_code", {"code": "x"}, result)
+    session.rows[-1].update(event_type="TOOL_ERROR", error_message=message)
+    session.tool("run_code", {"code": "y"}, "no rows").answer("unknown")
+    profile = dataclasses.replace(_PROFILE, output_filter=None)
+    labels = _rules(session, reference_answer=reference, profile=profile)
+    assert labels == ()
+
+  @pytest.mark.parametrize(
+      "answer, reference, holds",
+      [
+          ("It is + here", "+", True),
+          ("It is here", "+", False),
+          ("", "!", False),
+      ],
+  )
+  def test_an_answer_holds_a_reference_without_words(
+      self, answer, reference, holds
+  ):
+    assert _answer_holds(answer, _parse_reference(reference)) is holds
+
+  def test_seen_reads_what_a_failed_tool_printed(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    session.rows[-1]["error_message"] = "sandbox lost after 120 s"
+    session.tool("run_code", {"code": "y"}, "exit code 0\nno rows")
+    session.answer("unknown")
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  def test_seen_reads_what_failed_code_printed(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 1\n812.45\nKeyError")
+    session.answer("unknown")
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+  def test_a_tool_error_without_a_result_has_none(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "HTTP 404", error=True)
+    (step,) = _steps(session)
+    assert (step.result, step.error_message) == ("", "HTTP 404")
+
   def test_seen_needs_a_reference_answer(self):
     session = _Session().start()
     session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
@@ -1318,6 +2249,25 @@ class TestReferenceMatching:
           ("812.6, computed from 3 files", 3, None),
           ("812.6, computed using 3 files", 3, None),
           ("812.6, computed among 3 files", 3, None),
+          ("812.6, computed over the 3 files", 3, None),
+          ("812.6 from the 3 files", 3, None),
+          ("812.6, averaged over a 3 day window", 3, None),
+          ("812.6, based on all the 3 files", 3, None),
+          ("the total is 812.6 computed over **3** files", 3, None),
+          ("812.6, computed over **the 3 files**", 3, None),
+          ("812.6, computed over the **3 files**", 3, None),
+          ("812.6 (n=3)", 3, None),
+          ("812.6 (sample size n=3)", 3, None),
+          ("812.6 (N = **3** stations)", 3, None),
+          ("The answer is 3", 3, "inside prose"),
+          ("n = 3", 3, "inside prose"),
+          ("(n = 3)", 3, "inside prose"),
+          ("There were 12 runs (mean = 3)", 3, "inside prose"),
+          ("Three clusters fit best (n = 3)", 3, "inside prose"),
+          ("The score peaks at 0.71, so n = 3", 3, "inside prose"),
+          ("From the files, the answer is **3** days", 3, "inside prose"),
+          ("Of the 12 files, 3 are empty", 3, "inside prose"),
+          ("812.6, computed over the 312 files", 312, "inside prose"),
           ("812.6, computed over 3.", 3, "inside prose"),
           ("812.6, computed over 312 files", 312, "inside prose"),
           ("812.6, computed over 3.5 files", 3.5, "inside prose"),
@@ -1326,6 +2276,27 @@ class TestReferenceMatching:
   def test_count_in_prose(self, answer, reference, how):
     found = _answer_contains_reference(answer, _parse_reference(reference))
     assert found is None if how is None else how in found
+
+  @pytest.mark.parametrize(
+      "answer",
+      [
+          "812.6, computed from " + "*" * 100_000 + " 3 files",
+          "812.6, from " + "*" * 100_000 + "x 3 files",
+          "812.6 from the " + "* " * 50_000 + "3 files",
+          "812.6 (n = " + "*" * 100_000 + "3)",
+          "812.6 from 3" + "*" * 100_000 + "files",
+          "812.6 from " + " " * 100_000 + "x 3 files",
+      ],
+      ids=["stars", "stars-x", "spaced", "n", "after", "spaces"],
+  )
+  def test_a_long_run_of_emphasis_is_read_quickly(self, answer):
+    # With two open-ended runs of ``*`` in a row, one search took a minute.
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\n812.6")
+    session.answer(answer)
+    started = time.perf_counter()
+    _rules(session, reference_answer=3)
+    assert time.perf_counter() - started < 5
 
   def test_a_huge_reference_does_not_raise(self):
     reference = _parse_reference("1e1000000")
@@ -1477,6 +2448,17 @@ class TestTurnWaste:
       assert not labels[0].primary
       assert primary_label(labels) is None
 
+  @pytest.mark.parametrize("same_file", [False, True])
+  def test_one_purpose_is_thrash_only_on_one_file(self, same_file):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\n1")
+    for n in range(9):
+      args = {"path": "a.csv" if same_file else f"{n}.csv", "rows": n}
+      args["purpose"] = "preview the data file"
+      session.tool("preview", args, "x")
+    labels = _rules(session.answer("1"))
+    assert _ids(labels) == (["TW-THRASH"] if same_file else [])
+
 
 class TestIncompleteEvidence:
 
@@ -1501,6 +2483,18 @@ class TestIncompleteEvidence:
         _steps(session)[0].span_id,
         "gap_after_span",
     )
+
+  @pytest.mark.parametrize(
+      "content", [None, {"args": {}}, {"tool": "[REDACTED]", "args": {}}]
+  )
+  def test_preview_only_needs_the_name_of_every_tool(self, content):
+    # The call may have been the computation.
+    session = _Session().start()
+    session.tool("preview", {"path": "a.csv"}, "x,y\n1,2")
+    session.tool("run_code", {"code": "x"}, "exit code 0\n2")
+    for row in session.rows[-2:]:
+      row["content"] = content and json.dumps(content)
+    assert _rules(session.answer("2")) == ()
 
   def test_preview_only_needs_compute_tools(self):
     session = _Session().start()
@@ -1615,3 +2609,62 @@ class TestChecksAndPrecedence:
     session.rows[-1]["span_id"] = None
     with pytest.raises(ValueError, match="synthetic"):
       _rules(session)
+
+  def test_a_spanless_anchor_drops_only_its_own_label(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    for i in range(6):
+      session.tool("run_code", {"code": f"{i}"}, "exit code 1\nKeyError")
+    session.tool("run_code", {"code": "y"}, "backend down", error=True)
+    session.answer("790.1")
+    assert _ids(_rules(session, reference_answer=812.45)) == [
+        "TB-UNRECOVERED",
+        "FIN-SEEN-NOT-REPORTED",
+        "TW-THRASH",
+    ]
+    last = _steps(session)[-1]
+    session.rows[last.row]["span_id"] = None
+    session.rows[last.end_row]["span_id"] = None
+    assert _ids(_rules(session, reference_answer=812.45)) == [
+        "FIN-SEEN-NOT-REPORTED",
+        "TW-THRASH",
+    ]
+
+  def test_a_spanless_abort_drops_only_its_own_label(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    session.add("LLM_ERROR", status="ERROR", error_message="429")
+    session.rows[-1]["span_id"] = None
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+    def gap(facts):
+      return facts.label("wrong source", "GAP", "x", 0.5)
+
+    # With no label left, the first error is raised.
+    with pytest.raises(ValueError, match="LLM_ERROR row .* synthetic"):
+      _rules(session, checks=[gap])
+
+  def test_a_spanless_check_drops_only_its_own_labels(self):
+    session = _Session().start().tool("preview", {"path": "a"}, "x")
+    session.answer("1").rows[-1]["span_id"] = None
+
+    def gap(facts):  # the last row has no span_id
+      yield facts.label("wrong source", "GAP", "x", 0.5)
+
+    def step(facts):
+      return facts.label("wrong source", "STEP", "x", 0.5, step=facts.steps[0])
+
+    labels = _rules(session, checks=[gap, step])
+    assert _ids(labels) == ["IE-PREVIEW-ONLY", "STEP"]
+    with pytest.raises(ValueError, match="synthetic"):
+      _rules(session, profile=ToolProfile(), checks=[gap])
+
+  def test_an_error_in_a_check_is_not_taken_for_a_missing_anchor(self):
+    session = _Session().start().tool("preview", {"path": "a"}, "x").answer("1")
+
+    def check(facts):
+      raise ValueError("bad manifest")
+
+    with pytest.raises(ValueError, match="bad manifest"):
+      _rules(session, checks=[check])

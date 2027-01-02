@@ -44,7 +44,8 @@ Contracts honored:
 * **Frozen names only.** Every label uses a G1-frozen name
   (``failure_taxonomy``, taxonomy v0.1.0) other than ``unknown``.
 * **No synthetic span identifiers.** Every ``span_id`` is the real native
-  ``span_id`` of an input row. ``target_kind="gap_after_span"`` marks a
+  ``span_id`` of an input row; a rule whose anchor row has none gives no
+  label. ``target_kind="gap_after_span"`` marks a
   failure that is the *absence* of an action after that span (for example
   a value that was printed but never reported); the evidence says which.
 * **No agent-specific names.** Tool names and output formats differ per
@@ -64,7 +65,8 @@ Contracts honored:
   response, whether the run completed, hit the call limit or stopped on
   an error, and its wasted calls come from the last invocation. Its own
   INVOCATION_COMPLETED or INVOCATION_ERROR row says whether it completed,
-  not an AGENT_COMPLETED of a sub-agent or an earlier turn. Whether the
+  not an AGENT_COMPLETED of a sub-agent or an earlier turn, nor the end of
+  an earlier attempt at the same invocation. Whether the
   agent ever called a tool, computed or saw a value is read from the
   whole session.
 * **Offline.** Pure and deterministic: no BigQuery, no LLM, no network.
@@ -74,11 +76,12 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 from datetime import datetime
 import decimal
 from decimal import Decimal
+import itertools
 import json
 import re
 from typing import Any, Optional, Union
@@ -116,6 +119,10 @@ PASTED_MIN_LINE_CHARS = 8
 SEEN_MIN_SIGNIFICANT_DIGITS = 3
 DENSE_SERIES_MIN = 20
 YEAR_RANGE = (1800, 2100)
+# ToolProfile patterns are searched in this much of each end of a result.
+PATTERN_SEARCH_CHARS = 4000
+# A match that starts in there may be this much longer.
+_PATTERN_MARGIN_CHARS = 500
 
 _CALL_LIMIT_RE = re.compile(r"Max number of llm calls|LlmCallsLimitExceeded")
 _CALL_LIMIT_SIZE_RE = re.compile(r"limit of `?(\d+)`? exceeded")
@@ -124,12 +131,18 @@ _NUMBER_RE = re.compile(rf"(?<![\w.]){_NUMBER_PATTERN}(?![\w])")
 _BARE_NUMBER_RE = re.compile(_NUMBER_PATTERN)
 # "3,5": a decimal comma, or two numbers; either way not one value.
 _COMMA_JOINED_RE = re.compile(r"[-+]?\d+(?:,\d+)+")
-# "computed over 3 files": a count of what the answer was computed from.
+# "computed over 3 files", "from all the **3** files": a count of what the
+# answer was computed from.
 _COUNT_BEFORE_RE = re.compile(
-    r"\b(?:over|across|from|using|among|based on)\s+\Z", re.IGNORECASE
+    r"\b(?:over|across|from|using|among|based on)\s+\*{0,3}"
+    r"(?:(?:all|an?|the|these|those)\s+){0,2}\*{0,3}\Z",
+    re.IGNORECASE,
 )
-_WORD_AFTER_RE = re.compile(r"\s+[^\W\d_]")
+_WORD_AFTER_RE = re.compile(r"\*{0,3}\s+[^\W\d_]")
+_SAMPLE_SIZE_RE = re.compile(r"\([^()]*\bn\s*=\s*\*{0,3}\Z", re.IGNORECASE)
 _COMMA_DIGIT_RE = re.compile(r",\d")
+# The gap in "812.45mm", but not in "4.6e-13".
+_UNIT_GAP_RE = re.compile(r"(?<=\d)(?![eE][-+]?\d)(?=[^\W\d_])")
 _LITERAL_RE = re.compile(r"[\[(][^\[\]()]{0,4000}[\])]")
 _WORD_RE = re.compile(r"\w+")
 _IS_TAIL_RE = re.compile(r"\bis\Z")
@@ -139,8 +152,13 @@ _STOPWORD_ANSWERS = frozenset(
     {"yes", "no", "true", "false", "nan", "none", "null"}
 )
 _TOOL_END_EVENTS = ("TOOL_COMPLETED", "TOOL_ERROR")
+_INVOCATION_ENDS = ("INVOCATION_COMPLETED", "INVOCATION_ERROR")
 _TOOL_EVENTS = ("TOOL_STARTING",) + _TOOL_END_EVENTS
 _MISSING_ERROR_TEXT = frozenset({"nat"})
+
+
+class _NoAnchorError(ValueError):
+  """The row a label would be anchored to has no ``span_id``."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,7 +231,8 @@ class ToolProfile:
       return their output (for example ``run_python`` or ``execute_sql``).
     preview_tools: tools that return an excerpt of a data source.
     code_arg: the argument of a compute tool that holds the code.
-    path_arg: the argument of a preview tool that names the source.
+    path_arg: the argument of a preview tool that names the source. Calls
+      on different sources are never near-duplicates.
     purpose_arg: an argument in which the agent states why it makes the
       call, if the agent's tools have one. Excluded when comparing calls
       for exact repeats, and used to find near-duplicate calls.
@@ -221,6 +240,10 @@ class ToolProfile:
       means the tool itself failed, like a TOOL_ERROR row.
     failed_call_pattern: regex; a compute result it matches means the
       agent's code ran but failed (for example a nonzero exit code).
+      Both patterns are ``str`` and see only the first and the last
+      ``PATTERN_SEARCH_CHARS`` (4,000) characters of a long result, or a few
+      hundred more. So a match in its middle is missed, and ``(?!.*done)``
+      does not see a "done" there.
     output_filter: maps a compute result to the part the agent's code
       printed (for example dropping an exit-code header or stderr).
   """
@@ -242,8 +265,10 @@ class ToolProfile:
       object.__setattr__(self, name, frozenset(value))
     for name in ("tool_error_pattern", "failed_call_pattern"):
       pattern = getattr(self, name)
-      if pattern is not None:
-        re.compile(pattern)
+      if pattern is not None and not isinstance(
+          re.compile(pattern).pattern, str
+      ):
+        raise TypeError(f"{name} must be a str pattern, not bytes")
     if self.output_filter is not None and not callable(self.output_filter):
       raise TypeError("output_filter must be callable")
 
@@ -260,7 +285,9 @@ class ToolStep:
   row when there is none), and the end row (None when none was logged).
   ``invocation_id`` is the invocation the call belongs to.
   ``is_truncated`` is True when the producer flagged either row as clipped
-  or redacted.
+  or redacted. ``result`` is the logged result; the diagnostic of a failed
+  call is in ``error_message``, and in ``result`` only if the writer put it
+  there.
   """
 
   index: int
@@ -291,23 +318,29 @@ class SessionFacts:
   whole session is the run. How the run ended is read from the run alone:
 
   * ``final_response`` is ``Trace.final_response`` over the run's rows.
-  * ``completed``: the run's last INVOCATION_COMPLETED/INVOCATION_ERROR
-    row is not an error, or, when it has neither, an AGENT_COMPLETED row
-    and every row from it onward are not errors. An error has ERROR status,
+  * ``completed``: the last INVOCATION_COMPLETED/INVOCATION_ERROR row since
+    the run's last INVOCATION_STARTING is not an error, or, when there is
+    neither, the outermost agent of the last turn has an AGENT_COMPLETED row
+    and every row from it onward is not an error. An error has ERROR status,
     an event type ending in _ERROR or a populated error message.
-  * ``call_limit_hit``: the run did not complete and a run row reports
-    the LLM call limit.
+  * ``call_limit_row``: the first row since the run's last
+    INVOCATION_STARTING that reports the LLM call limit, if the run did not
+    complete; ``call_limit_hit`` says whether there is one.
   * ``abort_row``: the row of the error that stopped a run that neither
     completed nor hit the call limit. That is the first error, outside the
     tool rows, after the run's last model response, successful tool call
-    or INVOCATION_STARTING, else the last tool error there; None when no
-    error follows it.
+    or INVOCATION_STARTING, else the last tool error there (a failed tool
+    row, or a result that matches ``ToolProfile.tool_error_pattern``); None
+    when no error follows it.
   * ``failed_steps``, ``repeats`` and ``near_duplicates`` hold the
     ``ToolStep.index`` of steps in ``run_steps`` (look them up with
     ``step``); ``wasted`` is their union, ``waste_ratio`` its share of
     ``run_steps``, and ``top_duplicate`` the run's most repeated purpose.
+    Purposes are compared between calls with the same
+    ``ToolProfile.path_arg`` value or, when neither has one, the same tool.
     Repeats and near-duplicates compare a call with earlier calls of the
-    run that have a TOOL_STARTING row.
+    run that have a TOOL_STARTING row. A call whose tool or arguments were
+    not logged or were redacted (``[REDACTED]``) is never a repeat.
 
   ``compute_steps`` and the rules that ask whether the agent ever called a
   tool, computed or saw a value read the whole session: a follow-up turn
@@ -321,7 +354,7 @@ class SessionFacts:
   final_response: Optional[str]
   invocation_id: Optional[str]
   completed: bool
-  call_limit_hit: bool
+  call_limit_row: Optional[int]
   abort_row: Optional[int]
   reference_answer: Any
   profile: ToolProfile
@@ -330,6 +363,10 @@ class SessionFacts:
   near_duplicates: tuple[int, ...]
   wasted: tuple[int, ...]
   top_duplicate: Optional[tuple[str, int]]
+
+  @property
+  def call_limit_hit(self) -> bool:
+    return self.call_limit_row is not None
 
   @property
   def waste_ratio(self) -> float:
@@ -389,7 +426,7 @@ class SessionFacts:
       trace_id = _usable_text(last.get("trace_id"))
       target_kind = TARGET_GAP_AFTER_SPAN
     if not span_id:
-      raise ValueError(
+      raise _NoAnchorError(
           f"the anchor row of session {self.session_id!r} has no span_id;"
           " refusing to invent a synthetic span identifier"
       )
@@ -436,11 +473,13 @@ def label_failed_session_rules(
   from ``checks`` follow, in the order given. Use ``primary_label`` to
   pick the session's diagnosis. A label from ``checks`` must be for this
   session and on one of its rows' ``span_id`` (and ``trace_id``, if set).
+  A rule or check whose anchor row has no ``span_id`` gives no label; the
+  others still do.
 
   Raises:
-    ValueError: no rows, rows of several sessions, a label's anchor row
-      has no ``span_id``, or a ``checks`` label is not on a row of this
-      session.
+    ValueError: no rows, rows of several sessions, no label is left because
+      the anchor rows have no ``span_id``, or a ``checks`` label is not on a
+      row of this session.
     TypeError: a ``checks`` callable returned something other than
       ``RuleFailureLabel``.
   """
@@ -448,13 +487,18 @@ def label_failed_session_rules(
       session_events, profile=profile, reference_answer=reference_answer
   )
   labels: list[RuleFailureLabel] = []
+  no_anchor: Optional[_NoAnchorError] = None
   for rule in (
       _rule_tool_blockers,
       _rule_finalization,
       _rule_turn_waste,
       _rule_incomplete_evidence,
   ):
-    label = rule(facts)
+    try:
+      label = rule(facts)
+    except _NoAnchorError as error:
+      no_anchor = no_anchor or error
+      continue
     if label is not None:
       labels.append(label)
   anchors = {
@@ -463,11 +507,16 @@ def label_failed_session_rules(
   }
   span_ids = {span_id for span_id, _ in anchors}
   for check in checks:
-    result = check(facts)
-    if result is None:
+    try:
+      result = check(facts)
+      if result is None:
+        continue
+      if isinstance(result, RuleFailureLabel):
+        result = (result,)
+      result = tuple(result)  # runs a generator
+    except _NoAnchorError as error:
+      no_anchor = no_anchor or error
       continue
-    if isinstance(result, RuleFailureLabel):
-      result = (result,)
     for label in result:
       if not isinstance(label, RuleFailureLabel):
         raise TypeError(
@@ -489,6 +538,8 @@ def label_failed_session_rules(
             f" {facts.session_id!r} has"
         )
       labels.append(label)
+  if no_anchor is not None and not labels:
+    raise no_anchor
   return tuple(labels)
 
 
@@ -526,12 +577,13 @@ def collect_session_facts(
   steps = _pair_tool_calls(spans, times, profile)
 
   invocation_id = _last_invocation(spans, times)
-  run = [
-      span
-      for span in spans
+  run_rows = [
+      i
+      for i, span in enumerate(spans)
       if invocation_id is None
       or _usable_text(span.invocation_id) == invocation_id
   ]
+  run = [spans[i] for i in run_rows]
   run_steps = [
       s
       for s in steps
@@ -544,32 +596,33 @@ def collect_session_facts(
   )
   final = trace.final_response
   final_response = None if final is None else str(final)
-  completed = _run_completed(run)
-  call_limit_hit = not completed and any(
-      _CALL_LIMIT_RE.search(_message(s)) for s in run
-  )
+  # A result that matches tool_error_pattern is an error like a TOOL_ERROR.
+  failed_rows = {s.end_row for s in run_steps if _tool_failed(s, profile)}
+  worked_rows = {s.end_row for s in run_steps} - failed_rows
+  # A resumed invocation starts again at its last INVOCATION_STARTING.
+  attempt: list[int] = []
+  for i in _run_order(run_rows, spans, times, failed_rows):
+    if spans[i].event_type == "INVOCATION_STARTING":
+      attempt = []
+    attempt.append(i)
+  completed = _run_completed([spans[i] for i in attempt])
+  call_limit_row = None
+  if not completed:
+    call_limit_row = next(
+        (i for i in attempt if _CALL_LIMIT_RE.search(_message(spans[i]))), None
+    )
   abort_row = None
-  if not completed and not call_limit_hit:
-    in_run = {id(span) for span in run}
-    run_rows = [i for i, span in enumerate(spans) if id(span) in in_run]
+  if not completed and call_limit_row is None:
     # Only errors after the run's last progress (a model response or a
     # tool call that worked) stopped it; the agent got past earlier ones.
-    progress = [
-        i
-        for i in run_rows
-        if spans[i].event_type == "LLM_RESPONSE" and not _is_error(spans[i])
-    ]
-    progress += [
-        s.end_row
-        for s in run_steps
-        if s.end_row is not None and not _tool_failed(s, profile)
-    ]
-    # A resumed invocation starts again at its last INVOCATION_STARTING.
-    progress += [
-        i for i in run_rows if spans[i].event_type == "INVOCATION_STARTING"
-    ]
-    last_progress = max(progress, default=-1)
-    errors = [i for i in run_rows if i > last_progress and _is_error(spans[i])]
+    errors = []
+    for i in attempt:
+      if i in worked_rows or (
+          spans[i].event_type == "LLM_RESPONSE" and not _is_error(spans[i])
+      ):
+        errors = []
+      elif _is_error(spans[i]) or i in failed_rows:
+        errors.append(i)
     # Within that cluster, a tool error is what the agent was reacting to;
     # the first error outside the tool rows is what stopped it.
     non_tool = [i for i in errors if spans[i].event_type not in _TOOL_EVENTS]
@@ -587,26 +640,38 @@ def collect_session_facts(
   # An end row with no start has no arguments to compare.
   started = [s for s in run_steps if s.row != s.end_row]
   repeats = []
-  seen_calls: set[tuple[Optional[str], str]] = set()
+  seen_calls: set[str] = set()
   for step in started:
-    key = (
-        step.tool,
-        json.dumps(step.args, sort_keys=True, ensure_ascii=False, default=str),
+    key = json.dumps(
+        [step.tool, step.args], sort_keys=True, ensure_ascii=False, default=str
     )
+    # A call whose tool or arguments are unknown can't be known to repeat one.
+    if (
+        step.tool is None
+        or not isinstance(_content(spans[step.row]).get("args"), Mapping)
+        or _withheld(key)
+    ):
+      continue
     if key in seen_calls:
       repeats.append(step.index)
     seen_calls.add(key)
 
   near_duplicates = []
-  earlier: list[tuple[str, set[str]]] = []
-  counts: Counter[str] = Counter()
+  earlier: dict[tuple[str, str], list[tuple[str, set[str]]]] = {}
+  counts: Counter[tuple[tuple[str, str], str]] = Counter()
+  first_purpose: dict[tuple[tuple[str, str], str], str] = {}
   for step in started:
     norm = _norm_words(step.purpose)
-    if not norm:
+    # Like purposes are the same work only on the same path or, for calls
+    # that name none, with the same tool.
+    path = step.args.get(profile.path_arg)
+    target = ("path", _text(path)) if path else ("tool", step.tool)
+    if not norm or _withheld(step.purpose) or _withheld(target[1]):
       continue
     words = set(norm.split())
-    counts[norm] += 1
-    for prev_norm, prev_words in earlier:
+    counts[target, norm] += 1
+    first_purpose.setdefault((target, norm), step.purpose)
+    for prev_norm, prev_words in earlier.get(target, ()):
       if norm == prev_norm or (
           len(words) >= NEAR_DUPLICATE_MIN_WORDS
           and len(prev_words) >= NEAR_DUPLICATE_MIN_WORDS
@@ -614,15 +679,12 @@ def collect_session_facts(
       ):
         near_duplicates.append(step.index)
         break
-    earlier.append((norm, words))
+    earlier.setdefault(target, []).append((norm, words))
   top_duplicate = None
   if counts:
-    norm, count = counts.most_common(1)[0]
+    top, count = counts.most_common(1)[0]
     if count >= 2:
-      original = next(
-          s.purpose for s in started if _norm_words(s.purpose) == norm
-      )
-      top_duplicate = (original, count)
+      top_duplicate = (first_purpose[top], count)
 
   return SessionFacts(
       session_id=session_id,
@@ -632,7 +694,7 @@ def collect_session_facts(
       final_response=final_response,
       invocation_id=invocation_id,
       completed=completed,
-      call_limit_hit=call_limit_hit,
+      call_limit_row=call_limit_row,
       abort_row=abort_row,
       reference_answer=reference_answer,
       profile=profile,
@@ -653,29 +715,192 @@ def _is_error(span: Span) -> bool:
   )
 
 
+def _is_transfer(span: Span) -> bool:
+  return span.event_type == "AGENT_TRANSFER" or (
+      span.event_type == "TOOL_COMPLETED"
+      and _content(span).get("tool") == "transfer_to_agent"
+      and not _is_error(span)
+  )
+
+
+def _transfer_target(content: Mapping[str, Any]) -> Optional[str]:
+  """The agent that an AGENT_TRANSFER or ``transfer_to_agent`` row names."""
+  args = content.get("args")
+  return _usable_text(content.get("to_agent")) or (
+      _usable_text(args.get("agent_name"))
+      if isinstance(args, Mapping)
+      else None
+  )
+
+
+def _run_order(
+    rows: Sequence[int],
+    spans: Sequence[Span],
+    times: Sequence[Optional[datetime]],
+    failed_rows: Collection[Optional[int]],
+) -> list[int]:
+  """``rows`` by time, and rows logged at one time by what they say.
+
+  The session query breaks timestamp ties by ``event_type``, so an end or an
+  error can sort before the start it belongs to. All rows keep their order
+  when one has no timestamp. ``failed_rows`` are the ends of failed tool calls.
+  """
+  if any(times[i] is None for i in rows):
+    return list(rows)
+  order: list[int] = []
+  running: set[Optional[str]] = set()  # agents
+  invocation_open = False
+  for _, group in itertools.groupby(
+      sorted(rows, key=times.__getitem__), key=times.__getitem__
+  ):
+    tied = list(group)
+    if len(tied) > 1:
+      errors = {i for i in tied if _is_error(spans[i]) or i in failed_rows}
+      rank = _tie_ranks(tied, spans, errors, running)
+      if invocation_open and any(
+          spans[i].event_type == "INVOCATION_STARTING" for i in tied
+      ):
+        last = len(order) + len(tied) == len(rows)
+        rank.update(
+            dict.fromkeys(_ends_of_last_attempt(tied, spans, errors, last), 0)
+        )
+      tied.sort(key=rank.__getitem__)
+    order += tied
+    for i in tied:
+      event, agent = spans[i].event_type, _usable_text(spans[i].agent)
+      if event in ("INVOCATION_STARTING",) + _INVOCATION_ENDS:
+        running.clear()
+        invocation_open = event == "INVOCATION_STARTING"
+      elif _is_transfer(spans[i]):
+        running.clear()  # who hands over logs no AGENT_COMPLETED
+      elif event == "AGENT_STARTING":
+        running.add(agent)
+      elif event == "AGENT_COMPLETED":
+        running.discard(agent)
+  return order
+
+
+def _tie_ranks(
+    tied: Sequence[int],
+    spans: Sequence[Span],
+    errors: Collection[int],
+    running: set[Optional[str]],
+) -> dict[int, int]:
+  """Where each row logged at one time goes; rows of one rank keep their order.
+
+  That is as one attempt logs them: starts, a transfer before the agent it
+  starts, work, errors, ends. An agent in ``running`` started earlier, so if
+  one starts here too, the first end is of the earlier turn.
+  """
+  first: dict[tuple[Optional[str], Optional[str]], int] = {}
+  for i in tied:
+    first.setdefault((spans[i].event_type, _usable_text(spans[i].agent)), i)
+  starts = {
+      a: i for (event, a), i in first.items() if event == "AGENT_STARTING"
+  }
+  ends = {a: i for (event, a), i in first.items() if event == "AGENT_COMPLETED"}
+  transfer = next((i for i in tied if _is_transfer(spans[i])), None)
+
+  rank = dict.fromkeys(tied, 7)
+  for i in tied:
+    event = spans[i].event_type
+    if event == "INVOCATION_STARTING":
+      rank[i] = 1
+    elif event == "AGENT_STARTING":
+      rank[i] = 2 if transfer is None else 6
+    elif event == "TOOL_STARTING":  # it names the agent of a transfer
+      rank[i] = 3
+    elif _is_transfer(spans[i]):  # two rows can log it, one without a name
+      rank[i] = 5 if _transfer_target(_content(spans[i])) else 4
+    elif event in _INVOCATION_ENDS:
+      rank[i] = 10
+    elif event == "AGENT_ERROR":  # after what led to it
+      rank[i] = 9
+    elif i in errors or event == "AGENT_COMPLETED":
+      rank[i] = 8
+  if transfer is not None and starts:
+    # The agent that hands over starts before, the others after the transfer.
+    sender = _usable_text(spans[transfer].agent)
+    if sender in starts:
+      rank[starts[sender]] = 2
+    elif not running:
+      rank[next(iter(starts.values()))] = 2
+  if starts or any(spans[i].event_type == "INVOCATION_STARTING" for i in tied):
+    for agent in running & ends.keys():
+      rank[ends[agent]] = 0
+  return rank
+
+
+def _ends_of_last_attempt(
+    tied: Sequence[int],
+    spans: Sequence[Span],
+    errors: Collection[int],
+    last: bool,
+) -> list[int]:
+  """The errors and ends of an attempt that is resumed at the same time.
+
+  The rows don't say whose they are. What comes later does: an attempt that
+  logs more was not stopped here. When these are the run's ``last`` rows, an
+  error stopped the new attempt, so that no error is lost.
+  """
+  end = next((i for i in tied if spans[i].event_type in _INVOCATION_ENDS), None)
+  if end is not None and end not in errors:
+    return [end]
+  if not last:
+    return [i for i in tied if i in errors]
+  if end is None:
+    return []
+  # The agent's error is the invocation's error, logged twice.
+  ended: dict[tuple[Optional[str], Optional[str]], int] = {}
+  for i in tied:
+    if i in errors and _message(spans[i]) == _message(spans[end]):
+      ended.setdefault((spans[i].event_type, _usable_text(spans[i].agent)), i)
+  return list(ended.values()) if len(ended) < len(errors) else []
+
+
 def _run_completed(run: Sequence[Span]) -> bool:
   """Whether the run finished on its own, not on an error.
 
-  The run's last INVOCATION_COMPLETED or INVOCATION_ERROR decides, including
-  whether that terminal row is itself an error. An invocation that was
-  resumed after an error and then completed counts as completed. Without
-  either row (some writers log no invocation events), an AGENT_COMPLETED
-  counts only when it and every following row are not errors. Which agent
-  completed does not matter: after ``transfer_to_agent`` only the agent that
-  took over logs AGENT_COMPLETED.
+  ``run`` starts at the run's last INVOCATION_STARTING: an invocation that was
+  resumed is not done until it ends again. The last INVOCATION_COMPLETED or
+  INVOCATION_ERROR decides, including whether that terminal row is itself an
+  error. Without either row (some writers log no invocation events), an
+  AGENT_COMPLETED counts only when it and every following row are not errors,
+  and only from the turn's outer agent, the first to start: the others are its
+  sub-agents. After ``transfer_to_agent`` only the agent that took over logs
+  AGENT_COMPLETED, so from there that one counts.
   """
-  ends = [
-      s
-      for s in run
-      if s.event_type in ("INVOCATION_COMPLETED", "INVOCATION_ERROR")
-  ]
+  ends = [s for s in run if s.event_type in _INVOCATION_ENDS]
   if ends:
     return not _is_error(ends[-1])
-  last = max(
-      (i for i, s in enumerate(run) if s.event_type == "AGENT_COMPLETED"),
-      default=None,
-  )
-  return last is not None and not any(_is_error(s) for s in run[last:])
+  completed = False
+  outer: Optional[str] = None  # also None when its row has no name
+  outer_open = False  # it started and did not complete yet
+  below: set[Optional[str]] = set()  # the agents that started under it
+  target: Optional[str] = None  # of a transfer_to_agent call that is running
+  for span in run:
+    agent = _usable_text(span.agent)
+    content = _content(span)
+    transfer_call = content.get("tool") == "transfer_to_agent"
+    named = _transfer_target(content)
+    if _is_transfer(span):
+      # Without a target, the first agent to start from here takes over.
+      outer = named or (target if transfer_call else None)
+      completed, outer_open, below = False, outer is not None, set()
+    if transfer_call:
+      target = named if span.event_type == "TOOL_STARTING" else None
+    elif span.event_type == "AGENT_STARTING":
+      if outer_open and agent != outer:
+        below.add(agent)
+      else:  # the first agent, or the one that opens a later turn
+        completed, outer, outer_open, below = False, agent, True, set()
+        target = None
+    elif span.event_type == "AGENT_COMPLETED" and agent not in below:
+      if outer is None or agent is None or agent == outer:
+        completed, outer_open, target = True, False, None
+    if _is_error(span):
+      completed = False
+  return completed
 
 
 # ---------------------------------------------------------------------------
@@ -708,10 +933,15 @@ def _rule_tool_blockers(facts: SessionFacts) -> Optional[RuleFailureLabel]:
     row = facts.spans[facts.abort_row]
     abort = facts.abort_row
     before = sum(1 for s in run_steps if s.row < abort or s.end_row == abort)
-    summary = _summarize_error(row.error_message) or "no error message logged"
+    result = next((s.result for s in run_steps if s.end_row == abort), None)
+    summary = (
+        _summarize_error(row.error_message)
+        or _summarize_error(result)
+        or "no error message logged"
+    )
     span_id = _usable_text(row.span_id)
     if not span_id:
-      raise ValueError(
+      raise _NoAnchorError(
           f"the {row.event_type} row of session {facts.session_id!r} has no"
           " span_id; refusing to invent a synthetic span identifier"
       )
@@ -781,9 +1011,9 @@ def _rule_finalization(facts: SessionFacts) -> Optional[RuleFailureLabel]:
           step=last,
           target_kind=TARGET_GAP_AFTER_SPAN,
       )
-  if reference is not None:
+  if reference is not None and not _answer_holds(answer or "", reference):
     for step in facts.compute_steps:
-      if _reference_seen_in(_output(step, facts.profile), reference):
+      if _printed(step, facts.profile, reference):
         outcome = (
             "the run ended without a final response"
             if answer is None
@@ -827,15 +1057,7 @@ def _waste_summary(facts: SessionFacts) -> str:
 def _rule_turn_waste(facts: SessionFacts) -> Optional[RuleFailureLabel]:
   steps = facts.run_steps
   if facts.call_limit_hit:
-    message = next(
-        (
-            _message(s)
-            for s in facts.spans
-            if facts.in_run(_usable_text(s.invocation_id))
-            and _CALL_LIMIT_RE.search(_message(s))
-        ),
-        "",
-    )
+    message = _message(facts.spans[facts.call_limit_row])
     size = _CALL_LIMIT_SIZE_RE.search(message)
     cap = f"{size.group(1)}-call" if size else "LLM call"
     confidence = 0.85 if facts.waste_ratio >= CALL_CAP_WASTE_RATIO else 0.65
@@ -877,6 +1099,8 @@ def _rule_incomplete_evidence(
     return None
   compute = facts.compute_steps
   if not compute:
+    if any(_withheld(s.tool) for s in facts.steps):
+      return None  # it may have been a computation
     return facts.label(
         INCOMPLETE_EVIDENCE,
         "IE-PREVIEW-ONLY",
@@ -941,6 +1165,11 @@ def _rule_incomplete_evidence(
 
 def _content(span: Span) -> Mapping[str, Any]:
   return span.content if isinstance(span.content, Mapping) else {}
+
+
+def _withheld(text: Optional[str]) -> bool:
+  """Whether ``text`` was not logged, or has a part the writer redacted."""
+  return text is None or "[REDACTED" in text
 
 
 def _not_after(start: Optional[datetime], end: Optional[datetime]) -> bool:
@@ -1068,11 +1297,8 @@ def _pair_tool_calls(
     else:
       call = calls[start]
       paired.add(start)
-    result = content.get("result")
-    if result is None and span.event_type == "TOOL_ERROR":
-      result = _error_text(span.error_message)
     call["tool"] = call["tool"] or tool
-    call["result"] = _text(result)
+    call["result"] = _text(content.get("result"))
     call["status"] = "ERROR" if _is_error(span) else "OK"
     call["error_message"] = _error_text(span.error_message)
     call["span_id"] = call["span_id"] or span_id
@@ -1128,24 +1354,78 @@ def _text(value: Any) -> str:
 
 def _tool_failed(step: ToolStep, profile: ToolProfile) -> bool:
   """The tool itself failed (a TOOL_ERROR row, or its error pattern)."""
-  if step.status == "ERROR":
-    return True
-  pattern = profile.tool_error_pattern
-  return pattern is not None and re.search(pattern, step.result) is not None
+  return step.status == "ERROR" or _matches(
+      profile.tool_error_pattern, step.result
+  )
 
 
 def _call_failed(step: ToolStep, profile: ToolProfile) -> bool:
   """A compute call that did not run to completion."""
-  if _tool_failed(step, profile):
+  return _tool_failed(step, profile) or _matches(
+      profile.failed_call_pattern, step.result
+  )
+
+
+def _matches(pattern: Optional[str], result: str) -> bool:
+  """Whether a ``ToolProfile`` pattern matches ``result``.
+
+  ``re`` has no timeout, and ``.*failed`` takes minutes on one line of 500 KB.
+  So only the ends of a long result are searched, where tools put an exit
+  code or an error.
+  """
+  if pattern is None:
+    return False
+  regex = re.compile(pattern)
+  size = PATTERN_SEARCH_CHARS + _PATTERN_MARGIN_CHARS
+  if len(result) <= 2 * size:
+    return regex.search(result) is not None
+  if regex.search(result, len(result) - size):
     return True
-  pattern = profile.failed_call_pattern
-  return pattern is not None and re.search(pattern, step.result) is not None
+  # A match that starts in the first part can need the last one, as
+  # ``(?s)\AERROR.*code 1`` does. One that the cut itself makes, as in a
+  # word cut in two, is gone when the cut is elsewhere.
+  text, check = _without_middle(result, size), _without_middle(result, 2 * size)
+  match = regex.search(text)
+  while match and match.start() < size:
+    if regex.match(check, match.start()):
+      return True
+    match = regex.search(text, match.start() + 1)
+  return False
+
+
+def _without_middle(text: str, size: int) -> str:
+  """The first and last ``size`` characters of ``text``.
+
+  Each character of what is between them is there once, so that ``.*`` or
+  ``[^,]*`` matches across it only if it does so in ``text``.
+  """
+  if len(text) <= 2 * size:
+    return text
+  return text[:size] + "".join(sorted(set(text[size:-size]))) + text[-size:]
 
 
 def _output(step: ToolStep, profile: ToolProfile) -> str:
   if profile.output_filter is None:
     return step.result
   return profile.output_filter(step.result)
+
+
+def _printed(
+    step: ToolStep, profile: ToolProfile, reference: _Reference
+) -> bool:
+  """Did the call print the reference value?
+
+  The diagnostic of a failed tool is not printed output, and some writers
+  log it as the result too. So a failed tool's result counts only when its
+  error is logged apart and does not have the value itself.
+  """
+  if _matches(profile.tool_error_pattern, step.result):
+    return False
+  if step.status == "ERROR" and (
+      step.error_message is None or _answer_holds(step.error_message, reference)
+  ):
+    return False
+  return _reference_seen_in(_output(step, profile), reference)
 
 
 def _summarize_error(text: Optional[str]) -> Optional[str]:
@@ -1408,23 +1688,50 @@ def _answer_contains_reference(
   return None
 
 
+def _answer_holds(answer: str, reference: _Reference) -> bool:
+  """Is the reference value anywhere in ``answer``?
+
+  Wider than ``_answer_contains_reference``, which reads where an answer
+  states its result: "The mean is 812.45 mm at 3 stations" holds 812.45. A
+  list is held when each of its items is.
+  """
+  if reference.kind == "list":
+    items = [_parse_reference(item) for item in reference.value]
+    return all(_answer_holds(answer, item) for item in items if item)
+  if reference.kind == "number":
+    return any(
+        _close_at(value, reference.value, reference.decimals)
+        for value, _ in _numbers_in(_UNIT_GAP_RE.sub(" ", answer))
+    )
+  value = " ".join(_WORD_RE.findall(reference.value))
+  if not value:  # only punctuation, such as "+"
+    return bool(reference.value.strip()) and reference.value.strip() in answer
+  # The choice "(A)" and the country "US" are common words in lower case.
+  short = len(value) <= 2 and value != value.lower()
+  words = _WORD_RE.findall if short else _tokens
+  value = " ".join(words(reference.value))
+  return f" {value} " in f" {' '.join(words(answer))} "
+
+
 def _is_count_in_prose(answer: str, reference: _Reference) -> bool:
   """Is the answer's last number a small count of what it was computed from?
 
-  As in "812.6, computed over 3 files" for the reference 3: a small whole
-  number after "over", "across", "from", "using", "among" or "based on"
-  and before a word.
+  As in "812.6, computed over the 3 files" or "812.6 (n=3)" for the reference
+  3: a small whole number between "over", "across", "from", "using", "among"
+  or "based on" and a word, or an "n=" in parentheses after another number.
   """
   if reference.decimals or reference.value.copy_abs() >= 10 ** (
       SEEN_MIN_SIGNIFICANT_DIGITS - 1
   ):
     return False
-  last = None
-  for last in _NUMBER_RE.finditer(answer):
-    pass
+  numbers = list(_NUMBER_RE.finditer(answer))
+  if not numbers:
+    return False
+  last = numbers[-1]
+  if len(numbers) > 1 and _SAMPLE_SIZE_RE.search(answer, 0, last.start()):
+    return True
   return (
-      last is not None
-      and _COUNT_BEFORE_RE.search(answer, 0, last.start()) is not None
+      _COUNT_BEFORE_RE.search(answer, 0, last.start()) is not None
       and _WORD_AFTER_RE.match(answer, last.end()) is not None
   )
 

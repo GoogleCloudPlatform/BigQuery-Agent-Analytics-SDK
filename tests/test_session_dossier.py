@@ -267,6 +267,17 @@ class TestOutcome:
     outcome = d.text[slice(*d.sections["outcome"])]
     assert "Max number of llm calls limit of `30` exceeded" in outcome
 
+  def test_call_limit_of_the_last_attempt(self):
+    message = "Max number of llm calls limit of `{}` exceeded"
+    session = Session().start()
+    session.add("INVOCATION_ERROR", error_message=message.format(10))
+    session.add("INVOCATION_STARTING")
+    session.add("INVOCATION_ERROR", error_message=message.format(30))
+    d = dossier_from_events(session.rows)
+    outcome = d.text[slice(*d.sections["outcome"])]
+    assert message.format(30) in outcome
+    assert message.format(10) not in outcome
+
   def test_abort_shows_error_message(self):
     session = Session().start().tool("t", {}, "r")
     session.add(
@@ -276,6 +287,16 @@ class TestOutcome:
     assert "The run stopped on an error (AGENT_ERROR):" in d.text
     outcome = d.text[slice(*d.sections["outcome"])]
     assert "429 RESOURCE_EXHAUSTED" in outcome
+
+  def test_abort_on_a_matched_result_shows_the_result(self):
+    # The tool reported its failure in the result, without an error message.
+    session = Session().start().tool("t", {}, "ERROR: disk full")
+    profile = ToolProfile(tool_error_pattern="^ERROR")
+    d = dossier_from_events(session.rows, profile=profile)
+    outcome = d.text[slice(*d.sections["outcome"])]
+    assert "The run stopped on an error (TOOL_COMPLETED):" in outcome
+    assert "ERROR: disk full" in outcome
+    assert "(no message)" not in outcome
 
   def test_earlier_invocation_marked(self):
     session = Session()
@@ -680,7 +701,8 @@ class TestIssue609:
         "AGENT_ERROR", status="ERROR", error_message="quota...[TRUNCATED]"
     )
     d = dossier_from_events(session.rows)
-    assert d.text.count("...[TRUNCATED]") == 5
+    # A failed tool's message is shown once, as its error message.
+    assert d.text.count("...[TRUNCATED]") == 4
     quoted = _quoted(d)
     assert "exit code 0\n12.5" in quoted
     assert "boom" in quoted and "quota" in quoted
