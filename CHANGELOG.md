@@ -146,6 +146,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raised before any table is written. Before, only the first request failed
   and the rest were sent without the certificate.
 
+- **`Client.insights` waits less for the Gemini API** — the seven analysis
+  prompts ran one after another, and so did the per-session calls when
+  BigQuery can't extract the facets. They now run up to five at a time, like
+  the other Gemini API fallbacks. The prompts, the report and its order are
+  the same.
+
 - **Vector-search numeric arguments are validated strictly (#898)** —
   `search(since_days=0)`, which previously omitted the recency filter, now
   raises `ValueError`, as do float or string values for `top_k` and

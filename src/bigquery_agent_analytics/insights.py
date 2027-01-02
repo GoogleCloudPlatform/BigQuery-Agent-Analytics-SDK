@@ -37,7 +37,9 @@ Example usage::
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
 from datetime import timezone
 import logging
@@ -59,6 +61,10 @@ logger = logging.getLogger("bigquery_agent_analytics." + __name__)
 # executive summary). Gemini 3.x thinking tokens count against it, so the
 # calls also ask for a low thinking level.
 _API_MAX_OUTPUT_TOKENS = 2048
+
+# Direct Gemini API calls in flight at once. The categorical evaluator's
+# API fallback and the LLM judge's default to 5 too.
+_API_CONCURRENCY = 5
 
 
 # ------------------------------------------------------------------ #
@@ -1071,6 +1077,22 @@ def build_analysis_context(
   }
 
 
+async def _map_api_calls(
+    call: Callable[[Any], Awaitable[Any]], items: Iterable[Any]
+) -> list[Any]:
+  """Awaits *call* on each item, at most ``_API_CONCURRENCY`` at a time.
+
+  Results are in the order of *items*.
+  """
+  semaphore = asyncio.Semaphore(_API_CONCURRENCY)
+
+  async def run(item: Any) -> Any:
+    async with semaphore:
+      return await call(item)
+
+  return await asyncio.gather(*(run(item) for item in items))
+
+
 async def extract_facets_via_api(
     transcripts: dict[str, str],
     model: str = DEFAULT_ENDPOINT,
@@ -1086,7 +1108,6 @@ async def extract_facets_via_api(
       List of SessionFacet objects.
   """
   prompt_template = build_facet_prompt()
-  facets = []
 
   try:
     from google import genai
@@ -1094,8 +1115,8 @@ async def extract_facets_via_api(
 
     client = genai.Client()
 
-    for sid, transcript in transcripts.items():
-      text = transcript
+    async def extract_one(item: tuple[str, str]) -> SessionFacet:
+      sid, text = item
       if len(text) > 25000:
         text = text[:25000] + "\n... [truncated]"
 
@@ -1114,19 +1135,17 @@ async def extract_facets_via_api(
             logger,
         )
         if reply is None:
-          facets.append(SessionFacet(session_id=sid))
-          continue
-        facets.append(parse_facet_response(sid, reply))
+          return SessionFacet(session_id=sid)
+        return parse_facet_response(sid, reply)
       except Exception as e:
         logger.warning("Facet extraction failed for %s: %s", sid, e)
-        facets.append(SessionFacet(session_id=sid))
+        return SessionFacet(session_id=sid)
+
+    return await _map_api_calls(extract_one, transcripts.items())
 
   except ImportError:
     logger.warning("google-genai not installed, returning empty facets.")
-    for sid in transcripts:
-      facets.append(SessionFacet(session_id=sid))
-
-  return facets
+    return [SessionFacet(session_id=sid) for sid in transcripts]
 
 
 async def run_analysis_prompt(
