@@ -1847,3 +1847,62 @@ class TestChecksAndPrecedence:
     session.rows[-1]["span_id"] = None
     with pytest.raises(ValueError, match="synthetic"):
       _rules(session)
+
+  def test_a_spanless_anchor_drops_only_its_own_label(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    for i in range(6):
+      session.tool("run_code", {"code": f"{i}"}, "exit code 1\nKeyError")
+    session.tool("run_code", {"code": "y"}, "backend down", error=True)
+    session.answer("790.1")
+    assert _ids(_rules(session, reference_answer=812.45)) == [
+        "TB-UNRECOVERED",
+        "FIN-SEEN-NOT-REPORTED",
+        "TW-THRASH",
+    ]
+    last = _steps(session)[-1]
+    session.rows[last.row]["span_id"] = None
+    session.rows[last.end_row]["span_id"] = None
+    assert _ids(_rules(session, reference_answer=812.45)) == [
+        "FIN-SEEN-NOT-REPORTED",
+        "TW-THRASH",
+    ]
+
+  def test_a_spanless_abort_drops_only_its_own_label(self):
+    session = _Session().start()
+    session.tool("run_code", {"code": "x"}, "exit code 0\nmean = 812.45")
+    session.add("LLM_ERROR", status="ERROR", error_message="429")
+    session.rows[-1]["span_id"] = None
+    labels = _rules(session, reference_answer=812.45)
+    assert _ids(labels) == ["FIN-SEEN-NOT-REPORTED"]
+
+    def gap(facts):
+      return facts.label("wrong source", "GAP", "x", 0.5)
+
+    # With no label left, the first error is raised.
+    with pytest.raises(ValueError, match="LLM_ERROR row .* synthetic"):
+      _rules(session, checks=[gap])
+
+  def test_a_spanless_check_drops_only_its_own_labels(self):
+    session = _Session().start().tool("preview", {"path": "a"}, "x")
+    session.answer("1").rows[-1]["span_id"] = None
+
+    def gap(facts):  # the last row has no span_id
+      yield facts.label("wrong source", "GAP", "x", 0.5)
+
+    def step(facts):
+      return facts.label("wrong source", "STEP", "x", 0.5, step=facts.steps[0])
+
+    labels = _rules(session, checks=[gap, step])
+    assert _ids(labels) == ["IE-PREVIEW-ONLY", "STEP"]
+    with pytest.raises(ValueError, match="synthetic"):
+      _rules(session, profile=ToolProfile(), checks=[gap])
+
+  def test_an_error_in_a_check_is_not_taken_for_a_missing_anchor(self):
+    session = _Session().start().tool("preview", {"path": "a"}, "x").answer("1")
+
+    def check(facts):
+      raise ValueError("bad manifest")
+
+    with pytest.raises(ValueError, match="bad manifest"):
+      _rules(session, checks=[check])

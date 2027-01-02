@@ -219,6 +219,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still open, except after `transfer_to_agent`. A last tool result that matches
   `ToolProfile.tool_error_pattern` now gives `TB-ABORT` in a run that stopped
   there, as a `TOOL_ERROR` row does.
+- **`label_failed_session_rules()` keeps the other labels when one has no
+  `span_id` (#600)** — one rule or check whose anchor row had no `span_id`
+  raised `ValueError`, and every other label was lost. Only that rule or check
+  now gives no label. The error is still raised when no label is left.
 - **`materialize-window` and `ontology-build` no longer add a session's rows
   again when BigQuery denies the DELETE** — the "Access Denied" message ends in
   "or perhaps it does not exist", so the table was taken for a missing one and

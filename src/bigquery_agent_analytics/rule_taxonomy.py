@@ -44,7 +44,8 @@ Contracts honored:
 * **Frozen names only.** Every label uses a G1-frozen name
   (``failure_taxonomy``, taxonomy v0.1.0) other than ``unknown``.
 * **No synthetic span identifiers.** Every ``span_id`` is the real native
-  ``span_id`` of an input row. ``target_kind="gap_after_span"`` marks a
+  ``span_id`` of an input row; a rule whose anchor row has none gives no
+  label. ``target_kind="gap_after_span"`` marks a
   failure that is the *absence* of an action after that span (for example
   a value that was printed but never reported); the evidence says which.
 * **No agent-specific names.** Tool names and output formats differ per
@@ -148,6 +149,10 @@ _STOPWORD_ANSWERS = frozenset(
 _TOOL_END_EVENTS = ("TOOL_COMPLETED", "TOOL_ERROR")
 _TOOL_EVENTS = ("TOOL_STARTING",) + _TOOL_END_EVENTS
 _MISSING_ERROR_TEXT = frozenset({"nat"})
+
+
+class _NoAnchorError(ValueError):
+  """The row a label would be anchored to has no ``span_id``."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -400,7 +405,7 @@ class SessionFacts:
       trace_id = _usable_text(last.get("trace_id"))
       target_kind = TARGET_GAP_AFTER_SPAN
     if not span_id:
-      raise ValueError(
+      raise _NoAnchorError(
           f"the anchor row of session {self.session_id!r} has no span_id;"
           " refusing to invent a synthetic span identifier"
       )
@@ -447,11 +452,13 @@ def label_failed_session_rules(
   from ``checks`` follow, in the order given. Use ``primary_label`` to
   pick the session's diagnosis. A label from ``checks`` must be for this
   session and on one of its rows' ``span_id`` (and ``trace_id``, if set).
+  A rule or check whose anchor row has no ``span_id`` gives no label; the
+  others still do.
 
   Raises:
-    ValueError: no rows, rows of several sessions, a label's anchor row
-      has no ``span_id``, or a ``checks`` label is not on a row of this
-      session.
+    ValueError: no rows, rows of several sessions, no label is left because
+      the anchor rows have no ``span_id``, or a ``checks`` label is not on a
+      row of this session.
     TypeError: a ``checks`` callable returned something other than
       ``RuleFailureLabel``.
   """
@@ -459,13 +466,18 @@ def label_failed_session_rules(
       session_events, profile=profile, reference_answer=reference_answer
   )
   labels: list[RuleFailureLabel] = []
+  no_anchor: Optional[_NoAnchorError] = None
   for rule in (
       _rule_tool_blockers,
       _rule_finalization,
       _rule_turn_waste,
       _rule_incomplete_evidence,
   ):
-    label = rule(facts)
+    try:
+      label = rule(facts)
+    except _NoAnchorError as error:
+      no_anchor = no_anchor or error
+      continue
     if label is not None:
       labels.append(label)
   anchors = {
@@ -474,11 +486,16 @@ def label_failed_session_rules(
   }
   span_ids = {span_id for span_id, _ in anchors}
   for check in checks:
-    result = check(facts)
-    if result is None:
+    try:
+      result = check(facts)
+      if result is None:
+        continue
+      if isinstance(result, RuleFailureLabel):
+        result = (result,)
+      result = tuple(result)  # runs a generator
+    except _NoAnchorError as error:
+      no_anchor = no_anchor or error
       continue
-    if isinstance(result, RuleFailureLabel):
-      result = (result,)
     for label in result:
       if not isinstance(label, RuleFailureLabel):
         raise TypeError(
@@ -500,6 +517,8 @@ def label_failed_session_rules(
             f" {facts.session_id!r} has"
         )
       labels.append(label)
+  if no_anchor is not None and not labels:
+    raise no_anchor
   return tuple(labels)
 
 
@@ -774,7 +793,7 @@ def _rule_tool_blockers(facts: SessionFacts) -> Optional[RuleFailureLabel]:
     )
     span_id = _usable_text(row.span_id)
     if not span_id:
-      raise ValueError(
+      raise _NoAnchorError(
           f"the {row.event_type} row of session {facts.session_id!r} has no"
           " span_id; refusing to invent a synthetic span identifier"
       )
