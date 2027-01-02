@@ -45,6 +45,7 @@ import numbers
 import re
 import sys
 from types import MappingProxyType
+from types import ModuleType
 from typing import Any, Optional, Sequence, Union
 
 from .event_semantics import ERROR_SQL_PREDICATE
@@ -518,13 +519,12 @@ def _is_zero_dimensional_numpy_array(value: Any) -> bool:
 
 def _is_plain_empty_numpy_array(value: Any) -> bool:
   """Returns whether value is a NumPy array of length 0, not a subclass."""
-  # Inspect the type to avoid touching a lazily loaded NumPy module.
-  cls = type(value)
-  return (
-      cls.__module__ == "numpy"
-      and cls.__name__ == "ndarray"
-      and value.shape[:1] == (0,)
-  )
+  numpy = sys.modules.get("numpy")
+  if not isinstance(numpy, ModuleType):
+    return False
+  # Read the module's dict, so that a lazy NumPy that fails to load can't raise.
+  ndarray = object.__getattribute__(numpy, "__dict__").get("ndarray")
+  return type(value) is ndarray and value.shape[:1] == (0,)
 
 
 def _is_json_text(value: Any, converted: Any) -> bool:
