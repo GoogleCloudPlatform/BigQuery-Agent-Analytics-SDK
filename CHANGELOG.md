@@ -302,10 +302,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   criterion is now checked against its own threshold, so one that passed no
   longer gets a FAIL line next to the criterion that failed, and a failing
   one shows `threshold=...`.
-- **Span summaries read non-string answers (#631)** — `Span.summary` raised a
-  `TypeError` for content such as `{"response": 0.93}` and returned a list or
-  object as it was. It now shows both as text, and skips NaN, `pd.NA`, or a
-  plain NumPy array of length 0 so that the next field is used.
+- **Span summaries read non-string answers (#631, #1304, #1307)** —
+  `Span.summary` raised a `TypeError` for content such as `{"response": 0.93}`
+  and returned a list or object as it was. It now shows both as text, and skips
+  NaN, `pd.NA`, or a plain NumPy array of length 0 so that the next field is
+  used.
 - **Structured answers with infinity or NaN are written as valid JSON (#631)**
   — When the SDK writes a dict or list answer as text for `final_response`, a
   bare `Infinity`, `-Infinity` or `NaN` is now `"Infinity"`, `"-Infinity"` or
