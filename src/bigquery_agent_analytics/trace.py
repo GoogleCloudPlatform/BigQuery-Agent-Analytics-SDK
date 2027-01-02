@@ -516,6 +516,17 @@ def _is_zero_dimensional_numpy_array(value: Any) -> bool:
   return isinstance(value, ndarray) and value.ndim == 0
 
 
+def _is_plain_empty_numpy_array(value: Any) -> bool:
+  """Returns whether value is a NumPy array of length 0, not a subclass."""
+  # Inspect the type to avoid touching a lazily loaded NumPy module.
+  cls = type(value)
+  return (
+      cls.__module__ == "numpy"
+      and cls.__name__ == "ndarray"
+      and value.shape[:1] == (0,)
+  )
+
+
 def _is_json_text(value: Any, converted: Any) -> bool:
   """Returns whether converted row input should use JSON text decoding."""
   if not isinstance(converted, str):
@@ -1511,7 +1522,7 @@ class Span:
     # Plugin stores state delta in attributes.state_delta; fall back to
     # content.delta and then content itself for older formats.
     if event_type == "STATE_DELTA":
-      delta = self.attributes.get("state_delta")
+      delta = (self.attributes or {}).get("state_delta")
       if not delta:
         delta = content.get("delta")
       if not delta:
@@ -1526,16 +1537,22 @@ class Span:
       return ""
 
     if isinstance(self.content, collections.abc.Mapping):
-      text = content.get("text_summary") or ""
-      if not text:
-        text = content.get("response") or ""
-      if not text:
-        text = content.get("text") or ""
-      if not text:
-        text = content.get("raw") or ""
+      text = ""
+      empty_types = (str, list, tuple, collections.abc.Mapping)
+      for key in ("text_summary", "response", "text", "raw"):
+        value = content.get(key)
+        if isinstance(value, empty_types) and not value:
+          continue
+        if _is_plain_empty_numpy_array(value):
+          continue
+        # The reader for error text also fits here: it gives None for a
+        # missing value and never raises.
+        text = _error_message_or_none(value) or ""
+        if text:
+          break
     else:
       text = _value_text(self.content) if not _is_missing(self.content) else ""
-    text = _unwrap_text_field(text) if isinstance(text, str) else text
+    text = _unwrap_text_field(text)
     if not text and self.content_parts:
       for p in self.content_parts:
         if p.text:

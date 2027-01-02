@@ -103,6 +103,7 @@ WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(content, '$.text_summary') IS NOT NULL
   AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
   AND {where}
+ORDER BY timestamp DESC, session_id, question
 LIMIT @trace_limit
 """
 
@@ -130,19 +131,25 @@ WITH golden AS (
 production AS (
   SELECT
     session_id,
-    JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
+    question,
     AI.EMBED(
-      JSON_EXTRACT_SCALAR(content, '$.text_summary'),
+      question,
       endpoint => '{endpoint}'
     ).result AS embedding
-  FROM `{project}.{dataset}.{table}`
-  WHERE event_type = 'USER_MESSAGE_RECEIVED'
-    AND JSON_EXTRACT_SCALAR(
-      content, '$.text_summary'
-    ) IS NOT NULL
-    AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
-    AND {where}
-  LIMIT @trace_limit
+  FROM (
+    SELECT
+      session_id,
+      JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question
+    FROM `{project}.{dataset}.{table}`
+    WHERE event_type = 'USER_MESSAGE_RECEIVED'
+      AND JSON_EXTRACT_SCALAR(
+        content, '$.text_summary'
+      ) IS NOT NULL
+      AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
+      AND {where}
+    ORDER BY timestamp DESC, session_id, question
+    LIMIT @trace_limit
+  )
 )
 SELECT
   g.question AS golden_question,
@@ -202,6 +209,7 @@ production AS (
         ) IS NOT NULL
         AND TRIM(JSON_EXTRACT_SCALAR(content, '$.text_summary')) != ''
         AND {where}
+      ORDER BY timestamp DESC, session_id, question
       LIMIT @trace_limit
     )
   )
@@ -309,7 +317,9 @@ class AnalysisConfig(BaseModel):
 _FREQUENTLY_ASKED_QUERY = """\
 SELECT
   JSON_EXTRACT_SCALAR(content, '$.text_summary') AS question,
-  COUNT(*) AS frequency
+  COUNT(*) AS frequency,
+  -- Over every question, not only the top_k that LIMIT keeps.
+  SUM(COUNT(*)) OVER () AS total_questions
 FROM `{project}.{dataset}.{table}`
 WHERE event_type = 'USER_MESSAGE_RECEIVED'
   AND JSON_EXTRACT_SCALAR(
@@ -317,7 +327,7 @@ WHERE event_type = 'USER_MESSAGE_RECEIVED'
   ) IS NOT NULL
   AND {where}
 GROUP BY question
-ORDER BY frequency DESC
+ORDER BY frequency DESC, question
 LIMIT @top_k
 """
 
@@ -347,11 +357,13 @@ errors AS (
 )
 SELECT
   u.question,
-  COUNT(*) AS frequency
+  COUNT(*) AS frequency,
+  -- Over every question, not only the top_k that LIMIT keeps.
+  SUM(COUNT(*)) OVER () AS total_questions
 FROM user_msgs u
 JOIN errors e ON u.session_id = e.session_id
 GROUP BY u.question
-ORDER BY frequency DESC
+ORDER BY frequency DESC, u.question
 LIMIT @top_k
 """
 )
@@ -369,6 +381,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT
@@ -407,6 +420,7 @@ WITH questions AS (
       content, '$.text_summary'
     ) IS NOT NULL
     AND {where}
+  ORDER BY timestamp DESC, session_id, question
   LIMIT @trace_limit
 )
 SELECT
@@ -1011,7 +1025,7 @@ async def _frequently_asked(
       lambda: list(job.result()),
   )
 
-  total = sum(r.get("frequency", 0) for r in rows)
+  total = rows[0].get("total_questions", 0) if rows else 0
   categories = []
   for r in rows:
     q = r.get("question", "")
@@ -1065,7 +1079,7 @@ async def _frequently_unanswered(
       lambda: list(job.result()),
   )
 
-  total = sum(r.get("frequency", 0) for r in rows)
+  total = rows[0].get("total_questions", 0) if rows else 0
   categories = []
   for r in rows:
     q = r.get("question", "")

@@ -606,10 +606,7 @@ def test_judge_warning_is_escaped_when_logged(caplog):
 
 
 def _llm_response_row(session_id):
-  """A trace-listing row for an LLM_RESPONSE event whose response is a number.
-
-  Judging the trace fails: ``Span.summary`` calls ``len()`` on the number.
-  """
+  """A trace-listing row for an LLM_RESPONSE event."""
   return {
       "event_type": "LLM_RESPONSE",
       "agent": "root_agent",
@@ -620,7 +617,7 @@ def _llm_response_row(session_id):
       "trace_id": "trace-1",
       "span_id": "span-1",
       "parent_span_id": None,
-      "content": {"response": 7},
+      "content": {"text": "answer"},
       "content_parts": [],
       "attributes": {"root_agent_name": "root_agent", "experiment_id": "job-1"},
       "latency_ms": None,
@@ -667,6 +664,12 @@ def test_failed_trace_warning_cannot_carry_a_workflow_command(
   # Keep pytest's root capture handler from taking the warning, so it
   # reaches stderr through logging.lastResort as in the CLI.
   monkeypatch.setattr(client_module.logger, "propagate", False)
+  error = "could not build the judge transcript"
+  monkeypatch.setattr(
+      client_module,
+      "_judge_event_text",
+      MagicMock(side_effect=RuntimeError(error)),
+  )
   bq_client = _api_judge_tier_client(session_id)
 
   result = _invoke_judge_gate(
@@ -681,8 +684,7 @@ def test_failed_trace_warning_cannot_carry_a_workflow_command(
   assert _command_lines(result.stderr) == []
   assert _command_lines(result.stdout) == []
   assert result.stderr.splitlines() == [
-      f"Evaluation failed for session {rendered}:"
-      " object of type 'int' has no len()",
+      f"Evaluation failed for session {rendered}: {error}",
       "",
       "--exit-code: 1 session(s) failed (of 1 evaluated)",
       f"  FAIL session={rendered} (no per-metric detail available)",
@@ -692,9 +694,7 @@ def test_failed_trace_warning_cannot_carry_a_workflow_command(
   if fmt != "text":
     (score,) = _decoded_report(result.stdout, fmt)["session_scores"]
     assert score["session_id"] == session_id
-    assert score["details"]["evaluation_error"] == (
-        "object of type 'int' has no len()"
-    )
+    assert score["details"]["evaluation_error"] == error
 
 
 def test_failed_trace_warning_escapes_the_error_text(caplog):
